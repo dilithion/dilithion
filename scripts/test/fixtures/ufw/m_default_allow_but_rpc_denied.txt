@@ -6,5 +6,12 @@ New profiles: skip
 To                         Action      From
 --                         ------      ----
 8332                       DENY IN     Anywhere
+8332 (v6)                  DENY IN     Anywhere (v6)
+18332                      DENY IN     Anywhere
+18332 (v6)                 DENY IN     Anywhere (v6)
+9332                       DENY IN     Anywhere
+9332 (v6)                  DENY IN     Anywhere (v6)
+19332                      DENY IN     Anywhere
+19332 (v6)                 DENY IN     Anywhere (v6)
 8444                       ALLOW IN    Anywhere
 

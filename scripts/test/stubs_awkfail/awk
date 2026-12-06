@@ -1,0 +1,3 @@
+#!/bin/bash
+# test stub: an awk that fails and prints nothing
+exit 2

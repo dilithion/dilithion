@@ -1,0 +1,4 @@
+table ip filter {
+}
+table inet mytable {
+}

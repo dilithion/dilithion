@@ -1,0 +1,8 @@
+#!/bin/bash
+# test stub: serves canned iptables output; STUB_IPT_FAIL=1 makes it fail (unreadable)
+[ -n "${STUB_IPT_FAIL:-}" ] && exit 1
+case "$*" in
+    "-S INPUT") cat "$STUB_IPT_INPUT" ;;
+    "-t nat -S") cat "$STUB_IPT_NAT" ;;
+    *) exit 1 ;;
+esac

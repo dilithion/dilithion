@@ -1,0 +1,3 @@
+#!/bin/bash
+# test stub: only its presence matters
+exit 0
