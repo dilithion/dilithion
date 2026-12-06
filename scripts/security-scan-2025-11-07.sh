@@ -118,15 +118,16 @@ check_warn() {
 #       ahead of UFW's INPUT rules, so UFW output cannot prove a port is closed)
 #   $2  iptables reason (non-empty when INPUT has rules outside UFW's own chains,
 #       or iptables could not be read)
-# PASS for an RPC port needs: default incoming deny/reject, no ALLOW/LIMIT rule
-# covering the port, and no docker/iptables doubt. Anything else is WARN or FAIL;
-# the function never says "secure" when it cannot tell.
+# $3 = listener states, "8332=loopback 18332=public ..." (loopback|public|none|unknown)
+# from rpc_listener_states. Firewall text alone NEVER yields PASS: an RPC port is PASS only
+# when it is bound to loopback or not listening. A public listener is FAIL (UFW allows it from
+# Anywhere, default allow without full DENY) or WARN (other firewall layers cannot be proven).
 # Known limit: rule order is not simulated (an ALLOW shadowed by an earlier DENY
 # still reports FAIL), and application-profile rules are flagged as unparsed.
 # ------------------------------------------------------------------------------
 ufw_rpc_verdicts() {
-    local docker_reason="${1:-}" ipt_reason="${2:-}" out p
-    out="$(awk -v docker_reason="$docker_reason" -v ipt_reason="$ipt_reason" '
+    local docker_reason="${1:-}" ipt_reason="${2:-}" listeners="${3:-}" out p
+    out="$(awk -v docker_reason="$docker_reason" -v ipt_reason="$ipt_reason" -v listeners="$listeners" '
     function trim(s) { gsub(/^[ \t]+|[ \t]+$/, "", s); return s }
     function covers(spec, port,    n, items, i, lo, hi, r) {
         sub(/\/(tcp|udp)$/, "", spec)
@@ -156,6 +157,9 @@ ufw_rpc_verdicts() {
             pnum[k] = d[1]; pkind[k] = d[2]; plabel[k] = d[3]
         }
         policy = "unknown"; unparsed = 0
+        # listener states from rpc_listener_states: "8332=loopback 18332=public ..."
+        nl = split(listeners, LS, /[ ,]+/)
+        for (i = 1; i <= nl; i++) { split(LS[i], kv, "="); if (kv[1] != "") lst[kv[1]] = kv[2] }
     }
     /^Default:/ {
         line = $0; sub(/^Default:[ \t]*/, "", line)
@@ -219,22 +223,24 @@ ufw_rpc_verdicts() {
                 else printf "WARN||P2P port %d not explicitly allowed in firewall\n", p
                 continue
             }
-            if (anyallow[k]) {
-                printf "FAIL|CRITICAL|RPC port %d (%s) allowed from Anywhere in UFW (INSECURE!)\n", p, lbl
+            st = lst[p]; if (st == "") st = "unknown"
+            if (st == "loopback" || st == "none") {
+                note = anyallow[k] ? " (note: UFW allows it from Anywhere, so it would be open if the node bound publicly)" : ""
+                printf "PASS||RPC port %d (%s) not exposed: %s%s\n", p, lbl, (st == "loopback" ? "bound to loopback only" : "not listening"), note
+            } else if (anyallow[k]) {
+                printf "FAIL|CRITICAL|RPC port %d (%s) allowed from Anywhere in UFW and %s (INSECURE!)\n", p, lbl, (st == "public" ? "listening on a public address" : "listener state unknown")
             } else if (policy == "allow" && !denyany[k]) {
                 printf "FAIL|HIGH|RPC port %d (%s) not blocked and UFW default incoming policy is allow (INSECURE!)\n", p, lbl
             } else if (spec[k] != "") {
-                printf "WARN||RPC port %d (%s) allowed in UFW from specific source(s) only: %s (verify these are trusted)\n", p, lbl, spec[k]
+                printf "WARN||RPC port %d (%s) listening publicly, allowed in UFW from specific source(s) only: %s (verify these are trusted)\n", p, lbl, spec[k]
             } else if (policy == "allow" && !(blk4[k] && blk6[k])) {
-                printf "WARN||RPC port %d (%s): UFW default incoming policy is allow and the DENY rules do not cover every interface and both IP families (UNKNOWN, not proven secure)\n", p, lbl
+                printf "WARN||RPC port %d (%s) listening publicly; UFW default incoming policy is allow and the DENY rules do not cover every interface and both IP families (UNKNOWN, not proven safe)\n", p, lbl
             } else if (policy != "deny" && policy != "reject" && policy != "allow") {
-                printf "WARN||RPC port %d (%s): UFW default incoming policy could not be read (UNKNOWN, not proven secure)\n", p, lbl
-            } else if (doubt != "") {
-                printf "WARN||RPC port %d (%s): UNKNOWN. UFW rules do not allow it, but this cannot be proven secure (%s)\n", p, lbl, doubt
-            } else if (denyany[k]) {
-                printf "PASS||RPC port %d (%s) blocked by UFW rule (secure)\n", p, lbl
+                printf "WARN||RPC port %d (%s): UFW default incoming policy could not be read (UNKNOWN, not proven safe)\n", p, lbl
+            } else if (st == "unknown") {
+                printf "WARN||RPC port %d (%s): listeners could not be read (run the scan as root, needs ss or netstat) (UNKNOWN, not proven safe)\n", p, lbl
             } else {
-                printf "PASS||RPC port %d (%s) not allowed by UFW, default incoming policy is deny (secure)\n", p, lbl
+                printf "WARN||RPC port %d (%s) is listening on a public address; UFW shows no rule allowing it, but other firewall layers (Docker, iptables, nftables, ufw before.rules) cannot be proven%s\n", p, lbl, (doubt != "" ? " (" doubt ")" : "")
             }
         }
     }')" || true
@@ -242,7 +248,7 @@ ufw_rpc_verdicts() {
     for p in 8332 18332 9332 19332; do
         case "$out" in
             *"RPC port $p "*) ;;
-            *) out="$out"$'\n'"WARN||RPC port $p (verdict unavailable): firewall verdict could not be computed (UNKNOWN, not proven secure)" ;;
+            *) out="$out"$'\n'"WARN||RPC port $p (verdict unavailable): firewall verdict could not be computed (UNKNOWN, not proven safe)" ;;
         esac
     done
     printf '%s\n' "$out" | sed '/^$/d'
@@ -330,19 +336,74 @@ detect_firewall_doubts() {
     printf '%s' "$joined"
 }
 
+# Prints "8332=<state> 18332=<state> 9332=<state> 19332=<state>" where state is
+#   loopback  every listener on the port is 127.x or ::1
+#   public    at least one listener is on any other address (0.0.0.0, ::, *, a LAN IP)
+#   none      nothing listens on the port
+#   unknown   neither ss nor netstat could be read
+rpc_listener_states() {
+    local out
+    if command -v ss &> /dev/null && out="$(ss -ltn 2>/dev/null)"; then
+        :
+    elif command -v netstat &> /dev/null && out="$(netstat -ltn 2>/dev/null)"; then
+        :
+    else
+        echo "8332=unknown 18332=unknown 9332=unknown 19332=unknown"
+        return 0
+    fi
+    printf '%s\n' "$out" | awk '
+        BEGIN { np = split("8332 18332 9332 19332", P, " ") }
+        {
+            a = $4
+            if (a !~ /:[0-9]+$/) next
+            port = a; sub(/.*:/, "", port)
+            host = a; sub(/:[0-9]+$/, "", host)
+            for (i = 1; i <= np; i++) if (port == P[i]) {
+                if (host ~ /^(::ffff:)?127\./ || host == "[::1]" || host == "::1") lo[i] = 1
+                else pub[i] = 1
+            }
+        }
+        END {
+            for (i = 1; i <= np; i++)
+                printf "%s=%s%s", P[i], (pub[i] ? "public" : (lo[i] ? "loopback" : "none")), (i < np ? " " : "\n")
+        }'
+}
+
+# UFW inactive: there is no firewall to lean on, so a public RPC listener is a FAIL.
+report_rpc_without_ufw() {
+    local states="$1" entry port state
+    for entry in $states; do
+        port="${entry%%=*}"; state="${entry##*=}"
+        case "$port" in
+            8332)  port="8332 (DIL mainnet RPC)" ;;
+            18332) port="18332 (DIL testnet RPC)" ;;
+            9332)  port="9332 (DilV mainnet RPC)" ;;
+            19332) port="19332 (DilV testnet RPC)" ;;
+        esac
+        case "$state" in
+            public)  check_fail "RPC port $port is listening on a public address and UFW is inactive (INSECURE!)" "CRITICAL" ;;
+            unknown) check_warn "RPC port $port: listeners could not be read and UFW is inactive (UNKNOWN, not proven safe)" ;;
+            *)       check_pass "RPC port $port not exposed: $([ "$state" = loopback ] && echo 'bound to loopback only' || echo 'not listening')" ;;
+        esac
+    done
+}
+
 # UFW section of the network check. $1 = text of `ufw status verbose`.
 check_ufw_firewall() {
-    local ufw_text="$1" doubts
+    local ufw_text="$1" doubts states
+    states="$(rpc_listener_states)"
     if printf '%s\n' "$ufw_text" | grep -q "Status: active"; then
         check_pass "UFW firewall is active"
         doubts="$(detect_firewall_doubts)"
-        printf '%s\n' "$ufw_text" \
-            | ufw_rpc_verdicts "$(detect_docker_reason)" "$doubts" \
-            | report_ufw_verdicts
+        # process substitution, not a pipe: the reporter must run in THIS shell so the
+        # PASS/WARN/FAIL/CRITICAL counters survive
+        report_ufw_verdicts < <(printf '%s\n' "$ufw_text" | ufw_rpc_verdicts "$(detect_docker_reason)" "$doubts" "$states")
     elif printf '%s\n' "$ufw_text" | grep -q "Status: inactive"; then
         check_warn "UFW firewall is inactive"
+        report_rpc_without_ufw "$states"
     else
-        check_warn "UFW status could not be read (run the scan as root): firewall exposure UNKNOWN, not proven secure"
+        check_warn "UFW status could not be read (run the scan as root): firewall exposure UNKNOWN, not proven safe"
+        report_ufw_verdicts < <(ufw_rpc_verdicts "" "" "$states" < /dev/null)
     fi
 }
 
@@ -410,14 +471,13 @@ check_network_security() {
                 check_warn "P2P port 8444 not listening (node may not accept connections)"
             fi
 
-            # Check RPC port (should be localhost only)
-            if netstat -tuln | grep "127.0.0.1:8332" > /dev/null; then
-                check_pass "RPC port 8332 bound to localhost only (secure)"
-            elif netstat -tuln | grep ":8332" > /dev/null; then
-                check_fail "RPC port 8332 exposed to network (INSECURE!)" "CRITICAL"
-            else
-                check_warn "RPC port 8332 not listening (RPC may be disabled)"
-            fi
+            # Check RPC port (every listener must be loopback; one 0.0.0.0 listener is enough to fail)
+            case "$(rpc_listener_states)" in
+                *8332=loopback*) check_pass "RPC port 8332 bound to localhost only" ;;
+                *8332=public*)   check_fail "RPC port 8332 exposed to network (INSECURE!)" "CRITICAL" ;;
+                *8332=none*)     check_warn "RPC port 8332 not listening (RPC may be disabled)" ;;
+                *)               check_warn "RPC port 8332 listeners could not be read (UNKNOWN)" ;;
+            esac
         else
             check_warn "netstat not available, skipping port checks"
         fi
@@ -818,6 +878,10 @@ main() {
 
 # Run main function. Only the test suite sets SECURITY_SCAN_LIB_ONLY to load the
 # functions without running a scan; every other invocation (direct, piped, bash -c) scans.
-if [ -z "${SECURITY_SCAN_LIB_ONLY:-}" ]; then
+# The switch is honoured only when the file is really sourced (BASH_SOURCE[0] set and not
+# $0); run directly, piped or via bash -c it is ignored and the scan runs.
+if [ -n "${SECURITY_SCAN_LIB_ONLY:-}" ] && [ -n "${BASH_SOURCE[0]:-}" ] && [ "${BASH_SOURCE[0]}" != "$0" ]; then
+    :
+else
     main "$@"
 fi
