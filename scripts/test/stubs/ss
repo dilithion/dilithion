@@ -1,0 +1,7 @@
+#!/bin/bash
+# test stub: canned `ss -ltn` output; STUB_SS_FAIL=1 makes it fail
+[ -n "${STUB_SS_FAIL:-}" ] && exit 1
+case "$*" in
+    "-ltn") cat "$STUB_SS_OUT" ;;
+    *) exit 1 ;;
+esac
