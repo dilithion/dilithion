@@ -401,11 +401,12 @@ if [ "$FW_IMPL" != "old" ]; then
     # 6 Dec 2026). Rule under test: anything that drives the exit code is tested through the
     # whole script, and each RPC port gets exactly ONE verdict line.
     echo "-- round 7: bash \$SCAN end to end, node running (exit code, one verdict per port)"
-    scan_e2e_running() {  # <ss fixture> <ufw fixture>; node process present (pgrep succeeds)
+    scan_e2e_running() {  # <ss fixture> <ufw fixture> [firewall stub dir, "" = none]; pgrep succeeds
+        local fwdir="${3-$HERE/stubs_ufw}"
         ( clean_env; export STUB_SS_OUT="$SSFX/$1" STUB_UFW_OUT="$FX/$2" \
               HOME="$E2E_HOME" DILITHION_BINARY_PATH="$HERE/stubs_bin/dilithion-node"
           unset STUB_PGREP_FAIL
-          hash -r; PATH="$HERE/stubs_ufw:$SAFEPATH"
+          hash -r; PATH="${fwdir:+$fwdir:}$SAFEPATH"
           env -u SECURITY_SCAN_LIB_ONLY bash "$SCAN" --quick > "$CHECK_OUT" 2>&1 ); E2E_RC=$?
         E2E_OUT="$(sed 's/\x1b\[[0-9;]*m//g' "$CHECK_OUT")"
         E2E_CRIT="$(printf '%s\n' "$E2E_OUT" | sed -n 's/^  Critical: *//p')"
@@ -455,6 +456,17 @@ if [ "$FW_IMPL" != "old" ]; then
     scan_e2e_running r7_8332_9332_public_node.txt u_inactive.txt
     [ "$E2E_RC" -eq 1 ] && ok "R7e UFW inactive, public 8332+9332: exit 1" || bad "R7e UFW inactive: exit $E2E_RC (expected 1)"
     one_verdict_each "R7e"
+    # R7f/g/h (review LOW): the other firewall paths, node running, public 8332+9332
+    scan_e2e_running r7_8332_9332_public_node.txt e_clean_default_deny.txt ""
+    expect_has "R7f no firewall tool: 8332 WARN" "$(rpc_verdicts_for 8332)" "[WARN]"
+    [ "$E2E_RC" -eq 0 ] && ok "R7f no firewall tool: exit 0 (WARN)" || bad "R7f no firewall tool: exit $E2E_RC"
+    one_verdict_each "R7f"
+    scan_e2e_running r7_8332_9332_public_node.txt empty_input.txt
+    expect_lacks "R7g UFW unreadable: 8332 never PASS" "$(rpc_verdicts_for 8332)" "[PASS]"
+    one_verdict_each "R7g"
+    scan_e2e_running r7_8332_9332_public_node.txt e_clean_default_deny.txt "$HERE/stubs_firewalld"
+    expect_has "R7h firewalld: 9332 WARN" "$(rpc_verdicts_for 9332)" "[WARN]"
+    one_verdict_each "R7h"
 
     # ---- M1/L4: how the script is run -------------------------------------------------
     echo "-- invocation modes"

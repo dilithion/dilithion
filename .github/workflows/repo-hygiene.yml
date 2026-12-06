@@ -40,7 +40,7 @@ jobs:
   hygiene:
     name: Check repo hygiene
     runs-on: ubuntu-24.04
-    timeout-minutes: 2
+    timeout-minutes: 5
 
     steps:
       - name: Checkout code
@@ -54,3 +54,10 @@ jobs:
 
       - name: Run repo hygiene checks
         run: ./scripts/check-repo-hygiene.sh
+
+      # The node security scan's exit code decides "secure / not secure" on seed hosts.
+      # Its tests run the whole script against fixtures (no node, firewall or network),
+      # so a change that adds a second, firewall-blind verdict fails here (6 Dec 2026).
+      - name: Security-scan firewall tests
+        timeout-minutes: 3
+        run: bash scripts/test/test_security_scan_firewall.sh
