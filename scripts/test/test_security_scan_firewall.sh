@@ -389,6 +389,68 @@ if [ "$FW_IMPL" != "old" ]; then
     scan_e2e r4_clean_node.txt e_clean_default_deny.txt
     expect_has "R6 'not listening' PASS notes Docker/iptables forwarding not inspected" "$(printf '%s\n' "$E2E_OUT" | grep -F 'RPC port 9332 ')" "Docker/iptables forwarding not inspected"
 
+    # ---- Round 7: whole script with the node RUNNING (the seed case) -----------------------
+    # Round 6 stubs pgrep to fail, so the "node is running" branch of check_network_security
+    # never ran under test. On every seed it does run, and an old firewall-blind 8332 check
+    # there turned a firewall-blocked public listener into CRITICAL / exit 1 (seed scan
+    # 6 Dec 2026). Rule under test: anything that drives the exit code is tested through the
+    # whole script, and each RPC port gets exactly ONE verdict line.
+    echo "-- round 7: bash \$SCAN end to end, node running (exit code, one verdict per port)"
+    scan_e2e_running() {  # <ss fixture> <ufw fixture>; node process present (pgrep succeeds)
+        ( clean_env; export STUB_SS_OUT="$SSFX/$1" STUB_UFW_OUT="$FX/$2" \
+              HOME="$E2E_HOME" DILITHION_BINARY_PATH="$HERE/stubs_bin/dilithion-node"
+          unset STUB_PGREP_FAIL
+          hash -r; PATH="$HERE/stubs_ufw:$SAFEPATH"
+          env -u SECURITY_SCAN_LIB_ONLY bash "$SCAN" --quick > "$CHECK_OUT" 2>&1 ); E2E_RC=$?
+        E2E_OUT="$(sed 's/\x1b\[[0-9;]*m//g' "$CHECK_OUT")"
+        E2E_CRIT="$(printf '%s\n' "$E2E_OUT" | sed -n 's/^  Critical: *//p')"
+    }
+    # verdict lines for one RPC port: PASS/WARN/FAIL lines naming "RPC port <p> " or "RPC port <p> ("
+    rpc_verdicts_for() {
+        printf '%s\n' "$E2E_OUT" | grep -E '\[(PASS|WARN|FAIL)\]' | grep -E "RPC port $1( |\()"
+    }
+    one_verdict_each() {  # <case name>
+        local p n
+        for p in 8332 18332 9332 19332; do
+            n="$(rpc_verdicts_for "$p" | grep -c .)"
+            [ "$n" -eq 1 ] && ok "$1: one verdict for RPC port $p" \
+                || bad "$1: $n verdicts for RPC port $p: $(rpc_verdicts_for "$p" | tr '\n' '|')"
+        done
+    }
+    # R7a: public listeners on 8332 and 9332, UFW DENY IN Anywhere for both, default deny
+    scan_e2e_running r7_8332_9332_public_node.txt r_rpc_8332_9332_denied.txt
+    [ "$E2E_RC" -eq 0 ] && ok "R7a public 8332+9332, UFW denies both: exit 0" \
+        || bad "R7a public 8332+9332, UFW denies both: exit $E2E_RC, critical=$E2E_CRIT: $(printf '%s\n' "$E2E_OUT" | grep -F '[FAIL]' | tr '\n' '|')"
+    [ "$E2E_CRIT" = "0" ] && ok "R7a summary: 0 critical" || bad "R7a summary: critical='$E2E_CRIT'"
+    expect_lacks "R7a no 'exposed to network' FAIL" "$E2E_OUT" "exposed to network (INSECURE!)"
+    expect_has   "R7a 8332 verdict is WARN" "$(rpc_verdicts_for 8332)" "[WARN]"
+    expect_has   "R7a 9332 verdict is WARN" "$(rpc_verdicts_for 9332)" "[WARN]"
+    one_verdict_each "R7a"
+    # R7b: the live seed shape: RPC allowed only from listed addresses, default deny
+    scan_e2e_running r7_8332_9332_public_node.txt s_seed_allowlist_8332_9332.txt
+    [ "$E2E_RC" -eq 0 ] && ok "R7b seed allowlist, public 8332+9332: exit 0" \
+        || bad "R7b seed allowlist: exit $E2E_RC, critical=$E2E_CRIT: $(printf '%s\n' "$E2E_OUT" | grep -F '[FAIL]' | tr '\n' '|')"
+    expect_has   "R7b 8332 verdict is WARN" "$(rpc_verdicts_for 8332)" "[WARN]"
+    expect_has   "R7b 9332 verdict is WARN" "$(rpc_verdicts_for 9332)" "[WARN]"
+    one_verdict_each "R7b"
+    # R7c: the opposite: ALLOW IN Anywhere on both, public listeners: must stay CRITICAL, exit 1
+    scan_e2e_running r7_8332_9332_public_node.txt t_allow_anywhere_8332_9332.txt
+    [ "$E2E_RC" -eq 1 ] && ok "R7c ALLOW Anywhere, public 8332+9332: exit 1" \
+        || bad "R7c ALLOW Anywhere, public 8332+9332: exit $E2E_RC (expected 1)"
+    [ "${E2E_CRIT:-0}" -ge 2 ] && ok "R7c CRITICAL counted for both ports ($E2E_CRIT)" || bad "R7c critical='$E2E_CRIT' (expected >= 2)"
+    expect_has   "R7c 8332 verdict is FAIL" "$(rpc_verdicts_for 8332)" "[FAIL]"
+    expect_has   "R7c 9332 verdict is FAIL" "$(rpc_verdicts_for 9332)" "[FAIL]"
+    expect_has   "R7c summary says FAIL" "$E2E_OUT" "Overall Assessment: FAIL"
+    one_verdict_each "R7c"
+    # R7d: node running, every RPC port on loopback: exit 0, one verdict each
+    scan_e2e_running r4_clean_node.txt e_clean_default_deny.txt
+    [ "$E2E_RC" -eq 0 ] && ok "R7d node running, all loopback: exit 0" || bad "R7d all loopback: exit $E2E_RC"
+    one_verdict_each "R7d"
+    # R7e: node running, UFW inactive, public 8332+9332: CRITICAL, exit 1, one verdict each
+    scan_e2e_running r7_8332_9332_public_node.txt u_inactive.txt
+    [ "$E2E_RC" -eq 1 ] && ok "R7e UFW inactive, public 8332+9332: exit 1" || bad "R7e UFW inactive: exit $E2E_RC (expected 1)"
+    one_verdict_each "R7e"
+
     # ---- M1/L4: how the script is run -------------------------------------------------
     echo "-- invocation modes"
     out="$( cat "$SCAN" | env -u SECURITY_SCAN_LIB_ONLY bash -s -- --help 2>&1 )"
