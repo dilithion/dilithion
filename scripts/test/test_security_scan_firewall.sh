@@ -149,7 +149,43 @@ if [ "$FW_IMPL" != "old" ]; then
     done
 
     # ---- Listener detection (stub ss / netstat on PATH) ----------------------------------
-    SAFEPATH="$HERE/stubs:/usr/bin:/bin"
+    # Hermetic PATH. The scan PROBES the host for tools (ss, netstat, docker, iptables, ufw,
+    # ...). A test PATH that includes /usr/bin or /bin lets the CI runner's real tools leak in:
+    # on 6 Dec 2026 the Ubuntu runner's ss/netstat and docker turned two "tool absent" tests
+    # red. So tests only ever see (a) a stub dir and (b) HERMETIC: wrapper scripts for an
+    # ALLOWLIST of plain utilities, none of them a tool the scan probes.
+    HERMETIC="$(mktemp -d "$HERE/.hermetic_bin.XXXXXX")"
+    ALLOWED_TOOLS="awk basename bash cat chmod cut date df dirname env expr file find grep head id ls mkdir mktemp printf readlink rm sed sh sleep sort stat tail tee touch tr true false uname uniq wc whoami xargs"
+    PROBED_TOOLS="apt-get docker firewall-cmd getenforce ip6tables iptables ldd lsof netstat nft pgrep ss strings sudo systemctl ufw dilithion-node"
+    for t in $ALLOWED_TOOLS; do
+        real="$(PATH=/usr/bin:/bin command -v "$t" 2>/dev/null)" || continue
+        case "$real" in /*) ;; *) continue ;; esac   # skip shell builtins with no binary
+        printf '#!/bin/bash\nexec "%s" "$@"\n' "$real" > "$HERMETIC/$t"; chmod +x "$HERMETIC/$t"
+    done
+    SAFEPATH="$HERE/stubs:$HERMETIC"
+    # The scan also probes one absolute path, the Docker socket. A hermetic PATH cannot hide
+    # it (the CI runner has /var/run/docker.sock; 6 Dec 2026 run 47601938275 failed "no
+    # docker" on it), so every test, end-to-end runs included, points it at a missing path.
+    export SECURITY_SCAN_DOCKER_SOCK="$HERMETIC/no-docker.sock"
+    # Guard: every host path the scan probes must be overridable. The socket literal may
+    # appear only as the override's default; a new bare probe of it fails here.
+    socklits="$(grep -n '/var/run/docker.sock' "$SCAN" | grep -v 'SECURITY_SCAN_DOCKER_SOCK:-/var/run/docker.sock}')"
+    [ -z "$socklits" ] && ok "hermetic guard: docker socket probed only through its override" \
+        || bad "hermetic guard: bare docker socket probe in the scan: $socklits"
+    # Guard: no probed tool may resolve to a real binary on any test PATH. On HERMETIC alone
+    # it must not resolve at all; on SAFEPATH only to the stub dir.
+    for t in $PROBED_TOOLS; do
+        case " $ALLOWED_TOOLS " in *" $t "*) bad "hermetic guard: probed tool '$t' is in ALLOWED_TOOLS" ;; esac
+        got="$( hash -r; PATH="$HERMETIC"; command -v "$t" 2>/dev/null )"
+        [ -z "$got" ] && ok "hermetic guard: $t absent on HERMETIC" || bad "hermetic guard: $t visible on HERMETIC: $got"
+        got="$( hash -r; PATH="$SAFEPATH"; command -v "$t" 2>/dev/null )"
+        case "$got" in ""|"$HERE"/stubs/*) ok "hermetic guard: $t on SAFEPATH is stub or absent" ;;
+                       *) bad "hermetic guard: $t on SAFEPATH resolves to a real binary: $got" ;; esac
+    done
+    # Static guard: no test line may put a system bin dir on PATH (the builder above reads
+    # /usr/bin:/bin only to locate the allowlisted tools).
+    leaks="$(grep -nE 'PATH="[^"]*(/usr/s?bin|[":]/bin|/usr/local)' "${BASH_SOURCE[0]}" | grep -v 'PATH=/usr/bin:/bin command -v' | grep -v 'leaks=')"
+    [ -z "$leaks" ] && ok "hermetic guard: no test sets PATH to a system bin dir" || bad "hermetic guard: system bin dir on a test PATH: $leaks"
     clean_env() {
         export STUB_IPT_INPUT="$FW/input_clean.txt" STUB_IPT_NAT="$FW/nat_clean.txt" \
                STUB_IP6_INPUT="$FW/input_clean.txt" STUB_NFT="$FW/nft_compat.txt" \
@@ -178,7 +214,7 @@ if [ "$FW_IMPL" != "old" ]; then
     expect_has "netstat fallback: ::1:9332 loopback" "$out" "9332=loopback"
     out="$( hash -r; clean_env; export STUB_SS_FAIL=1 STUB_NETSTAT_FAIL=1; PATH="$SAFEPATH"; rpc_listener_states )"
     expect_has "ss and netstat both fail: unknown" "$out" "8332=unknown"
-    out="$( hash -r; PATH="/usr/bin:/bin"; rpc_listener_states )"
+    out="$( hash -r; PATH="$HERMETIC"; rpc_listener_states )"
     expect_has "no ss and no netstat installed: unknown" "$out" "8332=unknown"
 
     # ---- detect_* wiring: they only shape WARN text now ----------------------------------
@@ -199,16 +235,25 @@ if [ "$FW_IMPL" != "old" ]; then
     expect_has "ip6tables extra ACCEPT -> doubt" "$out" "ip6tables"
     out="$( hash -r; clean_env; export STUB_NFT="$FW/nft_native.txt"; PATH="$SAFEPATH"; detect_firewall_doubts )"
     expect_has "native nft table -> doubt" "$out" "nftables"
-    out="$( hash -r; PATH="/usr/bin:/bin"; detect_firewall_doubts )"
+    out="$( hash -r; PATH="$HERMETIC"; detect_firewall_doubts )"
     expect_has "iptables not installed -> doubt" "$out" "not installed"
-    out="$( hash -r; PATH="$HERE/stubs_docker:/usr/bin:/bin"; detect_docker_reason )"
+    out="$( hash -r; PATH="$HERE/stubs_docker:$HERMETIC"; detect_docker_reason )"
     expect_has "docker on PATH -> reason" "$out" "Docker"
-    out="$( hash -r; PATH="/usr/bin:/bin"; detect_docker_reason )"
+    out="$( hash -r; PATH="$HERMETIC"; detect_docker_reason )"
     [ -z "$out" ] && ok "no docker: no reason" || bad "no docker: '$out'"
+    # The override must really be read: a socket at the override path, no docker binary.
+    SOCKDIR="$(mktemp -d "$HERE/.sock.XXXXXX")"
+    if python3 -c 'import socket,sys; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1])' "$SOCKDIR/d.sock" 2>/dev/null; then
+        out="$( hash -r; SECURITY_SCAN_DOCKER_SOCK="$SOCKDIR/d.sock"; PATH="$HERMETIC"; detect_docker_reason )"
+        expect_has "docker socket at override path -> reason" "$out" "Docker"
+    else
+        echo "skip - docker socket at override path (no AF_UNIX python3 on this host)"
+    fi
+    rm -rf "$SOCKDIR"
 
     # ---- check_ufw_firewall end to end (current shell, so counters are real) --------------
     echo "-- check_ufw_firewall wiring and counters"
-    CHECK_OUT="$(mktemp "$HERE/.check_out.XXXXXX")"; trap 'rm -f "$CHECK_OUT"' EXIT
+    CHECK_OUT="$(mktemp "$HERE/.check_out.XXXXXX")"; trap 'rm -f "$CHECK_OUT"; rm -rf "$HERMETIC"' EXIT
     CLEAN_UFW="$(cat "$FX/e_clean_default_deny.txt")"
     ALLOW_UFW="$(cat "$FX/q_allow_anywhere_8332.txt")"
     run_check() {   # $1 = ufw text; env for stubs already set by the caller; runs in THIS shell
@@ -284,8 +329,13 @@ if [ "$FW_IMPL" != "old" ]; then
     net_case "r4a" r4_8332_public_18332_loopback.txt "" ""
     line="$(rpc_line 'RPC port 8332 ')"
     expect_lacks "R4 8332 public + 18332 loopback: 8332 is never PASS" "$line" "[PASS]"
-    expect_has   "R4 8332 public + 18332 loopback: 8332 exposed (FAIL)" "$line" "exposed to network"
-    [ "$CRITICAL_ISSUES" -ge 1 ] && ok "R4 8332 public: CRITICAL counted" || bad "R4 8332 public: CRITICAL_ISSUES=$CRITICAL_ISSUES"
+    # No UFW and no firewalld on this host: a public listener is WARN, the same verdict R5 gives
+    # 9332 (firewall unknown, not proven either way). Until 6 Dec 2026 these lines pinned an old
+    # listener-only 8332 check that ran beside the per-port verdict and said CRITICAL; it was
+    # removed so each RPC port gets one verdict (round 7).
+    expect_has   "R4 8332 public + 18332 loopback, no UFW: 8332 WARN" "$line" "[WARN]"
+    expect_has   "R4 8332 public + 18332 loopback, no UFW: names the public listener" "$line" "listening on a public address"
+    [ "$CRITICAL_ISSUES" -eq 0 ] && ok "R4 8332 public, no UFW: WARN not CRITICAL (as 9332 in R5)" || bad "R4 8332 public, no UFW: CRITICAL_ISSUES=$CRITICAL_ISSUES"
 
     net_case "r4b" r4_8332_none_18332_public.txt "" ""
     line="$(rpc_line 'RPC port 8332 ')"
@@ -319,7 +369,7 @@ if [ "$FW_IMPL" != "old" ]; then
     expect_lacks "R4 ss empty, netstat unreadable: 8332 never PASS" "$(rpc_line 'RPC port 8332 ')" "[PASS]"
     expect_has   "R4 ss empty, netstat unreadable: UNKNOWN" "$(rpc_line 'RPC port 8332 ')" "UNKNOWN"
     net_case "r4e" empty.txt r4_8332_public_18332_loopback.txt
-    expect_has   "R4 ss empty falls through to netstat (public 8332)" "$(rpc_line 'RPC port 8332 ')" "exposed to network"
+    expect_has   "R4 ss empty falls through to netstat (public 8332)" "$(rpc_line 'RPC port 8332 ')" "listening on a public address"
     out="$( hash -r; clean_env; export STUB_SS_OUT="$SSFX/empty.txt" STUB_NETSTAT_FAIL=1; PATH="$SAFEPATH"; rpc_listener_states )"
     expect_has   "R4 ss empty + netstat unreadable: states unknown" "$out" "8332=unknown"
 
@@ -366,7 +416,7 @@ if [ "$FW_IMPL" != "old" ]; then
     # ---- Round 6: the real script under `set -e`, exit code and summary counters -----------
     echo "-- round 6: bash \$SCAN end to end (exit code and summary)"
     E2E_HOME="$(mktemp -d "$HERE/.e2e_home.XXXXXX")"
-    trap 'rm -f "$CHECK_OUT"; rm -rf "$E2E_HOME"' EXIT
+    trap 'rm -f "$CHECK_OUT"; rm -rf "$E2E_HOME" "$HERMETIC"' EXIT
     scan_e2e() {  # <ss fixture> <ufw fixture>; sets E2E_RC, E2E_OUT, E2E_CRIT
         ( clean_env; export STUB_SS_OUT="$SSFX/$1" STUB_UFW_OUT="$FX/$2" STUB_PGREP_FAIL=1 \
               HOME="$E2E_HOME" DILITHION_BINARY_PATH="$HERE/stubs_bin/dilithion-node"
@@ -388,6 +438,80 @@ if [ "$FW_IMPL" != "old" ]; then
     # not listening: PASS text says forwarding was not inspected
     scan_e2e r4_clean_node.txt e_clean_default_deny.txt
     expect_has "R6 'not listening' PASS notes Docker/iptables forwarding not inspected" "$(printf '%s\n' "$E2E_OUT" | grep -F 'RPC port 9332 ')" "Docker/iptables forwarding not inspected"
+
+    # ---- Round 7: whole script with the node RUNNING (the seed case) -----------------------
+    # Round 6 stubs pgrep to fail, so the "node is running" branch of check_network_security
+    # never ran under test. On every seed it does run, and an old firewall-blind 8332 check
+    # there turned a firewall-blocked public listener into CRITICAL / exit 1 (seed scan
+    # 6 Dec 2026). Rule under test: anything that drives the exit code is tested through the
+    # whole script, and each RPC port gets exactly ONE verdict line.
+    echo "-- round 7: bash \$SCAN end to end, node running (exit code, one verdict per port)"
+    scan_e2e_running() {  # <ss fixture> <ufw fixture> [firewall stub dir, "" = none]; pgrep succeeds
+        local fwdir="${3-$HERE/stubs_ufw}"
+        ( clean_env; export STUB_SS_OUT="$SSFX/$1" STUB_UFW_OUT="$FX/$2" \
+              HOME="$E2E_HOME" DILITHION_BINARY_PATH="$HERE/stubs_bin/dilithion-node"
+          unset STUB_PGREP_FAIL
+          hash -r; PATH="${fwdir:+$fwdir:}$SAFEPATH"
+          env -u SECURITY_SCAN_LIB_ONLY bash "$SCAN" --quick > "$CHECK_OUT" 2>&1 ); E2E_RC=$?
+        E2E_OUT="$(sed 's/\x1b\[[0-9;]*m//g' "$CHECK_OUT")"
+        E2E_CRIT="$(printf '%s\n' "$E2E_OUT" | sed -n 's/^  Critical: *//p')"
+    }
+    # verdict lines for one RPC port: PASS/WARN/FAIL lines naming "RPC port <p> " or "RPC port <p> ("
+    rpc_verdicts_for() {
+        printf '%s\n' "$E2E_OUT" | grep -E '\[(PASS|WARN|FAIL)\]' | grep -E "RPC port $1( |\()"
+    }
+    one_verdict_each() {  # <case name>
+        local p n
+        for p in 8332 18332 9332 19332; do
+            n="$(rpc_verdicts_for "$p" | grep -c .)"
+            [ "$n" -eq 1 ] && ok "$1: one verdict for RPC port $p" \
+                || bad "$1: $n verdicts for RPC port $p: $(rpc_verdicts_for "$p" | tr '\n' '|')"
+        done
+    }
+    # R7a: public listeners on 8332 and 9332, UFW DENY IN Anywhere for both, default deny
+    scan_e2e_running r7_8332_9332_public_node.txt r_rpc_8332_9332_denied.txt
+    [ "$E2E_RC" -eq 0 ] && ok "R7a public 8332+9332, UFW denies both: exit 0" \
+        || bad "R7a public 8332+9332, UFW denies both: exit $E2E_RC, critical=$E2E_CRIT: $(printf '%s\n' "$E2E_OUT" | grep -F '[FAIL]' | tr '\n' '|')"
+    [ "$E2E_CRIT" = "0" ] && ok "R7a summary: 0 critical" || bad "R7a summary: critical='$E2E_CRIT'"
+    expect_lacks "R7a no 'exposed to network' FAIL" "$E2E_OUT" "exposed to network (INSECURE!)"
+    expect_has   "R7a 8332 verdict is WARN" "$(rpc_verdicts_for 8332)" "[WARN]"
+    expect_has   "R7a 9332 verdict is WARN" "$(rpc_verdicts_for 9332)" "[WARN]"
+    one_verdict_each "R7a"
+    # R7b: the live seed shape: RPC allowed only from listed addresses, default deny
+    scan_e2e_running r7_8332_9332_public_node.txt s_seed_allowlist_8332_9332.txt
+    [ "$E2E_RC" -eq 0 ] && ok "R7b seed allowlist, public 8332+9332: exit 0" \
+        || bad "R7b seed allowlist: exit $E2E_RC, critical=$E2E_CRIT: $(printf '%s\n' "$E2E_OUT" | grep -F '[FAIL]' | tr '\n' '|')"
+    expect_has   "R7b 8332 verdict is WARN" "$(rpc_verdicts_for 8332)" "[WARN]"
+    expect_has   "R7b 9332 verdict is WARN" "$(rpc_verdicts_for 9332)" "[WARN]"
+    one_verdict_each "R7b"
+    # R7c: the opposite: ALLOW IN Anywhere on both, public listeners: must stay CRITICAL, exit 1
+    scan_e2e_running r7_8332_9332_public_node.txt t_allow_anywhere_8332_9332.txt
+    [ "$E2E_RC" -eq 1 ] && ok "R7c ALLOW Anywhere, public 8332+9332: exit 1" \
+        || bad "R7c ALLOW Anywhere, public 8332+9332: exit $E2E_RC (expected 1)"
+    [ "${E2E_CRIT:-0}" -ge 2 ] && ok "R7c CRITICAL counted for both ports ($E2E_CRIT)" || bad "R7c critical='$E2E_CRIT' (expected >= 2)"
+    expect_has   "R7c 8332 verdict is FAIL" "$(rpc_verdicts_for 8332)" "[FAIL]"
+    expect_has   "R7c 9332 verdict is FAIL" "$(rpc_verdicts_for 9332)" "[FAIL]"
+    expect_has   "R7c summary says FAIL" "$E2E_OUT" "Overall Assessment: FAIL"
+    one_verdict_each "R7c"
+    # R7d: node running, every RPC port on loopback: exit 0, one verdict each
+    scan_e2e_running r4_clean_node.txt e_clean_default_deny.txt
+    [ "$E2E_RC" -eq 0 ] && ok "R7d node running, all loopback: exit 0" || bad "R7d all loopback: exit $E2E_RC"
+    one_verdict_each "R7d"
+    # R7e: node running, UFW inactive, public 8332+9332: CRITICAL, exit 1, one verdict each
+    scan_e2e_running r7_8332_9332_public_node.txt u_inactive.txt
+    [ "$E2E_RC" -eq 1 ] && ok "R7e UFW inactive, public 8332+9332: exit 1" || bad "R7e UFW inactive: exit $E2E_RC (expected 1)"
+    one_verdict_each "R7e"
+    # R7f/g/h (review LOW): the other firewall paths, node running, public 8332+9332
+    scan_e2e_running r7_8332_9332_public_node.txt e_clean_default_deny.txt ""
+    expect_has "R7f no firewall tool: 8332 WARN" "$(rpc_verdicts_for 8332)" "[WARN]"
+    [ "$E2E_RC" -eq 0 ] && ok "R7f no firewall tool: exit 0 (WARN)" || bad "R7f no firewall tool: exit $E2E_RC"
+    one_verdict_each "R7f"
+    scan_e2e_running r7_8332_9332_public_node.txt empty_input.txt
+    expect_lacks "R7g UFW unreadable: 8332 never PASS" "$(rpc_verdicts_for 8332)" "[PASS]"
+    one_verdict_each "R7g"
+    scan_e2e_running r7_8332_9332_public_node.txt e_clean_default_deny.txt "$HERE/stubs_firewalld"
+    expect_has "R7h firewalld: 9332 WARN" "$(rpc_verdicts_for 9332)" "[WARN]"
+    one_verdict_each "R7h"
 
     # ---- M1/L4: how the script is run -------------------------------------------------
     echo "-- invocation modes"

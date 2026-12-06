@@ -1,0 +1,12 @@
+# Red: round 7 tests against scripts/security-scan-2025-11-07.sh at ac6fd3f0 (unchanged on main 28b5e59d)
+== implementation under test: new ==
+FAIL - R7a public 8332+9332, UFW denies both: exit 1, critical=1: [FAIL] RPC port 8332 exposed to network (INSECURE!) [CRITICAL]|
+FAIL - R7a summary: critical='1'
+FAIL - R7a no 'exposed to network' FAIL: output has 'exposed to network (INSECURE!)': 
+FAIL - R7a: 2 verdicts for RPC port 8332: [FAIL] RPC port 8332 exposed to network (INSECURE!) [CRITICAL]|[WARN] RPC port 8332 (DIL mainnet RPC) is listening on a public address; UFW shows no rule allowing it, but other firewall layers (Docker, iptables, nftables, ufw before.rules) cannot be proven|
+FAIL - R7b seed allowlist: exit 1, critical=1: [FAIL] RPC port 8332 exposed to network (INSECURE!) [CRITICAL]|
+FAIL - R7b: 2 verdicts for RPC port 8332: [FAIL] RPC port 8332 exposed to network (INSECURE!) [CRITICAL]|[WARN] RPC port 8332 (DIL mainnet RPC) listening publicly, allowed in UFW from specific source(s) only: 203.0.113.7, 198.51.100.0/24 (verify these are trusted)|
+FAIL - R7c: 2 verdicts for RPC port 8332: [FAIL] RPC port 8332 exposed to network (INSECURE!) [CRITICAL]|[FAIL] RPC port 8332 (DIL mainnet RPC) allowed from Anywhere in UFW and listening on a public address (INSECURE!) [CRITICAL]|
+FAIL - R7d: 2 verdicts for RPC port 8332: [PASS] RPC port 8332 bound to localhost only|[PASS] RPC port 8332 (DIL mainnet RPC) not exposed: bound to loopback only|
+FAIL - R7e: 2 verdicts for RPC port 8332: [FAIL] RPC port 8332 exposed to network (INSECURE!) [CRITICAL]|[FAIL] RPC port 8332 (DIL mainnet RPC) is listening on a public address and UFW is inactive (INSECURE!) [CRITICAL]|
+== 164 passed, 9 failed ==

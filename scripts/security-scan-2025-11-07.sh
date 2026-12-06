@@ -266,8 +266,11 @@ report_ufw_verdicts() {
 }
 
 # Reasons (empty = no doubt) why UFW output cannot be trusted for exposure.
+# SECURITY_SCAN_DOCKER_SOCK exists only so the tests can point the socket probe away from
+# the host's real socket (a CI runner has one); unset, it is the standard path.
 detect_docker_reason() {
-    if command -v docker &> /dev/null || [ -S /var/run/docker.sock ]; then
+    local sock="${SECURITY_SCAN_DOCKER_SOCK:-/var/run/docker.sock}"
+    if command -v docker &> /dev/null || [ -S "$sock" ]; then
         echo "Docker is present: published container ports bypass UFW"
     fi
 }
@@ -496,10 +499,9 @@ check_network_security() {
         check_pass "Node is running"
 
         # Check listening ports (ss or netstat); states are matched per whole port
-        local net_states p2p_state rpc_state
-        net_states="$(port_listener_states "8444 18444 8332")"
+        local net_states p2p_state
+        net_states="$(port_listener_states "8444 18444")"
         p2p_state="$(state_of 8444 "$net_states")"
-        rpc_state="$(state_of 8332 "$net_states")"
         case "$p2p_state" in
             public)   check_pass "P2P port 8444 listening on a public address" ;;
             loopback) check_warn "P2P port 8444 is bound to loopback only (the node will not accept inbound connections)" ;;
@@ -512,13 +514,10 @@ check_network_security() {
             loopback) check_warn "P2P port 18444 is bound to loopback only (the node will not accept inbound connections)" ;;
             unknown)  check_warn "P2P port 18444 listeners could not be read (UNKNOWN)" ;;
         esac
-        # RPC: every listener must be loopback; one 0.0.0.0 listener is enough to fail
-        case "$rpc_state" in
-            loopback) check_pass "RPC port 8332 bound to localhost only" ;;
-            public)   check_fail "RPC port 8332 exposed to network (INSECURE!)" "CRITICAL" ;;
-            none)     check_warn "RPC port 8332 not listening (RPC may be disabled)" ;;
-            *)        check_warn "RPC port 8332 listeners could not be read (UNKNOWN)" ;;
-        esac
+        # RPC ports get no verdict here. Each RPC port (8332/18332/9332/19332) gets exactly
+        # ONE verdict, from the firewall section below, which weighs the listener AND the
+        # firewall. A listener-only verdict here once failed every seed whose firewall
+        # blocked a public RPC listener (seed scan, 6 Dec 2026).
     else
         check_warn "Node is not running (some checks skipped)"
     fi
