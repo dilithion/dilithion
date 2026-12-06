@@ -149,7 +149,34 @@ if [ "$FW_IMPL" != "old" ]; then
     done
 
     # ---- Listener detection (stub ss / netstat on PATH) ----------------------------------
-    SAFEPATH="$HERE/stubs:/usr/bin:/bin"
+    # Hermetic PATH. The scan PROBES the host for tools (ss, netstat, docker, iptables, ufw,
+    # ...). A test PATH that includes /usr/bin or /bin lets the CI runner's real tools leak in:
+    # on 6 Dec 2026 the Ubuntu runner's ss/netstat and docker turned two "tool absent" tests
+    # red. So tests only ever see (a) a stub dir and (b) HERMETIC: wrapper scripts for an
+    # ALLOWLIST of plain utilities, none of them a tool the scan probes.
+    HERMETIC="$(mktemp -d "$HERE/.hermetic_bin.XXXXXX")"
+    ALLOWED_TOOLS="awk basename bash cat chmod cut date df dirname env expr file find grep head id ls mkdir mktemp printf readlink rm sed sh sleep sort stat tail tee touch tr true false uname uniq wc whoami xargs"
+    PROBED_TOOLS="apt-get docker firewall-cmd getenforce ip6tables iptables ldd lsof netstat nft pgrep ss strings sudo systemctl ufw dilithion-node"
+    for t in $ALLOWED_TOOLS; do
+        real="$(PATH=/usr/bin:/bin command -v "$t" 2>/dev/null)" || continue
+        case "$real" in /*) ;; *) continue ;; esac   # skip shell builtins with no binary
+        printf '#!/bin/bash\nexec "%s" "$@"\n' "$real" > "$HERMETIC/$t"; chmod +x "$HERMETIC/$t"
+    done
+    SAFEPATH="$HERE/stubs:$HERMETIC"
+    # Guard: no probed tool may resolve to a real binary on any test PATH. On HERMETIC alone
+    # it must not resolve at all; on SAFEPATH only to the stub dir.
+    for t in $PROBED_TOOLS; do
+        case " $ALLOWED_TOOLS " in *" $t "*) bad "hermetic guard: probed tool '$t' is in ALLOWED_TOOLS" ;; esac
+        got="$( hash -r; PATH="$HERMETIC"; command -v "$t" 2>/dev/null )"
+        [ -z "$got" ] && ok "hermetic guard: $t absent on HERMETIC" || bad "hermetic guard: $t visible on HERMETIC: $got"
+        got="$( hash -r; PATH="$SAFEPATH"; command -v "$t" 2>/dev/null )"
+        case "$got" in ""|"$HERE"/stubs/*) ok "hermetic guard: $t on SAFEPATH is stub or absent" ;;
+                       *) bad "hermetic guard: $t on SAFEPATH resolves to a real binary: $got" ;; esac
+    done
+    # Static guard: no test line may put a system bin dir on PATH (the builder above reads
+    # /usr/bin:/bin only to locate the allowlisted tools).
+    leaks="$(grep -nE 'PATH="[^"]*(/usr/s?bin|[":]/bin|/usr/local)' "${BASH_SOURCE[0]}" | grep -v 'PATH=/usr/bin:/bin command -v' | grep -v 'leaks=')"
+    [ -z "$leaks" ] && ok "hermetic guard: no test sets PATH to a system bin dir" || bad "hermetic guard: system bin dir on a test PATH: $leaks"
     clean_env() {
         export STUB_IPT_INPUT="$FW/input_clean.txt" STUB_IPT_NAT="$FW/nat_clean.txt" \
                STUB_IP6_INPUT="$FW/input_clean.txt" STUB_NFT="$FW/nft_compat.txt" \
@@ -178,7 +205,7 @@ if [ "$FW_IMPL" != "old" ]; then
     expect_has "netstat fallback: ::1:9332 loopback" "$out" "9332=loopback"
     out="$( hash -r; clean_env; export STUB_SS_FAIL=1 STUB_NETSTAT_FAIL=1; PATH="$SAFEPATH"; rpc_listener_states )"
     expect_has "ss and netstat both fail: unknown" "$out" "8332=unknown"
-    out="$( hash -r; PATH="/usr/bin:/bin"; rpc_listener_states )"
+    out="$( hash -r; PATH="$HERMETIC"; rpc_listener_states )"
     expect_has "no ss and no netstat installed: unknown" "$out" "8332=unknown"
 
     # ---- detect_* wiring: they only shape WARN text now ----------------------------------
@@ -199,16 +226,16 @@ if [ "$FW_IMPL" != "old" ]; then
     expect_has "ip6tables extra ACCEPT -> doubt" "$out" "ip6tables"
     out="$( hash -r; clean_env; export STUB_NFT="$FW/nft_native.txt"; PATH="$SAFEPATH"; detect_firewall_doubts )"
     expect_has "native nft table -> doubt" "$out" "nftables"
-    out="$( hash -r; PATH="/usr/bin:/bin"; detect_firewall_doubts )"
+    out="$( hash -r; PATH="$HERMETIC"; detect_firewall_doubts )"
     expect_has "iptables not installed -> doubt" "$out" "not installed"
-    out="$( hash -r; PATH="$HERE/stubs_docker:/usr/bin:/bin"; detect_docker_reason )"
+    out="$( hash -r; PATH="$HERE/stubs_docker:$HERMETIC"; detect_docker_reason )"
     expect_has "docker on PATH -> reason" "$out" "Docker"
-    out="$( hash -r; PATH="/usr/bin:/bin"; detect_docker_reason )"
+    out="$( hash -r; PATH="$HERMETIC"; detect_docker_reason )"
     [ -z "$out" ] && ok "no docker: no reason" || bad "no docker: '$out'"
 
     # ---- check_ufw_firewall end to end (current shell, so counters are real) --------------
     echo "-- check_ufw_firewall wiring and counters"
-    CHECK_OUT="$(mktemp "$HERE/.check_out.XXXXXX")"; trap 'rm -f "$CHECK_OUT"' EXIT
+    CHECK_OUT="$(mktemp "$HERE/.check_out.XXXXXX")"; trap 'rm -f "$CHECK_OUT"; rm -rf "$HERMETIC"' EXIT
     CLEAN_UFW="$(cat "$FX/e_clean_default_deny.txt")"
     ALLOW_UFW="$(cat "$FX/q_allow_anywhere_8332.txt")"
     run_check() {   # $1 = ufw text; env for stubs already set by the caller; runs in THIS shell
@@ -371,7 +398,7 @@ if [ "$FW_IMPL" != "old" ]; then
     # ---- Round 6: the real script under `set -e`, exit code and summary counters -----------
     echo "-- round 6: bash \$SCAN end to end (exit code and summary)"
     E2E_HOME="$(mktemp -d "$HERE/.e2e_home.XXXXXX")"
-    trap 'rm -f "$CHECK_OUT"; rm -rf "$E2E_HOME"' EXIT
+    trap 'rm -f "$CHECK_OUT"; rm -rf "$E2E_HOME" "$HERMETIC"' EXIT
     scan_e2e() {  # <ss fixture> <ufw fixture>; sets E2E_RC, E2E_OUT, E2E_CRIT
         ( clean_env; export STUB_SS_OUT="$SSFX/$1" STUB_UFW_OUT="$FX/$2" STUB_PGREP_FAIL=1 \
               HOME="$E2E_HOME" DILITHION_BINARY_PATH="$HERE/stubs_bin/dilithion-node"
