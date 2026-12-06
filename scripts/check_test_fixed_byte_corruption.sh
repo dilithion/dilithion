@@ -34,7 +34,24 @@ ALLOWLIST=(
   # constructed here (schema byte 0x01 / 0x02 written into a zeroed buffer),
   # not read back from stored data, so there is no original value to collide.
   "src/test/tx_index_integration_tests.cpp|value[0] = 0x01;  // schema"
-  "src/test/tx_index_tests.cpp|value[0] = 0x02;"
+  "src/test/tx_index_tests.cpp|value[0] = 0x02;  // wrong schema"
+  # Fabricated hash fixtures (zeroed 32-byte buffer with one byte set), named
+  # "wrong" / "unknown" / "Bad": constructed, not read back, and the chain
+  # under test never contains them.
+  "src/test/chain_selector_tests.cpp|wrongHash.data[0] = 0xAB;  // distinct from C's 0xF2 seed"
+  "src/test/chain_selector_tests.cpp|unknown.data[0] = 0xFF;"
+  "src/test/legacy_vs_port_differential_tests.cpp|std::memset(hBad.data, 0, 32);  hBad.data[0]  = 0xC1; hBad.data[1]  = 1;"
+  "src/test/legacy_vs_port_differential_tests.cpp|std::memset(hGood.data, 0, 32); hGood.data[0] = 0xC2; hGood.data[1] = 1;"
+  # Magic bytes "SMP1" written into a fresh zeroed buffer to BUILD an envelope
+  # whose length field is wrong; the original is the zero fill, never 'S','M','P','1'.
+  "src/test/dna_propagation_tests.cpp|t[0]='S'; t[1]='M'; t[2]='P'; t[3]='1';"
+  # Fixed deterministic 8-byte "wrong truncated hash" metadata values: the
+  # expected value is HashForHeight(h) (all 0x04 / the fixed genesis prefix),
+  # which is never all 0xFE or all 0xCC.
+  "src/test/coinstatsindex_tests.cpp|std::memset(&value[5], 0xFE, 8);   // wrong truncated hash"
+  "src/test/tx_index_tests.cpp|std::memset(&value[5], 0xCC, 8);   // wrong truncated hash"
+  # message[i] = i in that test, so message[0] is the fixed value 0; 0xFF differs.
+  "src/test/wallet_tests.cpp|message[0] = 0xFF;"
 )
 
 # scan_stream <label>  : reads a C++ source on stdin, prints flagged lines as
@@ -44,36 +61,67 @@ scan_stream() {
     { line[NR] = $0 }
     function trim(s) { sub(/^[ \t]+/, "", s); sub(/[ \t]+$/, "", s); return s }
     function flips(s) { return (s ~ /\^/ || s ~ /~/) }
+    # Remove // and /* */ comment text (block comments may span lines) so a
+    # caret in a comment never counts as a flip.
+    function strip(s,   out, c, n, k) {
+      out = ""; n = length(s); k = 1
+      while (k <= n) {
+        if (inblock) {
+          c = index(substr(s, k), "*/")
+          if (c == 0) return out
+          k += c + 1; inblock = 0
+        } else if (substr(s, k, 2) == "//") { return out
+        } else if (substr(s, k, 2) == "/*") { inblock = 1; k += 2
+        } else { out = out substr(s, k, 1); k++ }
+      }
+      return out
+    }
     END {
-      kw = "corrupt|tamper|flip|mutat|forge|modif|scribbl"
+      # Context words: the test says it is breaking something on purpose.
+      kw = "corrupt|tamper|flip|mutat|forge|modif|scribbl|bad|wrong|invalid|broken|garbage|malformed"
+      inblock = 0
+      for (i = 1; i <= NR; i++) clean[i] = strip(line[i])
       for (i = 1; i <= NR; i++) {
-        # Pattern A: seekp then write/put in the next 8 lines, no flip in window.
-        if (line[i] ~ /seekp[ \t]*\(/) {
-          wstart = 0; window = ""
-          for (j = (i > 8 ? i - 8 : 1); j <= i + 8 && j <= NR; j++) {
-            window = window "\n" line[j]
-            if (j >= i && !wstart && line[j] ~ /\.(write|put)[ \t]*\(/) wstart = j
-          }
-          if (wstart && !flips(window)) {
-            # report the literal that feeds the write: nearest preceding
-            # "= <literal>;" line in the window, else the write line itself.
-            rep = wstart
-            for (j = i; j <= wstart; j++)
-              if (line[j] ~ /=[ \t]*(static_cast<[^>]+>\()?(0x[0-9A-Fa-f]+|\x27.\x27|[0-9]+)\)?[ \t]*;/) rep = j
-            print label "|" rep "|" trim(line[rep])
+        # Pattern A: seekp then write/put within 8 lines. The write is OK only if
+        # the ^ or ~ is on the write statement itself, or on an assignment to the
+        # variable being written (code only, comments stripped).
+        if (clean[i] ~ /seekp[ \t]*\(/) {
+          wstart = 0
+          for (j = i; j <= i + 8 && j <= NR; j++)
+            if (clean[j] ~ /\.(write|put)[ \t]*\(/) { wstart = j; break }
+          if (wstart) {
+            ok = flips(clean[wstart])
+            if (!ok) {
+              v = ""
+              if (match(clean[wstart], /&[ \t]*[A-Za-z_][A-Za-z_0-9]*/)) {
+                v = substr(clean[wstart], RSTART, RLENGTH); sub(/^&[ \t]*/, "", v)
+              } else if (match(clean[wstart], /\.(write|put)[ \t]*\([ \t]*[A-Za-z_][A-Za-z_0-9]*/)) {
+                v = substr(clean[wstart], RSTART, RLENGTH); sub(/^.*\([ \t]*/, "", v)
+              }
+              if (v != "")
+                for (j = (i > 16 ? i - 16 : 1); j < wstart && !ok; j++)
+                  if (clean[j] ~ ("(^|[^A-Za-z_0-9])" v "[ \t]*[^ \t=A-Za-z0-9_]?=[^=]") && flips(clean[j])) ok = 1
+            }
+            if (!ok) {
+              # report the literal that feeds the write: nearest "= <literal>;"
+              rep = wstart
+              for (j = i; j <= wstart; j++)
+                if (clean[j] ~ /=[ \t]*(static_cast<[^>]+>\()?(0x[0-9A-Fa-f]+|\x27.\x27|[0-9]+)\)?[ \t]*;/) rep = j
+              print label "|" rep "|" trim(line[rep])
+            }
           }
         }
         # Pattern B: literal assignment near a corruption keyword.
-        isassign = (line[i] ~ /\][ \t]*=[ \t]*(static_cast<[^>]+>\()?(0x[0-9A-Fa-f]+|\x27.\x27|[0-9]+)\)?[ \t]*;/)
+        isassign = (clean[i] ~ /\][ \t]*=[ \t]*(static_cast<[^>]+>\()?(0x[0-9A-Fa-f]+|\x27.\x27|[0-9]+)\)?[ \t]*;/)
         # memset of a NONZERO constant over a short region (< 32 bytes). A
         # 32-byte-or-longer constant (a fabricated hash) collides with a real
         # digest with probability 2^-256, so those are not flagged.
         ismemset = 0
-        if (line[i] ~ /memset[ \t]*\([^,]+,[ \t]*(0x0*[1-9A-Fa-f][0-9A-Fa-f]*|[1-9][0-9]*),[ \t]*[0-9]+[ \t]*\)/) {
-          mlen = line[i]; sub(/\)[^)]*$/, "", mlen); sub(/^.*,[ \t]*/, "", mlen)
+        if (clean[i] ~ /memset[ \t]*\([^,]+,[ \t]*(0x0*[1-9A-Fa-f][0-9A-Fa-f]*|[1-9][0-9]*),[ \t]*[0-9]+[ \t]*\)/) {
+          mlen = clean[i]; sub(/\)[^)]*$/, "", mlen); sub(/^.*,[ \t]*/, "", mlen)
           if (mlen + 0 < 32) ismemset = 1
         }
-        if ((isassign || ismemset) && !flips(line[i])) {
+        if ((isassign || ismemset) && !flips(clean[i])) {
           ctx = ""
           for (j = (i > 3 ? i - 3 : 1); j <= i; j++) ctx = ctx "\n" tolower(line[j])
           if (ctx ~ kw) print label "|" i "|" trim(line[i])
@@ -166,10 +214,28 @@ fi
 
 cd "$(dirname "$0")/.." || exit 2
 hits=""
+raw=""
 while IFS= read -r f; do
-  h=$(scan_stream "$f" < "$f" | filter_allowlist)
+  r=$(scan_stream "$f" < "$f")
+  [ -n "$r" ] && raw="$raw$r"$'\n'
+  h=$(printf '%s\n' "$r" | filter_allowlist)
   [ -n "$h" ] && hits="$hits$h"$'\n'
 done < <(find src/test -type f \( -name '*.cpp' -o -name '*.h' \) | sort)
+
+# An allowlist entry that no longer matches any flagged line is stale and
+# would silently re-allow a future instance: report it as an error.
+unused=""
+for e in "${ALLOWLIST[@]}"; do
+  p="${e%%|*}"; t="${e#*|}"
+  printf '%s\n' "$raw" | awk -F'|' -v p="$p" -v t="$t" '
+    { path = $1; txt = $0; sub(/^[^|]*\|[^|]*\|/, "", txt); if (path == p && txt == t) found = 1 }
+    END { exit found ? 0 : 1 }' || unused="$unused  unused allowlist entry: $e"$'\n'
+done
+if [ -n "$unused" ]; then
+  echo "FAIL: stale allowlist entries (remove them):"
+  printf '%s' "$unused"
+  [ -z "$hits" ] && exit 1
+fi
 
 if [ -n "$hits" ]; then
   echo "FAIL: test corrupts data by writing a fixed value (a no-op 1 time in 2^bits"
