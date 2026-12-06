@@ -266,8 +266,11 @@ report_ufw_verdicts() {
 }
 
 # Reasons (empty = no doubt) why UFW output cannot be trusted for exposure.
+# SECURITY_SCAN_DOCKER_SOCK exists only so the tests can point the socket probe away from
+# the host's real socket (a CI runner has one); unset, it is the standard path.
 detect_docker_reason() {
-    if command -v docker &> /dev/null || [ -S /var/run/docker.sock ]; then
+    local sock="${SECURITY_SCAN_DOCKER_SOCK:-/var/run/docker.sock}"
+    if command -v docker &> /dev/null || [ -S "$sock" ]; then
         echo "Docker is present: published container ports bypass UFW"
     fi
 }

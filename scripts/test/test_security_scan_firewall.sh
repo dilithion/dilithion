@@ -163,6 +163,15 @@ if [ "$FW_IMPL" != "old" ]; then
         printf '#!/bin/bash\nexec "%s" "$@"\n' "$real" > "$HERMETIC/$t"; chmod +x "$HERMETIC/$t"
     done
     SAFEPATH="$HERE/stubs:$HERMETIC"
+    # The scan also probes one absolute path, the Docker socket. A hermetic PATH cannot hide
+    # it (the CI runner has /var/run/docker.sock; 6 Dec 2026 run 47601938275 failed "no
+    # docker" on it), so every test, end-to-end runs included, points it at a missing path.
+    export SECURITY_SCAN_DOCKER_SOCK="$HERMETIC/no-docker.sock"
+    # Guard: every host path the scan probes must be overridable. The socket literal may
+    # appear only as the override's default; a new bare probe of it fails here.
+    socklits="$(grep -n '/var/run/docker.sock' "$SCAN" | grep -v 'SECURITY_SCAN_DOCKER_SOCK:-/var/run/docker.sock}')"
+    [ -z "$socklits" ] && ok "hermetic guard: docker socket probed only through its override" \
+        || bad "hermetic guard: bare docker socket probe in the scan: $socklits"
     # Guard: no probed tool may resolve to a real binary on any test PATH. On HERMETIC alone
     # it must not resolve at all; on SAFEPATH only to the stub dir.
     for t in $PROBED_TOOLS; do
@@ -232,6 +241,15 @@ if [ "$FW_IMPL" != "old" ]; then
     expect_has "docker on PATH -> reason" "$out" "Docker"
     out="$( hash -r; PATH="$HERMETIC"; detect_docker_reason )"
     [ -z "$out" ] && ok "no docker: no reason" || bad "no docker: '$out'"
+    # The override must really be read: a socket at the override path, no docker binary.
+    SOCKDIR="$(mktemp -d "$HERE/.sock.XXXXXX")"
+    if python3 -c 'import socket,sys; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1])' "$SOCKDIR/d.sock" 2>/dev/null; then
+        out="$( hash -r; SECURITY_SCAN_DOCKER_SOCK="$SOCKDIR/d.sock"; PATH="$HERMETIC"; detect_docker_reason )"
+        expect_has "docker socket at override path -> reason" "$out" "Docker"
+    else
+        echo "skip - docker socket at override path (no AF_UNIX python3 on this host)"
+    fi
+    rm -rf "$SOCKDIR"
 
     # ---- check_ufw_firewall end to end (current shell, so counters are real) --------------
     echo "-- check_ufw_firewall wiring and counters"
