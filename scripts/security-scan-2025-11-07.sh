@@ -229,12 +229,11 @@ ufw_rpc_verdicts() {
                 printf "PASS||RPC port %d (%s) not exposed: %s%s\n", p, lbl, (st == "loopback" ? "bound to loopback only" : "not listening"), note
             } else if (anyallow[k]) {
                 printf "FAIL|CRITICAL|RPC port %d (%s) allowed from Anywhere in UFW and %s (INSECURE!)\n", p, lbl, (st == "public" ? "listening on a public address" : "listener state unknown")
-            } else if (policy == "allow" && !denyany[k]) {
-                printf "FAIL|HIGH|RPC port %d (%s) not blocked and UFW default incoming policy is allow (INSECURE!)\n", p, lbl
+            } else if (policy == "allow" && !(blk4[k] && blk6[k])) {
+                # default allow needs an unscoped DENY for BOTH v4 and v6; a scoped or one-family DENY is not enough
+                printf "FAIL|HIGH|RPC port %d (%s) is listening publicly and UFW default incoming policy is allow without an unscoped DENY for both IPv4 and IPv6 (INSECURE!)\n", p, lbl
             } else if (spec[k] != "") {
                 printf "WARN||RPC port %d (%s) listening publicly, allowed in UFW from specific source(s) only: %s (verify these are trusted)\n", p, lbl, spec[k]
-            } else if (policy == "allow" && !(blk4[k] && blk6[k])) {
-                printf "WARN||RPC port %d (%s) listening publicly; UFW default incoming policy is allow and the DENY rules do not cover every interface and both IP families (UNKNOWN, not proven safe)\n", p, lbl
             } else if (policy != "deny" && policy != "reject" && policy != "allow") {
                 printf "WARN||RPC port %d (%s): UFW default incoming policy could not be read (UNKNOWN, not proven safe)\n", p, lbl
             } else if (st == "unknown") {
@@ -370,8 +369,10 @@ port_listener_states() {
             if (a !~ /:[0-9]+$/) next
             port = a; sub(/.*:/, "", port)
             host = a; sub(/:[0-9]+$/, "", host)
+            sub(/%[^:]*$/, "", host)         # drop a %zone / %interface suffix
+            gsub(/[\[\]]/, "", host)         # drop IPv6 brackets
             for (i = 1; i <= np; i++) if (port == P[i]) {
-                if (host ~ /^(::ffff:)?127\./ || host == "[::1]" || host == "::1") lo[i] = 1
+                if (host ~ /^(::ffff:)?127\./ || host == "::1") lo[i] = 1
                 else pub[i] = 1
             }
         }
@@ -393,9 +394,12 @@ state_of() {
     echo unknown
 }
 
-# UFW inactive: there is no firewall to lean on, so a public RPC listener is a FAIL.
+# Four-port listener check for hosts where UFW rules cannot be relied on.
+# $2 = "inactive" (UFW installed but inactive: public listener is a FAIL) or
+#      "none" (no UFW on this host, e.g. firewalld or no firewall: public listener is a WARN).
 report_rpc_without_ufw() {
-    local states="$1" entry port state
+    local states="$1" mode="${2:-inactive}" entry port state why
+    if [ "$mode" = inactive ]; then why="UFW is inactive"; else why="there is no UFW on this host to rely on"; fi
     for entry in $states; do
         port="${entry%%=*}"; state="${entry##*=}"
         case "$port" in
@@ -405,8 +409,13 @@ report_rpc_without_ufw() {
             19332) port="19332 (DilV testnet RPC)" ;;
         esac
         case "$state" in
-            public)  check_fail "RPC port $port is listening on a public address and UFW is inactive (INSECURE!)" "CRITICAL" ;;
-            unknown) check_warn "RPC port $port: listeners could not be read and UFW is inactive (UNKNOWN, not proven safe)" ;;
+            public)
+                if [ "$mode" = inactive ]; then
+                    check_fail "RPC port $port is listening on a public address and $why (INSECURE!)" "CRITICAL"
+                else
+                    check_warn "RPC port $port is listening on a public address and $why; verify the host firewall (iptables, nftables, firewalld, cloud rules)"
+                fi ;;
+            unknown) check_warn "RPC port $port: listeners could not be read and $why (UNKNOWN, not proven safe)" ;;
             *)       check_pass "RPC port $port not exposed: $([ "$state" = loopback ] && echo 'bound to loopback only' || echo 'not listening')" ;;
         esac
     done
@@ -424,7 +433,7 @@ check_ufw_firewall() {
         report_ufw_verdicts < <(printf '%s\n' "$ufw_text" | ufw_rpc_verdicts "$(detect_docker_reason)" "$doubts" "$states")
     elif printf '%s\n' "$ufw_text" | grep -q "Status: inactive"; then
         check_warn "UFW firewall is inactive"
-        report_rpc_without_ufw "$states"
+        report_rpc_without_ufw "$states" inactive
     else
         check_warn "UFW status could not be read (run the scan as root): firewall exposure UNKNOWN, not proven safe"
         report_ufw_verdicts < <(ufw_rpc_verdicts "" "" "$states" < /dev/null)
@@ -488,13 +497,20 @@ check_network_security() {
 
         # Check listening ports (ss or netstat); states are matched per whole port
         local net_states p2p_state rpc_state
-        net_states="$(port_listener_states "8444 8332")"
+        net_states="$(port_listener_states "8444 18444 8332")"
         p2p_state="$(state_of 8444 "$net_states")"
         rpc_state="$(state_of 8332 "$net_states")"
         case "$p2p_state" in
-            loopback|public) check_pass "P2P port 8444 listening" ;;
-            none)            check_warn "P2P port 8444 not listening (node may not accept connections)" ;;
-            *)               check_warn "P2P port 8444 listeners could not be read (UNKNOWN)" ;;
+            public)   check_pass "P2P port 8444 listening on a public address" ;;
+            loopback) check_warn "P2P port 8444 is bound to loopback only (the node will not accept inbound connections)" ;;
+            none)     check_warn "P2P port 8444 not listening (node may not accept connections)" ;;
+            *)        check_warn "P2P port 8444 listeners could not be read (UNKNOWN)" ;;
+        esac
+        # testnet P2P: silent when not listening (a mainnet node does not use it)
+        case "$(state_of 18444 "$net_states")" in
+            public)   check_pass "P2P port 18444 listening on a public address" ;;
+            loopback) check_warn "P2P port 18444 is bound to loopback only (the node will not accept inbound connections)" ;;
+            unknown)  check_warn "P2P port 18444 listeners could not be read (UNKNOWN)" ;;
         esac
         # RPC: every listener must be loopback; one 0.0.0.0 listener is enough to fail
         case "$rpc_state" in
@@ -524,8 +540,10 @@ check_network_security() {
         else
             check_warn "firewalld is inactive"
         fi
+        report_rpc_without_ufw "$(rpc_listener_states)" none
     else
         check_warn "No firewall detected (ufw or firewalld)"
+        report_rpc_without_ufw "$(rpc_listener_states)" none
     fi
 }
 
@@ -766,6 +784,8 @@ check_monitoring_security() {
         case "$(state_of 9090 "$(port_listener_states 9090)")" in
             loopback) check_pass "Prometheus bound to localhost only (secure)" ;;
             public)   check_warn "Prometheus exposed to network (consider restricting access)" ;;
+            none)     ;;
+            *)        check_warn "Prometheus port 9090 listeners could not be read (UNKNOWN)" ;;
         esac
     else
         check_warn "Prometheus not running (monitoring recommended)"
