@@ -578,6 +578,61 @@ if [ "$FW_IMPL" != "old" ]; then
     expect_has   "R8e rpcallowip only: WARN ignored" "$(cfg_verdicts)" "ignored by this node"
     clear_conf
 
+    # ---- Round 8 fold (review of PR 235): detection must fail closed; DilV; conf parsing ----
+    echo "-- round 8 fold: tri-state --public-api detection, dilv-node, conf parsing"
+    unk_verdicts() { printf '%s\n' "$E2E_OUT" | grep -E '\[(PASS|WARN|FAIL)\]' | grep -F 'could not read the node command line'; }
+    secure_pass() { printf '%s\n' "$E2E_OUT" | grep -F '[PASS]' | grep -F 'RPC configuration appears secure'; }
+    write_conf
+    # F1: node process exists, `pgrep -xa` prints an empty command line, no /proc cmdline: UNKNOWN
+    STUB_PGREP_CMDLINE="" scan_e2e_running r4_clean_node.txt e_clean_default_deny.txt
+    [ "$(unk_verdicts | grep -c .)" -eq 1 ] && ok "F1 empty command line: exactly one UNKNOWN WARN" || bad "F1 $(unk_verdicts | grep -c .) UNKNOWN verdicts"
+    expect_has   "F1 UNKNOWN WARN says RPC not proven private" "$(unk_verdicts)" "RPC not proven private"
+    [ -z "$(secure_pass)" ] && ok "F1 no 'RPC configuration appears secure' PASS" || bad "F1 secure PASS printed: $(secure_pass)"
+    [ "$E2E_RC" -eq 0 ] && ok "F1 exit 0 (WARN only)" || bad "F1 exit $E2E_RC"
+    one_verdict_each "F1"
+    # F2: pgrep -a fails outright (old procps / busybox)
+    STUB_PGREP_A_FAIL=1 scan_e2e_running r4_clean_node.txt e_clean_default_deny.txt
+    [ "$(unk_verdicts | grep -c .)" -eq 1 ] && ok "F2 pgrep -a failing: exactly one UNKNOWN WARN" || bad "F2 $(unk_verdicts | grep -c .) UNKNOWN verdicts"
+    [ -z "$(secure_pass)" ] && ok "F2 no secure PASS" || bad "F2 secure PASS printed"
+    # F3: no node process found while the config check runs: no secure PASS
+    scan_e2e r4_clean_node.txt e_clean_default_deny.txt
+    [ -z "$(secure_pass)" ] && ok "F3 node not running: no secure PASS" || bad "F3 secure PASS printed with no node found"
+    [ "$(unk_verdicts | grep -c .)" -eq 1 ] && ok "F3 node not running: exactly one UNKNOWN WARN" || bad "F3 $(unk_verdicts | grep -c .) UNKNOWN verdicts"
+    # F3b: unknown plus ignored settings: still exactly one config verdict, still no PASS
+    write_conf "rpcbind=0.0.0.0"
+    STUB_PGREP_CMDLINE="" scan_e2e_running r4_clean_node.txt e_clean_default_deny.txt
+    [ "$(cfg_verdicts | grep -c .)" -eq 1 ] && ok "F3b unknown + rpcbind: one config verdict" || bad "F3b $(cfg_verdicts | grep -c .) config verdicts"
+    [ -z "$(secure_pass)" ] && ok "F3b no secure PASS" || bad "F3b secure PASS printed"
+    # F4: DilV node with --public-api: one WARN naming dilv-node
+    write_conf
+    STUB_PGREP_DILV_CMDLINE="/usr/local/bin/dilv-node --relay-only --public-api" \
+        scan_e2e_running r4_clean_node.txt e_clean_default_deny.txt
+    [ "$(api_verdicts | grep -c .)" -eq 1 ] && ok "F4 dilv-node --public-api: exactly one verdict" || bad "F4 $(api_verdicts | grep -c .) --public-api verdicts"
+    expect_has   "F4 verdict is WARN" "$(api_verdicts)" "[WARN]"
+    expect_has   "F4 verdict names dilv-node" "$(api_verdicts)" "dilv-node"
+    expect_lacks "F4 verdict does not blame dilithion-node" "$(api_verdicts)" "dilithion-node"
+    [ -z "$(secure_pass)" ] && ok "F4 no secure PASS" || bad "F4 secure PASS printed"
+    one_verdict_each "F4"
+    # F5: plain dilithion-node plus a plain dilv-node: definite no, PASS, and it names only the DIL conf
+    STUB_PGREP_DILV_CMDLINE="/usr/local/bin/dilv-node --relay-only" \
+        scan_e2e_running r4_clean_node.txt e_clean_default_deny.txt
+    [ -n "$(secure_pass)" ] && ok "F5 both nodes readable, no flag: PASS" || bad "F5 no secure PASS"
+    expect_has   "F5 PASS says DilV conf is not checked" "$(secure_pass)" "DilV conf not checked"
+    [ "$(api_verdicts | grep -c .)" -eq 0 ] && ok "F5 no --public-api verdict" || bad "F5 unexpected verdict"
+    # F6: WARN says REST is public too
+    STUB_PGREP_CMDLINE="/usr/local/bin/dilithion-node --public-api" \
+        scan_e2e_running r4_clean_node.txt e_clean_default_deny.txt
+    expect_has   "F6 --public-api WARN mentions REST" "$(api_verdicts)" "REST"
+    expect_has   "F6 --public-api WARN names dilithion-node" "$(api_verdicts)" "dilithion-node"
+    # F7: commented lines are not settings; `rpcbind = ::` (spaces, other address) is
+    write_conf "#rpcbind=0.0.0.0" "  # rpcallowip=10.0.0.0/8"
+    scan_e2e_running r4_clean_node.txt e_clean_default_deny.txt
+    [ -n "$(secure_pass)" ] && ok "F7 commented rpcbind/rpcallowip: PASS" || bad "F7 commented lines treated as settings: $(cfg_verdicts)"
+    write_conf "rpcbind = ::"
+    scan_e2e_running r4_clean_node.txt e_clean_default_deny.txt
+    expect_has   "F7 'rpcbind = ::' (any address): WARN ignored" "$(cfg_verdicts)" "ignored by this node"
+    clear_conf
+
     # ---- M1/L4: how the script is run -------------------------------------------------
     echo "-- invocation modes"
     out="$( cat "$SCAN" | env -u SECURITY_SCAN_LIB_ONLY bash -s -- --help 2>&1 )"
