@@ -635,6 +635,7 @@ check_data_directory_security() {
 # 5. RPC Security
 check_rpc_security() {
     print_section "5. RPC Security"
+    detect_public_api
 
     # Check if config file exists
     if [ -f "$CONFIG_FILE" ]; then
@@ -657,14 +658,16 @@ check_rpc_security() {
 
         # RPC bind settings. This node NEVER reads rpcbind or rpcallowip (grep src/ finds
         # neither): the RPC server binds 127.0.0.1 unless the node runs with --public-api
-        # (src/rpc/server.cpp:510-516; REST: src/api/http_server.cpp:98-104). A check of a
+        # (src/rpc/server.cpp:510-516; REST: src/api/http_server.cpp:127-132). A check of a
         # setting the binary ignores is a false verdict, so these settings are a WARN (stale
         # config), never a FAIL. Real exposure is judged once per RPC port by the firewall
-        # section (listener + firewall). A --public-api node never gets the "secure" PASS.
-        if grep -q "rpcbind=0.0.0.0" "$CONFIG_FILE" || grep -q "rpcallowip=" "$CONFIG_FILE"; then
+        # section (listener + firewall). The "secure" PASS needs a DEFINITE "no --public-api".
+        # Only uncommented lines count; rpcbind with any address counts. Only the DIL conf is
+        # read here: the scan has no DilV (dilv.conf) path.
+        if grep -Eq '^[[:space:]]*(rpcbind|rpcallowip)[[:space:]]*=' "$CONFIG_FILE"; then
             check_warn "rpcbind/rpcallowip set in $CONFIG_FILE: ignored by this node (RPC binds 127.0.0.1 unless --public-api; src/rpc/server.cpp:510-516)"
-        elif ! node_runs_public_api; then
-            check_pass "RPC configuration appears secure (no rpcbind/rpcallowip set; this node ignores them anyway)"
+        elif [ "$PUBLIC_API_STATE" = "no" ]; then
+            check_pass "RPC configuration appears secure (no rpcbind/rpcallowip in the DIL conf; the node ignores them anyway; DilV conf not checked)"
         fi
     else
         check_warn "Configuration file does not exist (using defaults)"
@@ -672,15 +675,40 @@ check_rpc_security() {
 
     # --public-api makes the RPC and REST servers listen on all interfaces. One WARN here; the
     # CRITICAL, if the port is really reachable, comes from the firewall section (one verdict
-    # per RPC port).
-    if node_runs_public_api; then
-        check_warn "Node started with --public-api: RPC is offered on all interfaces; exposure depends on the firewall verdict for each RPC port above (src/rpc/server.cpp:510-513)"
-    fi
+    # per RPC port). Unknown never reads as safe.
+    case "$PUBLIC_API_STATE" in
+        yes) check_warn "Node started with --public-api ($PUBLIC_API_WHO): RPC is offered on all interfaces (REST is public too); exposure depends on the firewall verdict for each RPC port" ;;
+        unknown) check_warn "could not read the node command line: --public-api unknown, RPC not proven private" ;;
+    esac
 }
 
-# True when the running dilithion-node was started with --public-api (read from its command line).
-node_runs_public_api() {
-    pgrep -xa "dilithion-node" 2>/dev/null | grep -qE '(^|[[:space:]])--public-api([[:space:]]|$)'
+# Sets PUBLIC_API_STATE (yes|no|unknown) and PUBLIC_API_WHO (binaries that have the flag).
+# Both dilithion-node and dilv-node parse the flag as an exact string (dilithion-node.cpp, and
+# dilv-node.cpp:784). The command line comes from `pgrep -xa`, else /proc/<pid>/cmdline.
+# "no" only when at least one node is found and every found node's command line was read.
+detect_public_api() {
+    PUBLIC_API_STATE="no"; PUBLIC_API_WHO=""
+    local name pids pid cmd found=0 unreadable=0
+    for name in dilithion-node dilv-node; do
+        pids="$(pgrep -x "$name" 2>/dev/null)" || pids=""
+        [ -n "$pids" ] || continue
+        found=1
+        cmd="$(pgrep -xa "$name" 2>/dev/null | sed 's/^[0-9]* *//')" || cmd=""
+        if [ -z "${cmd//[[:space:]]/}" ]; then
+            cmd=""
+            for pid in $pids; do
+                [ -r "/proc/$pid/cmdline" ] && cmd="$cmd $(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null)"
+            done
+        fi
+        if [ -z "${cmd//[[:space:]]/}" ]; then
+            unreadable=1
+        elif printf '%s\n' "$cmd" | grep -qE '(^|[[:space:]])--public-api([[:space:]]|$)'; then
+            PUBLIC_API_WHO="${PUBLIC_API_WHO:+$PUBLIC_API_WHO, }$name"
+        fi
+    done
+    if [ -n "$PUBLIC_API_WHO" ]; then PUBLIC_API_STATE="yes"
+    elif [ "$found" -eq 0 ] || [ "$unreadable" -eq 1 ]; then PUBLIC_API_STATE="unknown"
+    fi
 }
 
 # 6. System Security

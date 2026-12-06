@@ -265,9 +265,40 @@ ok   - R8d one verdict for the config subject
 ok   - R8d no --public-api verdict
 ok   - R8e rpcallowip only: exit 0
 ok   - R8e rpcallowip only: WARN ignored
+-- round 8 fold: tri-state --public-api detection, dilv-node, conf parsing
+ok   - F1 empty command line: exactly one UNKNOWN WARN
+ok   - F1 UNKNOWN WARN says RPC not proven private
+ok   - F1 no 'RPC configuration appears secure' PASS
+ok   - F1 exit 0 (WARN only)
+ok   - F1: one verdict for RPC port 8332
+ok   - F1: one verdict for RPC port 18332
+ok   - F1: one verdict for RPC port 9332
+ok   - F1: one verdict for RPC port 19332
+ok   - F2 pgrep -a failing: exactly one UNKNOWN WARN
+ok   - F2 no secure PASS
+ok   - F3 node not running: no secure PASS
+ok   - F3 node not running: exactly one UNKNOWN WARN
+ok   - F3b unknown + rpcbind: one config verdict
+ok   - F3b no secure PASS
+ok   - F4 dilv-node --public-api: exactly one verdict
+ok   - F4 verdict is WARN
+ok   - F4 verdict names dilv-node
+ok   - F4 verdict does not blame dilithion-node
+ok   - F4 no secure PASS
+ok   - F4: one verdict for RPC port 8332
+ok   - F4: one verdict for RPC port 18332
+ok   - F4: one verdict for RPC port 9332
+ok   - F4: one verdict for RPC port 19332
+ok   - F5 both nodes readable, no flag: PASS
+ok   - F5 PASS says DilV conf is not checked
+ok   - F5 no --public-api verdict
+ok   - F6 --public-api WARN mentions REST
+ok   - F6 --public-api WARN names dilithion-node
+ok   - F7 commented rpcbind/rpcallowip: PASS
+ok   - F7 'rpcbind = ::' (any address): WARN ignored
 -- invocation modes
 ok   - M1 cat script | bash -s -- --help prints usage
 ok   - M1 bash -c "$(cat script)" --help prints usage
 ok   - L4 SECURITY_SCAN_LIB_ONLY ignored when the script is run directly
 ok   - L4 SECURITY_SCAN_LIB_ONLY ignored when the script is piped
-== 261 passed, 0 failed ==
+== 291 passed, 0 failed ==
