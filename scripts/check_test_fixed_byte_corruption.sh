@@ -114,6 +114,32 @@ f.write(reinterpret_cast<const char*>(&flipped), 1);'
 sig[100] = 0x01;'
   goodB='// corrupt the signature
 sig[100] ^= 0x01;'
+  # Round-2 cases. bad-C: the original is read, but the constant is what is
+  # written, and "^ 0xFF" appears only in a comment. bad-D: a "bad signature"
+  # test (keyword "bad", not "corrupt") writing a fixed byte. good-C: the xor
+  # is on the assignment of the variable that is written.
+  local badC badD goodC
+  badC='f.seekg(n - 1);
+f.read(reinterpret_cast<char*>(&original), 1);
+// should be original ^ 0xFF but we write a constant
+/* ~original */
+const uint8_t flipped = 0xCC;
+f.seekp(n - 1);
+f.write(reinterpret_cast<const char*>(&flipped), 1);'
+  badD='// bad signature must be rejected
+sig[5] = 0xCC;'
+  goodC='f.seekg(n - 1);
+f.read(reinterpret_cast<char*>(&original), 1);
+uint8_t flipped = original;
+flipped ^= 0xFF;
+f.seekp(n - 1);
+f.write(reinterpret_cast<const char*>(&flipped), 1);'
+  out=$(printf '%s\n' "$badC" | scan_stream selftest-bad-C)
+  [ -n "$out" ] || { echo "SELF-TEST FAIL: comment-only xor snippet was accepted"; rc=2; }
+  out=$(printf '%s\n' "$badD" | scan_stream selftest-bad-D)
+  [ -n "$out" ] || { echo "SELF-TEST FAIL: 'bad signature' literal snippet was accepted"; rc=2; }
+  out=$(printf '%s\n' "$goodC" | scan_stream selftest-good-C)
+  [ -z "$out" ] || { echo "SELF-TEST FAIL: xor-on-written-variable snippet was rejected: $out"; rc=2; }
   out=$(printf '%s\n' "$bad" | scan_stream selftest-bad-A)
   [ -n "$out" ] || { echo "SELF-TEST FAIL: pattern A bad snippet was accepted"; rc=2; }
   out=$(printf '%s\n' "$good" | scan_stream selftest-good-A)
