@@ -336,23 +336,35 @@ detect_firewall_doubts() {
     printf '%s' "$joined"
 }
 
-# Prints "8332=<state> 18332=<state> 9332=<state> 19332=<state>" where state is
+# Prints the listening-socket table (local address in field 4) from ss, else netstat.
+# A tool is trusted only if it exits 0 AND printed something (header or a row): `ss` that
+# exits 0 with no output must not read as "nothing is listening". Fails if neither works.
+listener_table() {
+    local out
+    if command -v ss &> /dev/null && out="$(ss -ltn 2>/dev/null)" && [ -n "$out" ]; then
+        printf '%s\n' "$out"
+    elif command -v netstat &> /dev/null && out="$(netstat -ltn 2>/dev/null)" && [ -n "$out" ]; then
+        printf '%s\n' "$out"
+    else
+        return 1
+    fi
+}
+
+# $1 = space-separated ports. Prints "<port>=<state> ..." where state is
 #   loopback  every listener on the port is 127.x or ::1
 #   public    at least one listener is on any other address (0.0.0.0, ::, *, a LAN IP)
 #   none      nothing listens on the port
 #   unknown   neither ss nor netstat could be read
-rpc_listener_states() {
-    local out
-    if command -v ss &> /dev/null && out="$(ss -ltn 2>/dev/null)"; then
-        :
-    elif command -v netstat &> /dev/null && out="$(netstat -ltn 2>/dev/null)"; then
-        :
-    else
-        echo "8332=unknown 18332=unknown 9332=unknown 19332=unknown"
+# Ports are compared as whole numbers, never as substrings (8332 is not 18332).
+port_listener_states() {
+    local ports="$1" table p out=""
+    if ! table="$(listener_table)"; then
+        for p in $ports; do out="$out${out:+ }$p=unknown"; done
+        echo "$out"
         return 0
     fi
-    printf '%s\n' "$out" | awk '
-        BEGIN { np = split("8332 18332 9332 19332", P, " ") }
+    printf '%s\n' "$table" | awk -v ports="$ports" '
+        BEGIN { np = split(ports, P, " ") }
         {
             a = $4
             if (a !~ /:[0-9]+$/) next
@@ -367,6 +379,18 @@ rpc_listener_states() {
             for (i = 1; i <= np; i++)
                 printf "%s=%s%s", P[i], (pub[i] ? "public" : (lo[i] ? "loopback" : "none")), (i < np ? " " : "\n")
         }'
+}
+
+rpc_listener_states() { port_listener_states "8332 18332 9332 19332"; }
+
+# $1 = port, $2 = states string from port_listener_states. Prints that port's state.
+# Whole-field comparison: asking for 8332 can never return the state of 18332.
+state_of() {
+    local entry
+    for entry in $2; do
+        if [ "${entry%%=*}" = "$1" ]; then echo "${entry##*=}"; return 0; fi
+    done
+    echo unknown
 }
 
 # UFW inactive: there is no firewall to lean on, so a public RPC listener is a FAIL.
@@ -462,25 +486,23 @@ check_network_security() {
     if pgrep -x "dilithion-node" > /dev/null || systemctl is-active --quiet dilithion 2>/dev/null; then
         check_pass "Node is running"
 
-        # Check listening ports
-        if command -v netstat &> /dev/null; then
-            # Check P2P port (should be listening)
-            if netstat -tuln | grep -q ":8444"; then
-                check_pass "P2P port 8444 listening"
-            else
-                check_warn "P2P port 8444 not listening (node may not accept connections)"
-            fi
-
-            # Check RPC port (every listener must be loopback; one 0.0.0.0 listener is enough to fail)
-            case "$(rpc_listener_states)" in
-                *8332=loopback*) check_pass "RPC port 8332 bound to localhost only" ;;
-                *8332=public*)   check_fail "RPC port 8332 exposed to network (INSECURE!)" "CRITICAL" ;;
-                *8332=none*)     check_warn "RPC port 8332 not listening (RPC may be disabled)" ;;
-                *)               check_warn "RPC port 8332 listeners could not be read (UNKNOWN)" ;;
-            esac
-        else
-            check_warn "netstat not available, skipping port checks"
-        fi
+        # Check listening ports (ss or netstat); states are matched per whole port
+        local net_states p2p_state rpc_state
+        net_states="$(port_listener_states "8444 8332")"
+        p2p_state="$(state_of 8444 "$net_states")"
+        rpc_state="$(state_of 8332 "$net_states")"
+        case "$p2p_state" in
+            loopback|public) check_pass "P2P port 8444 listening" ;;
+            none)            check_warn "P2P port 8444 not listening (node may not accept connections)" ;;
+            *)               check_warn "P2P port 8444 listeners could not be read (UNKNOWN)" ;;
+        esac
+        # RPC: every listener must be loopback; one 0.0.0.0 listener is enough to fail
+        case "$rpc_state" in
+            loopback) check_pass "RPC port 8332 bound to localhost only" ;;
+            public)   check_fail "RPC port 8332 exposed to network (INSECURE!)" "CRITICAL" ;;
+            none)     check_warn "RPC port 8332 not listening (RPC may be disabled)" ;;
+            *)        check_warn "RPC port 8332 listeners could not be read (UNKNOWN)" ;;
+        esac
     else
         check_warn "Node is not running (some checks skipped)"
     fi
@@ -494,7 +516,7 @@ check_network_security() {
             check_pass "firewalld is active"
 
             # Check P2P port
-            if firewall-cmd --list-ports | grep -q "8444/tcp"; then
+            if firewall-cmd --list-ports | grep -Eq '(^|[[:space:]])8444/tcp([[:space:]]|$)'; then
                 check_pass "P2P port 8444 allowed in firewall"
             else
                 check_warn "P2P port 8444 not explicitly allowed in firewall"
@@ -741,13 +763,10 @@ check_monitoring_security() {
     if pgrep -x "prometheus" > /dev/null; then
         check_pass "Prometheus is running"
 
-        if command -v netstat &> /dev/null; then
-            if netstat -tuln | grep "127.0.0.1:9090" > /dev/null; then
-                check_pass "Prometheus bound to localhost only (secure)"
-            elif netstat -tuln | grep ":9090" > /dev/null; then
-                check_warn "Prometheus exposed to network (consider restricting access)"
-            fi
-        fi
+        case "$(state_of 9090 "$(port_listener_states 9090)")" in
+            loopback) check_pass "Prometheus bound to localhost only (secure)" ;;
+            public)   check_warn "Prometheus exposed to network (consider restricting access)" ;;
+        esac
     else
         check_warn "Prometheus not running (monitoring recommended)"
     fi
