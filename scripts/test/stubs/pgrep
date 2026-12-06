@@ -1,4 +1,24 @@
 #!/bin/bash
-# test stub: pretend the node process exists unless STUB_PGREP_FAIL is set
+# test stub: pretend the node process exists unless STUB_PGREP_FAIL is set.
+#   pgrep -x dilithion-node      -> pid 4242
+#   pgrep -xa dilithion-node     -> "4242 $STUB_PGREP_CMDLINE" (default: a plain node; set it to the
+#                                   empty string for an unreadable command line)
+#   STUB_PGREP_A_FAIL=1          -> any call with -a fails with no output (old procps, busybox)
+#   pgrep -x dilv-node           -> exists only when STUB_PGREP_DILV_CMDLINE is set (pid 4343)
 [ -n "${STUB_PGREP_FAIL:-}" ] && exit 1
+list=""
+for a in "$@"; do
+    case "$a" in
+        -*a*) list=1 ;;
+    esac
+done
+case " $* " in
+    *" dilv-node "*)
+        [ -z "${STUB_PGREP_DILV_CMDLINE+x}" ] && exit 1
+        if [ -n "$list" ]; then [ -n "${STUB_PGREP_A_FAIL:-}" ] && exit 1; echo "4343 ${STUB_PGREP_DILV_CMDLINE}"; else echo 4343; fi
+        exit 0 ;;
+    *" dilithion-node "*)
+        if [ -n "$list" ]; then [ -n "${STUB_PGREP_A_FAIL:-}" ] && exit 1; echo "4242 ${STUB_PGREP_CMDLINE-/usr/local/bin/dilithion-node}"; else echo 4242; fi
+        exit 0 ;;
+esac
 exit 0
