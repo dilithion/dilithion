@@ -143,14 +143,14 @@ scrape_configs:
 #      --restart unless-stopped \
 #      -p 3000:3000 \
 #      -v grafana-data:/var/lib/grafana \
-#      -e GF_SECURITY_ADMIN_PASSWORD=changeme \
+#      -e GF_SECURITY_ADMIN_PASSWORD__FILE=/run/secrets/grafana_admin_password \
 #      grafana/grafana
 #
 # 5. ACCESS GRAFANA:
 #
 #    http://134.122.4.164:3000
 #    Username: admin
-#    Password: changeme
+#    Password: set on the host, never in the repo (see GF_SECURITY_ADMIN_PASSWORD__FILE above)
 #
 # 6. ADD PROMETHEUS DATA SOURCE IN GRAFANA:
 #

@@ -170,7 +170,7 @@ All three testnet seed nodes have been scanned for security vulnerabilities. Whi
 3. **Monitoring**
    - Prometheus and Grafana deployed on NYC node
    - All 3 nodes have node_exporter for metrics
-   - Grafana has authentication enabled (admin:dilithion2025)
+   - Grafana has authentication enabled (admin account; password not recorded in repo)
 
 4. **RPC Security (NYC)**
    - RPC authentication configured with strong password (43 chars)
