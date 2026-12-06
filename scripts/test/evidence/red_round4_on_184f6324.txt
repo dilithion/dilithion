@@ -1,0 +1,117 @@
+== implementation under test: new ==
+ok   - 1 public + deny-one-ip + allow-anywhere on 8332  [FAIL]
+ok   - 1 public + v6-only allow on 8332  [FAIL]
+ok   - 1 public + plain allow anywhere on 8332  [FAIL]
+ok   - 1 public + allow + docker: still FAIL  [FAIL]
+ok   - 2 only 18332 allowed: 8332 not confused  [WARN]
+ok   - 2 only 18332 allowed: 18332 itself FAIL  [FAIL]
+ok   - 2 only 18444 allowed: 8444 not credited  [WARN]
+ok   - 2 comment mentioning 8332 is not a rule  [PASS]
+ok   - 2 range 8000:9000 covers 8332  [FAIL]
+ok   - 2 range 8000:9000 does not cover 9332  [WARN]
+ok   - 2 comma list 8332,8444/tcp covers 8332  [FAIL]
+ok   - 2 udp-only 8332 does not cover tcp RPC  [WARN]
+ok   - 3 default allow, no 8332 line, public: FAIL  [FAIL]
+ok   - 3 default allow, unscoped v4+v6 DENY, public: WARN  [WARN]
+ok   - H1 default allow + DENY on eth0 only: WARN  [WARN]
+ok   - H1 default allow + v6-only DENY: WARN  [WARN]
+ok   - H1 default allow + v4-only DENY: WARN  [WARN]
+ok   - 4 public + clean UFW: WARN not PASS  [WARN]
+ok   - 4 public + clean UFW + docker: WARN  [WARN]
+ok   - 4 public + clean UFW + iptables doubt: WARN  [WARN]
+ok   - 4 public + explicit DENY: WARN (other layers)  [WARN]
+ok   - 4 public + DENY on eth0 only (default deny): WARN  [WARN]
+ok   - 4 public + real ufw 0.36.2 output: WARN  [WARN]
+ok   - f public + RPC allowed from one IP: WARN  [WARN]
+ok   - public + empty UFW text: WARN  [WARN]
+ok   - public + empty UFW text: 19332 WARN  [WARN]
+ok   - public + 9332 + docker: WARN  [WARN]
+ok   - loopback only + clean UFW: PASS  [PASS]
+ok   - loopback only + docker present: PASS  [PASS]
+ok   - loopback only + 18332: PASS  [PASS]
+ok   - loopback only + 9332: PASS  [PASS]
+ok   - loopback only + 19332: PASS  [PASS]
+ok   - not listening + clean UFW: PASS  [PASS]
+ok   - not listening + default allow: PASS  [PASS]
+ok   - mixed: 8332 loopback, 18332 public  [WARN]
+ok   - listeners unknown + clean UFW: WARN not PASS  [WARN]
+ok   - listeners unknown + allow anywhere: FAIL  [FAIL]
+ok   - no listener argument at all: WARN not PASS  [WARN]
+ok   - P2P real ufw output: PASS  [PASS]
+ok   - M3 broken awk: 8332 WARN even with loopback
+ok   - M3 broken awk: 18332 WARN even with loopback
+ok   - M3 broken awk: 9332 WARN even with loopback
+ok   - M3 broken awk: 19332 WARN even with loopback
+-- rpc_listener_states (stub ss / netstat)
+ok   - ss loopback: 8332 loopback
+ok   - ss loopback: [::1]:18332 loopback
+ok   - ss loopback: 9332 not listening
+ok   - ss public: 0.0.0.0:8332 public
+ok   - ss public: [::]:18332 public
+ok   - ss public: *:9332 public
+ok   - ss public: 28332 is not 8332
+ok   - L5 both 127.0.0.1 and 0.0.0.0 on 8332: public
+ok   - nothing on RPC ports: none
+ok   - ss fails, netstat fallback: 0.0.0.0:8332 public
+ok   - netstat fallback: :::18332 public
+ok   - netstat fallback: ::1:9332 loopback
+ok   - ss and netstat both fail: unknown
+ok   - no ss and no netstat installed: unknown
+-- detect_* wiring (stub commands)
+ok   - clean stubs: no doubt
+ok   - iptables extra ACCEPT rule -> doubt
+ok   - L1 -j ufw- inside a comment does not hide the ACCEPT
+ok   - -P INPUT ACCEPT -> doubt
+ok   - iptables unreadable -> doubt
+ok   - nat DNAT rule -> doubt
+ok   - ip6tables extra ACCEPT -> doubt
+ok   - native nft table -> doubt
+ok   - iptables not installed -> doubt
+ok   - docker on PATH -> reason
+ok   - no docker: no reason
+-- check_ufw_firewall wiring and counters
+ok   - H1 counters: FAILED_CHECKS rose (1) for open RPC
+ok   - H1 counters: CRITICAL_ISSUES rose (1)
+ok   - H1 output names the open port
+ok   - counters: WARNING_CHECKS rose (3)
+ok   - public listener + clean UFW never says secure
+ok   - public listener + clean UFW names other layers
+ok   - loopback listener + clean UFW: not exposed PASS
+ok   - loopback: no failures counted
+ok   - loopback AND 0.0.0.0 on 8332: not 'not exposed'
+ok   - public + nat DNAT: never says secure
+ok   - public + nat DNAT: reason kept in WARN text
+ok   - listeners unreadable: UNKNOWN
+ok   - listeners unreadable: never PASS
+ok   - ufw unreadable: UNKNOWN
+ok   - ufw unreadable + public listener: not secure
+ok   - UFW inactive + public RPC: FAIL counted
+ok   - UFW inactive + loopback RPC: not exposed
+ok   - UFW inactive + loopback: no failure
+-- check_network_security end to end
+FAIL - R4 8332 public + 18332 loopback: 8332 is never PASS: output has '[PASS]': [0;32m[PASS][0m RPC port 8332 bound to localhost only
+FAIL - R4 8332 public + 18332 loopback: 8332 exposed (FAIL): output lacks 'exposed to network': [0;32m[PASS][0m RPC port 8332 bound to localhost only
+FAIL - R4 8332 public: CRITICAL_ISSUES=0
+FAIL - R4 8332 none + 18332 public: 8332 reported not listening: output lacks 'not listening': [0;31m[FAIL][0m RPC port 8332 exposed to network (INSECURE!) [0;31m[CRITICAL][0m
+FAIL - R4 8332 none + 18332 public: no false exposed claim: output has 'exposed to network': [0;31m[FAIL][0m RPC port 8332 exposed to network (INSECURE!) [0;31m[CRITICAL][0m
+FAIL - R4 8332 none + 18332 public: CRITICAL_ISSUES=1
+ok   - R4 8332 loopback + 18332 public: 8332 PASS
+ok   - R4 8332 loopback + 18332 public: no false CRITICAL
+ok   - R4 only 18444 listening: 8444 reported not listening
+ok   - R4 clean node: 8332 localhost PASS
+FAIL - R4 clean node: 8444 listening PASS: output lacks '[PASS]': [1;33m[WARN][0m P2P port 8444 not listening (node may not accept connections)
+ok   - R4 clean node: no failures
+ok   - R4 r4_9332_public_19332_loopback.txt: 9332 never PASS
+ok   - R4 r4_9332_public_19332_loopback.txt: 19332 loopback PASS
+ok   - R4 r4_9332_public_19332_loopback_reversed.txt: 9332 never PASS
+ok   - R4 r4_9332_public_19332_loopback_reversed.txt: 19332 loopback PASS
+ok   - R4 ss empty, netstat unreadable: 8332 never PASS
+FAIL - R4 ss empty, netstat unreadable: UNKNOWN: output lacks 'UNKNOWN': [1;33m[WARN][0m RPC port 8332 not listening (RPC may be disabled)
+FAIL - R4 ss empty falls through to netstat (public 8332): output lacks 'exposed to network': [1;33m[WARN][0m RPC port 8332 not listening (RPC may be disabled)
+FAIL - R4 ss empty + netstat unreadable: states unknown: output lacks '8332=unknown': 8332=none 18332=none 9332=none 19332=none
+-- invocation modes
+ok   - M1 cat script | bash -s -- --help prints usage
+ok   - M1 bash -c "$(cat script)" --help prints usage
+ok   - L4 SECURITY_SCAN_LIB_ONLY ignored when the script is run directly
+ok   - L4 SECURITY_SCAN_LIB_ONLY ignored when the script is piped
+== 100 passed, 10 failed ==

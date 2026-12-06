@@ -265,6 +265,63 @@ if [ "$FW_IMPL" != "old" ]; then
     expect_has "UFW inactive + loopback RPC: not exposed" "$LAST_OUT" "RPC port 8332 (DIL mainnet RPC) not exposed"
     [ "$FAILED_CHECKS" -eq 0 ] && ok "UFW inactive + loopback: no failure" || bad "UFW inactive + loopback: FAILED_CHECKS=$FAILED_CHECKS"
 
+    # ---- Round 4: check_network_security end to end (stub pgrep, ss, netstat) -------------
+    echo "-- check_network_security end to end"
+    run_net() {   # runs in THIS shell so counters are real; output in LAST_OUT
+        local saved="$PATH"
+        hash -r; PATH="$SAFEPATH"
+        check_network_security > "$CHECK_OUT" 2>&1
+        PATH="$saved"; hash -r
+        LAST_OUT="$(cat "$CHECK_OUT")"
+    }
+    rpc_line() { printf '%s\n' "$LAST_OUT" | grep -F "$1" | head -1; }
+    net_case() {  # <name> <ss fixture> <netstat fixture or ""> <port-token>
+        clean_env; export STUB_SS_OUT="$SSFX/$2"
+        if [ -n "$3" ]; then export STUB_NETSTAT_OUT="$SSFX/$3"; else export STUB_NETSTAT_FAIL=1; fi
+        reset_counters; run_net
+    }
+
+    net_case "r4a" r4_8332_public_18332_loopback.txt "" ""
+    line="$(rpc_line 'RPC port 8332 ')"
+    expect_lacks "R4 8332 public + 18332 loopback: 8332 is never PASS" "$line" "[PASS]"
+    expect_has   "R4 8332 public + 18332 loopback: 8332 exposed (FAIL)" "$line" "exposed to network"
+    [ "$CRITICAL_ISSUES" -ge 1 ] && ok "R4 8332 public: CRITICAL counted" || bad "R4 8332 public: CRITICAL_ISSUES=$CRITICAL_ISSUES"
+
+    net_case "r4b" r4_8332_none_18332_public.txt "" ""
+    line="$(rpc_line 'RPC port 8332 ')"
+    expect_has   "R4 8332 none + 18332 public: 8332 reported not listening" "$line" "not listening"
+    expect_lacks "R4 8332 none + 18332 public: no false exposed claim" "$line" "exposed to network"
+    [ "$CRITICAL_ISSUES" -eq 0 ] && ok "R4 8332 none + 18332 public: no false CRITICAL" || bad "R4 8332 none + 18332 public: CRITICAL_ISSUES=$CRITICAL_ISSUES"
+
+    net_case "r4b2" r4_8332_loopback_18332_public_18444.txt "" ""
+    line="$(rpc_line 'RPC port 8332 ')"
+    expect_has   "R4 8332 loopback + 18332 public: 8332 PASS" "$line" "[PASS]"
+    [ "$CRITICAL_ISSUES" -eq 0 ] && ok "R4 8332 loopback + 18332 public: no false CRITICAL" || bad "R4 8332 loopback + 18332 public: CRITICAL_ISSUES=$CRITICAL_ISSUES"
+    line="$(rpc_line 'P2P port 8444 ')"
+    expect_has   "R4 only 18444 listening: 8444 reported not listening" "$line" "not listening"
+
+    net_case "r4c" r4_clean_node.txt "" ""
+    expect_has   "R4 clean node: 8332 localhost PASS" "$(rpc_line 'RPC port 8332 ')" "[PASS]"
+    expect_has   "R4 clean node: 8444 listening PASS" "$(rpc_line 'P2P port 8444 ')" "[PASS]"
+    [ "$FAILED_CHECKS" -eq 0 ] && ok "R4 clean node: no failures" || bad "R4 clean node: FAILED_CHECKS=$FAILED_CHECKS"
+
+    # 9332 vs 19332 through the UFW path, both listener orders
+    for f in r4_9332_public_19332_loopback.txt r4_9332_public_19332_loopback_reversed.txt; do
+        clean_env; export STUB_SS_OUT="$SSFX/$f"; reset_counters
+        run_check "$CLEAN_UFW"
+        expect_lacks "R4 $f: 9332 never PASS" "$(printf '%s\n' "$LAST_OUT" | grep -F 'RPC port 9332 ')" "[PASS]"
+        expect_has   "R4 $f: 19332 loopback PASS" "$(printf '%s\n' "$LAST_OUT" | grep -F 'RPC port 19332 ')" "[PASS]"
+    done
+
+    # ss exits 0 with no output must not read as "nothing listens"
+    net_case "r4d" empty.txt "" ""
+    expect_lacks "R4 ss empty, netstat unreadable: 8332 never PASS" "$(rpc_line 'RPC port 8332 ')" "[PASS]"
+    expect_has   "R4 ss empty, netstat unreadable: UNKNOWN" "$(rpc_line 'RPC port 8332 ')" "UNKNOWN"
+    net_case "r4e" empty.txt r4_8332_public_18332_loopback.txt
+    expect_has   "R4 ss empty falls through to netstat (public 8332)" "$(rpc_line 'RPC port 8332 ')" "exposed to network"
+    out="$( hash -r; clean_env; export STUB_SS_OUT="$SSFX/empty.txt" STUB_NETSTAT_FAIL=1; PATH="$SAFEPATH"; rpc_listener_states )"
+    expect_has   "R4 ss empty + netstat unreadable: states unknown" "$out" "8332=unknown"
+
     # ---- M1/L4: how the script is run -------------------------------------------------
     echo "-- invocation modes"
     out="$( cat "$SCAN" | env -u SECURITY_SCAN_LIB_ONLY bash -s -- --help 2>&1 )"

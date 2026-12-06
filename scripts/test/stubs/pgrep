@@ -1,0 +1,3 @@
+#!/bin/bash
+# test stub: pretend the node process exists
+exit 0
