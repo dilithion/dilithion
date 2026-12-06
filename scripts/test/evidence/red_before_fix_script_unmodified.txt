@@ -1,0 +1,28 @@
+ufw_rpc_verdicts is not defined in /c/Users/will/dilithion-worktrees/security-scan-fw/scripts/test/../security-scan-2025-11-07.sh
+== implementation under test: new ==
+FAIL - 1 deny-one-ip + allow-anywhere on 8332 fails: wanted FAIL for 'RPC port 8332 ', got: <no line>
+FAIL - 1 v6-only allow on 8332 fails: wanted FAIL for 'RPC port 8332 ', got: <no line>
+FAIL - 2 only 18332 allowed: 8332 not confused (PASS): wanted PASS for 'RPC port 8332 ', got: <no line>
+FAIL - 2 only 18332 allowed: 18332 itself fails: wanted FAIL for 'RPC port 18332 ', got: <no line>
+FAIL - 2 only 18444 allowed: 8444 not credited: wanted WARN for 'P2P port 8444 ', got: <no line>
+FAIL - 2 comment mentioning 8332 is not a rule: wanted PASS for 'RPC port 8332 ', got: <no line>
+FAIL - 2 range 8000:9000 covers 8332: wanted FAIL for 'RPC port 8332 ', got: <no line>
+FAIL - 2 range 8000:9000 covers DilV 9332? no (9332>9000): wanted PASS for 'RPC port 9332 ', got: <no line>
+FAIL - 2 comma list 8332,8444/tcp covers 8332: wanted FAIL for 'RPC port 8332 ', got: <no line>
+FAIL - 2 udp-only 8332 does not cover tcp RPC: wanted PASS for 'RPC port 8332 ', got: <no line>
+FAIL - 2 explicit DENY on 8332 passes: wanted PASS for 'RPC port 8332 ', got: <no line>
+FAIL - 3 default allow, no 8332 line: not PASS: wanted FAIL for 'RPC port 8332 ', got: <no line>
+FAIL - 3 default allow but 8332 denied: PASS: wanted PASS for 'RPC port 8332 ', got: <no line>
+FAIL - 4 docker present: clean UFW is WARN not PASS: wanted WARN for 'RPC port 8332 ', got: <no line>
+FAIL - 4 iptables rules outside ufw: WARN not PASS: wanted WARN for 'RPC port 8332 ', got: <no line>
+FAIL - 4 docker present: explicit DENY still WARN: wanted WARN for 'RPC port 8332 ', got: <no line>
+FAIL - 4 docker present: ALLOW anywhere still FAIL: wanted FAIL for 'RPC port 8332 ', got: <no line>
+FAIL - e clean default-deny, no docker: PASS: wanted PASS for 'RPC port 8332 ', got: <no line>
+FAIL - e real ufw 0.36.2 output: PASS: wanted PASS for 'RPC port 8332 ', got: <no line>
+FAIL - e real ufw 0.36.2 output: P2P 8444 PASS: wanted PASS for 'P2P port 8444 ', got: <no line>
+FAIL - f RPC allowed from one IP: WARN: wanted WARN for 'RPC port 8332 ', got: <no line>
+FAIL - testnet 18332 clean: PASS: wanted PASS for 'RPC port 18332 ', got: <no line>
+FAIL - DilV 9332 clean: PASS: wanted PASS for 'RPC port 9332 ', got: <no line>
+FAIL - DilV testnet 19332 clean: PASS: wanted PASS for 'RPC port 19332 ', got: <no line>
+FAIL - DilV 9332 under docker: WARN: wanted WARN for 'RPC port 9332 ', got: <no line>
+== 0 passed, 25 failed ==

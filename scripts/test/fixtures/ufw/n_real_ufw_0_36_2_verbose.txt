@@ -1,0 +1,23 @@
+Status: active
+Logging: on (low)
+Default: deny (incoming), allow (outgoing), disabled (routed)
+New profiles: skip
+
+To                         Action      From
+--                         ------      ----
+Anywhere                   DENY IN     175.153.169.39
+22/tcp                     ALLOW IN    Anywhere                   # SSH
+8444                       ALLOW IN    Anywhere
+8334                       ALLOW IN    Anywhere
+8335/tcp                   ALLOW IN    Anywhere
+80/tcp                     ALLOW IN    Anywhere
+9444                       ALLOW IN    Anywhere
+443/tcp                    ALLOW IN    Anywhere
+22/tcp (v6)                ALLOW IN    Anywhere (v6)              # SSH
+8444 (v6)                  ALLOW IN    Anywhere (v6)
+8334 (v6)                  ALLOW IN    Anywhere (v6)
+8335/tcp (v6)              ALLOW IN    Anywhere (v6)
+80/tcp (v6)                ALLOW IN    Anywhere (v6)
+9444 (v6)                  ALLOW IN    Anywhere (v6)
+443/tcp (v6)               ALLOW IN    Anywhere (v6)
+
