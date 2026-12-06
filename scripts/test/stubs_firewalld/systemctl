@@ -1,0 +1,3 @@
+#!/bin/bash
+# test stub: firewalld is active, nothing else
+case "$*" in *firewalld*) exit 0 ;; *) exit 1 ;; esac

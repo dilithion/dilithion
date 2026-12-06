@@ -1,0 +1,4 @@
+State Recv-Q Send-Q Local Address:Port Peer Address:Port Process
+LISTEN 0 4096 127.0.0.1:8332 0.0.0.0:*
+LISTEN 0 4096 127.0.0.1:8444 0.0.0.0:*
+LISTEN 0 4096 0.0.0.0:18444 0.0.0.0:*

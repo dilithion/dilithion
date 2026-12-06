@@ -105,9 +105,9 @@ expect "2 udp-only 8332 does not cover tcp RPC"            l_udp_only_8332.txt "
 # Defect 3: default policy
 expect "3 default allow, no 8332 line, public: FAIL"       c_default_allow_incoming.txt "" "" "$PUBLIC" "$R8332" FAIL
 expect "3 default allow, unscoped v4+v6 DENY, public: WARN" m_default_allow_but_rpc_denied.txt "" "" "$PUBLIC" "$R8332" WARN
-expect "H1 default allow + DENY on eth0 only: WARN"        allow_eth0_deny.txt "" "" "$PUBLIC" "$R8332" WARN
-expect "H1 default allow + v6-only DENY: WARN"             allow_v6_deny_only.txt "" "" "$PUBLIC" "$R8332" WARN
-expect "H1 default allow + v4-only DENY: WARN"             allow_v4_deny_only.txt "" "" "$PUBLIC" "$R8332" WARN
+expect "H1 default allow + DENY on eth0 only: FAIL"        allow_eth0_deny.txt "" "" "$PUBLIC" "$R8332" FAIL
+expect "H1 default allow + v6-only DENY: FAIL"             allow_v6_deny_only.txt "" "" "$PUBLIC" "$R8332" FAIL
+expect "H1 default allow + v4-only DENY: FAIL"             allow_v4_deny_only.txt "" "" "$PUBLIC" "$R8332" FAIL
 
 # Defect 4 and the new design: public + nothing in UFW allowing it is WARN, never PASS
 expect "4 public + clean UFW: WARN not PASS"               e_clean_default_deny.txt "" "" "$PUBLIC" "$R8332" WARN
@@ -299,6 +299,7 @@ if [ "$FW_IMPL" != "old" ]; then
     [ "$CRITICAL_ISSUES" -eq 0 ] && ok "R4 8332 loopback + 18332 public: no false CRITICAL" || bad "R4 8332 loopback + 18332 public: CRITICAL_ISSUES=$CRITICAL_ISSUES"
     line="$(rpc_line 'P2P port 8444 ')"
     expect_has   "R4 only 18444 listening: 8444 reported not listening" "$line" "not listening"
+    expect_has   "R5 18444 public listening: PASS" "$(rpc_line 'P2P port 18444 ')" "[PASS]"
 
     net_case "r4c" r4_clean_node.txt "" ""
     expect_has   "R4 clean node: 8332 localhost PASS" "$(rpc_line 'RPC port 8332 ')" "[PASS]"
@@ -321,6 +322,46 @@ if [ "$FW_IMPL" != "old" ]; then
     expect_has   "R4 ss empty falls through to netstat (public 8332)" "$(rpc_line 'RPC port 8332 ')" "exposed to network"
     out="$( hash -r; clean_env; export STUB_SS_OUT="$SSFX/empty.txt" STUB_NETSTAT_FAIL=1; PATH="$SAFEPATH"; rpc_listener_states )"
     expect_has   "R4 ss empty + netstat unreadable: states unknown" "$out" "8332=unknown"
+
+    # ---- Round 5 -------------------------------------------------------------------------
+    echo "-- round 5: every host gets the four-port listener check; address parsing; P2P/Prometheus"
+    net_env() { clean_env; export STUB_SS_OUT="$SSFX/$1"; unset STUB_PGREP_FAIL; }
+    # no firewall at all, node process not matched by pgrep (e.g. a dilv-node host), 9332 on 0.0.0.0
+    net_env r5_9332_public.txt; export STUB_PGREP_FAIL=1; reset_counters; run_net
+    expect_has   "R5 no firewall + 9332 on 0.0.0.0: WARN line for 9332" "$(rpc_line 'RPC port 9332 ')" "[WARN]"
+    expect_has   "R5 no firewall + 9332 public: names the exposure" "$(rpc_line 'RPC port 9332 ')" "public"
+    expect_has   "R5 no firewall: 8332 loopback PASS (not gated on pgrep)" "$(rpc_line 'RPC port 8332 ')" "[PASS]"
+    expect_has   "R5 no firewall: 18332 checked (not listening PASS)" "$(rpc_line 'RPC port 18332 ')" "[PASS]"
+    [ "$FAILED_CHECKS" -eq 0 ] && ok "R5 no firewall + public 9332: WARN not FAIL" || bad "R5 no firewall + public 9332: FAILED_CHECKS=$FAILED_CHECKS"
+    # firewalld host
+    net_env r5_9332_public.txt; export STUB_PGREP_FAIL=1; reset_counters
+    ( hash -r; PATH="$HERE/stubs_firewalld:$SAFEPATH"; check_network_security > "$CHECK_OUT" 2>&1 ); LAST_OUT="$(cat "$CHECK_OUT")"
+    expect_has   "R5 firewalld host: firewalld seen" "$LAST_OUT" "firewalld is active"
+    expect_has   "R5 firewalld host + 9332 on 0.0.0.0: WARN" "$(rpc_line 'RPC port 9332 ')" "[WARN]"
+    expect_has   "R5 firewalld host: 19332 checked" "$(rpc_line 'RPC port 19332 ')" "[PASS]"
+    # listeners unreadable on a host without UFW
+    net_env r5_9332_public.txt; export STUB_PGREP_FAIL=1 STUB_SS_FAIL=1 STUB_NETSTAT_FAIL=1; reset_counters; run_net
+    expect_has   "R5 no firewall, listeners unreadable: 9332 UNKNOWN" "$(rpc_line 'RPC port 9332 ')" "UNKNOWN"
+    # address forms
+    out="$( hash -r; clean_env; export STUB_SS_OUT="$SSFX/r5_brackets_zones.txt"; PATH="$SAFEPATH"; rpc_listener_states )"
+    expect_has   "R5 [::1]%lo is loopback" "$out" "8332=loopback"
+    expect_has   "R5 [::ffff:127.0.0.1] is loopback" "$out" "18332=loopback"
+    expect_has   "R5 127.0.0.1%lo is loopback" "$out" "9332=loopback"
+    expect_has   "R5 [fe80::1]%eth0 is public" "$out" "19332=public"
+    # P2P wording
+    net_env r5_p2p_loopback_testnet_public.txt; reset_counters; run_net
+    expect_has   "R5 8444 loopback only: WARN, says loopback" "$(rpc_line 'P2P port 8444 ')" "loopback"
+    expect_lacks "R5 8444 loopback only: not a PASS" "$(rpc_line 'P2P port 8444 ')" "[PASS]"
+    expect_has   "R5 18444 public: PASS" "$(rpc_line 'P2P port 18444 ')" "[PASS]"
+    net_env r4_clean_node.txt; reset_counters; run_net
+    expect_lacks "R5 18444 not listening: no warning" "$LAST_OUT" "P2P port 18444"
+    # Prometheus
+    net_env r5_prom_loopback.txt; reset_counters
+    out="$( hash -r; PATH="$SAFEPATH"; check_monitoring_security 2>&1 )"
+    expect_has   "R5 Prometheus loopback: PASS" "$(printf '%s\n' "$out" | grep Prometheus)" "localhost only"
+    net_env r5_prom_loopback.txt; export STUB_SS_FAIL=1 STUB_NETSTAT_FAIL=1
+    out="$( hash -r; PATH="$SAFEPATH"; check_monitoring_security 2>&1 )"
+    expect_has   "R5 Prometheus unknown state: WARN UNKNOWN" "$(printf '%s\n' "$out" | grep Prometheus)" "UNKNOWN"
 
     # ---- M1/L4: how the script is run -------------------------------------------------
     echo "-- invocation modes"

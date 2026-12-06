@@ -1,0 +1,3 @@
+#!/bin/bash
+# test stub: firewall-cmd --list-ports
+case "$*" in "--list-ports") echo "22/tcp 18444/tcp" ;; *) exit 1 ;; esac

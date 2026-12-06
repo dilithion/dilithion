@@ -1,3 +1,4 @@
 #!/bin/bash
-# test stub: pretend the node process exists
+# test stub: pretend the node process exists unless STUB_PGREP_FAIL is set
+[ -n "${STUB_PGREP_FAIL:-}" ] && exit 1
 exit 0
