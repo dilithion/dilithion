@@ -301,9 +301,24 @@ BOOST_AUTO_TEST_CASE(corrupt_footer_cold_start) {
         std::fstream f(fp.string(), std::ios::binary | std::ios::in |
                                      std::ios::out);
         BOOST_REQUIRE(f.is_open());
+        // Read the original byte and write back its complement. The footer is
+        // XOR-scrambled with a random key, so its last byte is uniformly random:
+        // writing a fixed constant (0xCC) was a no-op about 1 run in 256, which
+        // left the file valid and failed the three checks below.
+        uint8_t original = 0;
+        f.seekg(file_size - 1);
+        BOOST_REQUIRE(f.read(reinterpret_cast<char*>(&original), 1));
+        const uint8_t flipped = static_cast<uint8_t>(original ^ 0xFF);
+        BOOST_REQUIRE(flipped != original);
         f.seekp(file_size - 1);
-        const uint8_t flipped = 0xCC;
         f.write(reinterpret_cast<const char*>(&flipped), 1);
+        f.flush();
+        BOOST_REQUIRE(f.good());
+        // Prove the corruption landed: the byte on disk is now the flipped one.
+        uint8_t after = original;
+        f.seekg(file_size - 1);
+        BOOST_REQUIRE(f.read(reinterpret_cast<char*>(&after), 1));
+        BOOST_REQUIRE(after != original);
     }
 
     policy::fee_estimator::CBlockPolicyEstimator est_load;
