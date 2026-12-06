@@ -1,0 +1,44 @@
+# Green: full suite after the fix (one verdict per RPC port), branch fix/security-scan-one-verdict-per-port
+== implementation under test: new ==
+ok   - R4 8332 public + 18332 loopback: 8332 is never PASS
+ok   - R4 8332 public + 18332 loopback, no UFW: 8332 WARN
+ok   - R4 8332 public + 18332 loopback, no UFW: names the public listener
+ok   - R4 8332 public, no UFW: WARN not CRITICAL (as 9332 in R5)
+ok   - R7a public 8332+9332, UFW denies both: exit 0
+ok   - R7a summary: 0 critical
+ok   - R7a no 'exposed to network' FAIL
+ok   - R7a 8332 verdict is WARN
+ok   - R7a 9332 verdict is WARN
+ok   - R7a: one verdict for RPC port 8332
+ok   - R7a: one verdict for RPC port 18332
+ok   - R7a: one verdict for RPC port 9332
+ok   - R7a: one verdict for RPC port 19332
+ok   - R7b seed allowlist, public 8332+9332: exit 0
+ok   - R7b 8332 verdict is WARN
+ok   - R7b 9332 verdict is WARN
+ok   - R7b: one verdict for RPC port 8332
+ok   - R7b: one verdict for RPC port 18332
+ok   - R7b: one verdict for RPC port 9332
+ok   - R7b: one verdict for RPC port 19332
+ok   - R7c ALLOW Anywhere, public 8332+9332: exit 1
+ok   - R7c CRITICAL counted for both ports (2)
+ok   - R7c 8332 verdict is FAIL
+ok   - R7c 9332 verdict is FAIL
+ok   - R7c summary says FAIL
+ok   - R7c: one verdict for RPC port 8332
+ok   - R7c: one verdict for RPC port 18332
+ok   - R7c: one verdict for RPC port 9332
+ok   - R7c: one verdict for RPC port 19332
+ok   - R7d node running, all loopback: exit 0
+ok   - R7d: one verdict for RPC port 8332
+ok   - R7d: one verdict for RPC port 18332
+ok   - R7d: one verdict for RPC port 9332
+ok   - R7d: one verdict for RPC port 19332
+ok   - R7e UFW inactive, public 8332+9332: exit 1
+ok   - R7e: one verdict for RPC port 8332
+ok   - R7e: one verdict for RPC port 18332
+ok   - R7e: one verdict for RPC port 9332
+ok   - R7e: one verdict for RPC port 19332
+== 174 passed, 0 failed ==
+
+# Mutation: per-port reporter disabled (': report_ufw_verdicts') -> R7 one-verdict guard fails with 0 verdicts (run 6 Dec 2026)

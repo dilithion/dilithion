@@ -284,8 +284,13 @@ if [ "$FW_IMPL" != "old" ]; then
     net_case "r4a" r4_8332_public_18332_loopback.txt "" ""
     line="$(rpc_line 'RPC port 8332 ')"
     expect_lacks "R4 8332 public + 18332 loopback: 8332 is never PASS" "$line" "[PASS]"
-    expect_has   "R4 8332 public + 18332 loopback: 8332 exposed (FAIL)" "$line" "exposed to network"
-    [ "$CRITICAL_ISSUES" -ge 1 ] && ok "R4 8332 public: CRITICAL counted" || bad "R4 8332 public: CRITICAL_ISSUES=$CRITICAL_ISSUES"
+    # No UFW and no firewalld on this host: a public listener is WARN, the same verdict R5 gives
+    # 9332 (firewall unknown, not proven either way). Until 6 Dec 2026 these lines pinned an old
+    # listener-only 8332 check that ran beside the per-port verdict and said CRITICAL; it was
+    # removed so each RPC port gets one verdict (round 7).
+    expect_has   "R4 8332 public + 18332 loopback, no UFW: 8332 WARN" "$line" "[WARN]"
+    expect_has   "R4 8332 public + 18332 loopback, no UFW: names the public listener" "$line" "listening on a public address"
+    [ "$CRITICAL_ISSUES" -eq 0 ] && ok "R4 8332 public, no UFW: WARN not CRITICAL (as 9332 in R5)" || bad "R4 8332 public, no UFW: CRITICAL_ISSUES=$CRITICAL_ISSUES"
 
     net_case "r4b" r4_8332_none_18332_public.txt "" ""
     line="$(rpc_line 'RPC port 8332 ')"
@@ -319,7 +324,7 @@ if [ "$FW_IMPL" != "old" ]; then
     expect_lacks "R4 ss empty, netstat unreadable: 8332 never PASS" "$(rpc_line 'RPC port 8332 ')" "[PASS]"
     expect_has   "R4 ss empty, netstat unreadable: UNKNOWN" "$(rpc_line 'RPC port 8332 ')" "UNKNOWN"
     net_case "r4e" empty.txt r4_8332_public_18332_loopback.txt
-    expect_has   "R4 ss empty falls through to netstat (public 8332)" "$(rpc_line 'RPC port 8332 ')" "exposed to network"
+    expect_has   "R4 ss empty falls through to netstat (public 8332)" "$(rpc_line 'RPC port 8332 ')" "listening on a public address"
     out="$( hash -r; clean_env; export STUB_SS_OUT="$SSFX/empty.txt" STUB_NETSTAT_FAIL=1; PATH="$SAFEPATH"; rpc_listener_states )"
     expect_has   "R4 ss empty + netstat unreadable: states unknown" "$out" "8332=unknown"
 
