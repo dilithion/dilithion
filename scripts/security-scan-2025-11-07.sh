@@ -108,6 +108,163 @@ check_warn() {
     [ "$GENERATE_REPORT" = true ] && echo "[WARN] $1" >> "$REPORT_FILE"
 }
 
+# ------------------------------------------------------------------------------
+# UFW firewall decision (pure function, testable with fixtures)
+#
+# Reads the text of `ufw status verbose` on stdin and prints one verdict per line:
+#     LEVEL|SEVERITY|message        (LEVEL = PASS, WARN or FAIL)
+# Args:
+#   $1  docker reason (non-empty when Docker is present: published ports are DNAT'd
+#       ahead of UFW's INPUT rules, so UFW output cannot prove a port is closed)
+#   $2  iptables reason (non-empty when INPUT has rules outside UFW's own chains,
+#       or iptables could not be read)
+# PASS for an RPC port needs: default incoming deny/reject, no ALLOW/LIMIT rule
+# covering the port, and no docker/iptables doubt. Anything else is WARN or FAIL;
+# the function never says "secure" when it cannot tell.
+# Known limit: rule order is not simulated (an ALLOW shadowed by an earlier DENY
+# still reports FAIL), and application-profile rules are flagged as unparsed.
+# ------------------------------------------------------------------------------
+ufw_rpc_verdicts() {
+    local docker_reason="${1:-}" ipt_reason="${2:-}"
+    awk -v docker_reason="$docker_reason" -v ipt_reason="$ipt_reason" '
+    function trim(s) { gsub(/^[ \t]+|[ \t]+$/, "", s); return s }
+    function covers(spec, port,    n, items, i, lo, hi, r) {
+        sub(/\/(tcp|udp)$/, "", spec)
+        n = split(spec, items, ",")
+        for (i = 1; i <= n; i++) {
+            if (index(items[i], ":") > 0) { split(items[i], r, ":"); lo = r[1] + 0; hi = r[2] + 0 }
+            else { lo = items[i] + 0; hi = lo }
+            if (port >= lo && port <= hi) return 1
+        }
+        return 0
+    }
+    function is_anywhere(f) {
+        return (f ~ /^Anywhere/ || f ~ /^0\.0\.0\.0\/0/ || f ~ /^::\/0/ || f ~ /\/0( |$)/)
+    }
+    BEGIN {
+        np = split("8332:RPC:DIL mainnet RPC|18332:RPC:DIL testnet RPC|9332:RPC:DilV mainnet RPC|19332:RPC:DilV testnet RPC|8444:P2P:DIL mainnet P2P", defs, "|")
+        for (k = 1; k <= np; k++) {
+            split(defs[k], d, ":")
+            pnum[k] = d[1]; pkind[k] = d[2]; plabel[k] = d[3]
+        }
+        policy = "unknown"; unparsed = 0
+    }
+    /^Default:/ {
+        line = $0; sub(/^Default:[ \t]*/, "", line)
+        if (match(line, /[a-z]+ \(incoming\)/)) {
+            policy = substr(line, RSTART, RLENGTH); sub(/ .*/, "", policy)
+        }
+        next
+    }
+    {
+        line = $0
+        sub(/[ \t]*#.*$/, "", line)
+        n = split(line, t, /[ \t]+/)
+        # drop empty leading field
+        s = 1; if (t[1] == "") s = 2
+        ai = 0
+        for (i = s; i <= n; i++) if (t[i] ~ /^(ALLOW|DENY|REJECT|LIMIT)$/) { ai = i; break }
+        if (ai == 0) next
+        act = t[ai]
+        fi = ai + 1
+        dir = "IN"
+        if (t[fi] ~ /^(IN|OUT|FWD)$/) { dir = t[fi]; fi++ }
+        if (dir != "IN") next
+        from = ""
+        for (i = fi; i <= n; i++) from = from (from == "" ? "" : " ") t[i]
+        from = trim(from)
+        # To column: find a port spec token; an address or Anywhere with no port covers all ports
+        portspec = ""; allports = 0; known = 0
+        for (i = s; i < ai; i++) {
+            if (t[i] ~ /^[0-9]+([:,][0-9]+)*(\/(tcp|udp))?$/) { portspec = t[i]; known = 1 }
+        }
+        if (portspec == "") {
+            if (t[s] ~ /^Anywhere/ || t[s] ~ /^[0-9a-fA-F:.]+(\/[0-9]+)?$/) { allports = 1; known = 1 }
+        }
+        if (!known) { if (act == "ALLOW" || act == "LIMIT") unparsed++; next }
+        udp = (portspec ~ /\/udp$/)
+        any = is_anywhere(from)
+        for (k = 1; k <= np; k++) {
+            hit = 0
+            if (allports) hit = 1
+            else if (!udp && covers(portspec, pnum[k])) hit = 1
+            if (!hit) continue
+            if (act == "ALLOW" || act == "LIMIT") {
+                if (any) anyallow[k] = 1
+                else spec[k] = spec[k] (spec[k] == "" ? "" : ", ") from
+            } else if (any) {
+                blocked[k] = 1
+            }
+        }
+    }
+    END {
+        doubt = ""
+        if (docker_reason != "") doubt = docker_reason
+        if (ipt_reason != "") doubt = doubt (doubt == "" ? "" : "; ") ipt_reason
+        if (unparsed > 0) doubt = doubt (doubt == "" ? "" : "; ") unparsed " UFW allow rule(s) could not be parsed (application profiles?)"
+        for (k = 1; k <= np; k++) {
+            lbl = plabel[k]; p = pnum[k]
+            if (pkind[k] == "P2P") {
+                if (anyallow[k] || spec[k] != "") printf "PASS||P2P port %d allowed in firewall\n", p
+                else printf "WARN||P2P port %d not explicitly allowed in firewall\n", p
+                continue
+            }
+            if (anyallow[k]) {
+                printf "FAIL|CRITICAL|RPC port %d (%s) allowed from Anywhere in UFW (INSECURE!)\n", p, lbl
+            } else if (policy == "allow" && !blocked[k]) {
+                printf "FAIL|HIGH|RPC port %d (%s) not blocked and UFW default incoming policy is allow (INSECURE!)\n", p, lbl
+            } else if (spec[k] != "") {
+                printf "WARN||RPC port %d (%s) allowed in UFW from specific source(s) only: %s (verify these are trusted)\n", p, lbl, spec[k]
+            } else if (policy != "deny" && policy != "reject" && !blocked[k]) {
+                printf "WARN||RPC port %d (%s): UFW default incoming policy could not be read (UNKNOWN, not proven secure)\n", p, lbl
+            } else if (doubt != "") {
+                printf "WARN||RPC port %d (%s): UNKNOWN. UFW rules do not allow it, but this cannot be proven secure (%s)\n", p, lbl, doubt
+            } else if (blocked[k]) {
+                printf "PASS||RPC port %d (%s) blocked by UFW rule (secure)\n", p, lbl
+            } else {
+                printf "PASS||RPC port %d (%s) not allowed by UFW, default incoming policy is deny (secure)\n", p, lbl
+            }
+        }
+    }'
+}
+
+# Feed ufw_rpc_verdicts output through the check_* helpers.
+report_ufw_verdicts() {
+    local level severity msg
+    while IFS='|' read -r level severity msg; do
+        case "$level" in
+            PASS) check_pass "$msg" ;;
+            WARN) check_warn "$msg" ;;
+            FAIL) check_fail "$msg" "${severity:-HIGH}" ;;
+        esac
+    done
+}
+
+# Reasons (empty = no doubt) why UFW output cannot be trusted for exposure.
+detect_docker_reason() {
+    if command -v docker &> /dev/null || [ -S /var/run/docker.sock ]; then
+        echo "Docker is present: published container ports bypass UFW"
+    fi
+}
+
+detect_iptables_reason() {
+    if ! command -v iptables &> /dev/null; then
+        echo "iptables could not be inspected (not installed)"
+        return 0
+    fi
+    local rules
+    if ! rules="$(iptables -S INPUT 2>/dev/null)" || [ -z "$rules" ]; then
+        echo "iptables INPUT could not be read (run the scan as root to verify)"
+        return 0
+    fi
+    # -A INPUT rules that do not jump to a ufw-* chain are outside UFW's control
+    local extra
+    extra="$(printf '%s\n' "$rules" | grep '^-A INPUT' | grep -v -- '-j ufw-' | head -3)"
+    if [ -n "$extra" ]; then
+        echo "iptables INPUT has rules outside UFW's chains, which can override it"
+    fi
+}
+
 # ==============================================================================
 # Security Checks
 # ==============================================================================
@@ -189,26 +346,19 @@ check_network_security() {
 
     # Check firewall status
     if command -v ufw &> /dev/null; then
-        if ufw status | grep -q "Status: active"; then
+        local ufw_text
+        ufw_text="$(ufw status verbose 2>&1)" || true
+        if printf '%s\n' "$ufw_text" | grep -q "Status: active"; then
             check_pass "UFW firewall is active"
-
-            # Check if P2P port is allowed
-            if ufw status | grep -q "8444"; then
-                check_pass "P2P port 8444 allowed in firewall"
-            else
-                check_warn "P2P port 8444 not explicitly allowed in firewall"
-            fi
-
-            # Check if RPC port is blocked
-            if ufw status | grep "8332" | grep -q "DENY"; then
-                check_pass "RPC port 8332 blocked by firewall (secure)"
-            elif ! ufw status | grep -q "8332"; then
-                check_pass "RPC port 8332 not in firewall rules (default deny)"
-            else
-                check_fail "RPC port 8332 allowed in firewall (INSECURE!)" "CRITICAL"
-            fi
-        else
+            # P2P and all RPC ports (DIL/DilV, mainnet/testnet) are decided by
+            # ufw_rpc_verdicts: exact port matching, default policy, Docker/iptables doubt
+            printf '%s\n' "$ufw_text" \
+                | ufw_rpc_verdicts "$(detect_docker_reason)" "$(detect_iptables_reason)" \
+                | report_ufw_verdicts
+        elif printf '%s\n' "$ufw_text" | grep -q "Status: inactive"; then
             check_warn "UFW firewall is inactive"
+        else
+            check_warn "UFW status could not be read (run the scan as root): firewall exposure UNKNOWN, not proven secure"
         fi
     elif command -v firewall-cmd &> /dev/null; then
         if systemctl is-active --quiet firewalld; then
@@ -597,5 +747,7 @@ main() {
     fi
 }
 
-# Run main function
-main "$@"
+# Run main function (not when sourced, so tests can load the functions)
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+    main "$@"
+fi

@@ -37,7 +37,7 @@ if [ "$FW_IMPL" = "old" ]; then
 else
     # shellcheck source=/dev/null
     # the pre-fix script has no source guard and would run the whole scan, so do not source it
-    if grep -q "BASH_SOURCE" "$SCAN"; then source "$SCAN"; fi
+    if grep -q "BASH_SOURCE" "$SCAN"; then source "$SCAN"; set +e; fi
     if ! declare -F ufw_rpc_verdicts > /dev/null; then
         echo "ufw_rpc_verdicts is not defined in $SCAN"
         verdicts() { echo "MISSING||ufw_rpc_verdicts not defined"; }
