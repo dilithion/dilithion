@@ -1,4 +1,11 @@
 #!/bin/bash
-# test stub: pretend the node process exists unless STUB_PGREP_FAIL is set
+# test stub: pretend the node process exists unless STUB_PGREP_FAIL is set.
+# With -a / -xa / -af (list the command line) print "<pid> <cmdline>"; STUB_PGREP_CMDLINE sets the
+# command line (default: a plain node with no --public-api).
 [ -n "${STUB_PGREP_FAIL:-}" ] && exit 1
+for a in "$@"; do
+    case "$a" in
+        -*a*) echo "4242 ${STUB_PGREP_CMDLINE:-/usr/local/bin/dilithion-node}"; exit 0 ;;
+    esac
+done
 exit 0
