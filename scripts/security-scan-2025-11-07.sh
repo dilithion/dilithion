@@ -655,16 +655,32 @@ check_rpc_security() {
             check_warn "RPC authentication not configured (recommended if RPC enabled)"
         fi
 
-        # Check for RPC bind settings
+        # RPC bind settings. This node NEVER reads rpcbind or rpcallowip (grep src/ finds
+        # neither): the RPC server binds 127.0.0.1 unless the node runs with --public-api
+        # (src/rpc/server.cpp:510-516; REST: src/api/http_server.cpp:98-104). A check of a
+        # setting the binary ignores is a false verdict, so these settings are a WARN (stale
+        # config), never a FAIL. Real exposure is judged once per RPC port by the firewall
+        # section (listener + firewall). A --public-api node never gets the "secure" PASS.
         if grep -q "rpcbind=0.0.0.0" "$CONFIG_FILE" || grep -q "rpcallowip=" "$CONFIG_FILE"; then
-            check_fail "RPC may be exposed to network (rpcbind=0.0.0.0 or rpcallowip set)" "CRITICAL"
-            echo "       Action: Remove rpcbind and rpcallowip settings or bind to 127.0.0.1 only"
-        else
-            check_pass "RPC configuration appears secure (no external binding detected)"
+            check_warn "rpcbind/rpcallowip set in $CONFIG_FILE: ignored by this node (RPC binds 127.0.0.1 unless --public-api; src/rpc/server.cpp:510-516)"
+        elif ! node_runs_public_api; then
+            check_pass "RPC configuration appears secure (no rpcbind/rpcallowip set; this node ignores them anyway)"
         fi
     else
         check_warn "Configuration file does not exist (using defaults)"
     fi
+
+    # --public-api makes the RPC and REST servers listen on all interfaces. One WARN here; the
+    # CRITICAL, if the port is really reachable, comes from the firewall section (one verdict
+    # per RPC port).
+    if node_runs_public_api; then
+        check_warn "Node started with --public-api: RPC is offered on all interfaces; exposure depends on the firewall verdict for each RPC port above (src/rpc/server.cpp:510-513)"
+    fi
+}
+
+# True when the running dilithion-node was started with --public-api (read from its command line).
+node_runs_public_api() {
+    pgrep -xa "dilithion-node" 2>/dev/null | grep -qE '(^|[[:space:]])--public-api([[:space:]]|$)'
 }
 
 # 6. System Security

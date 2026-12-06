@@ -1,0 +1,273 @@
+== implementation under test: new ==
+ok   - 1 public + deny-one-ip + allow-anywhere on 8332  [FAIL]
+ok   - 1 public + v6-only allow on 8332  [FAIL]
+ok   - 1 public + plain allow anywhere on 8332  [FAIL]
+ok   - 1 public + allow + docker: still FAIL  [FAIL]
+ok   - 2 only 18332 allowed: 8332 not confused  [WARN]
+ok   - 2 only 18332 allowed: 18332 itself FAIL  [FAIL]
+ok   - 2 only 18444 allowed: 8444 not credited  [WARN]
+ok   - 2 comment mentioning 8332 is not a rule  [PASS]
+ok   - 2 range 8000:9000 covers 8332  [FAIL]
+ok   - 2 range 8000:9000 does not cover 9332  [WARN]
+ok   - 2 comma list 8332,8444/tcp covers 8332  [FAIL]
+ok   - 2 udp-only 8332 does not cover tcp RPC  [WARN]
+ok   - 3 default allow, no 8332 line, public: FAIL  [FAIL]
+ok   - 3 default allow, unscoped v4+v6 DENY, public: WARN  [WARN]
+ok   - H1 default allow + DENY on eth0 only: FAIL  [FAIL]
+ok   - H1 default allow + v6-only DENY: FAIL  [FAIL]
+ok   - H1 default allow + v4-only DENY: FAIL  [FAIL]
+ok   - 4 public + clean UFW: WARN not PASS  [WARN]
+ok   - 4 public + clean UFW + docker: WARN  [WARN]
+ok   - 4 public + clean UFW + iptables doubt: WARN  [WARN]
+ok   - 4 public + explicit DENY: WARN (other layers)  [WARN]
+ok   - 4 public + DENY on eth0 only (default deny): WARN  [WARN]
+ok   - 4 public + real ufw 0.36.2 output: WARN  [WARN]
+ok   - f public + RPC allowed from one IP: WARN  [WARN]
+ok   - public + empty UFW text: WARN  [WARN]
+ok   - public + empty UFW text: 19332 WARN  [WARN]
+ok   - public + 9332 + docker: WARN  [WARN]
+ok   - loopback only + clean UFW: PASS  [PASS]
+ok   - loopback only + docker present: PASS  [PASS]
+ok   - loopback only + 18332: PASS  [PASS]
+ok   - loopback only + 9332: PASS  [PASS]
+ok   - loopback only + 19332: PASS  [PASS]
+ok   - not listening + clean UFW: PASS  [PASS]
+ok   - not listening + default allow: PASS  [PASS]
+ok   - mixed: 8332 loopback, 18332 public  [WARN]
+ok   - listeners unknown + clean UFW: WARN not PASS  [WARN]
+ok   - listeners unknown + allow anywhere: FAIL  [FAIL]
+ok   - no listener argument at all: WARN not PASS  [WARN]
+ok   - P2P real ufw output: PASS  [PASS]
+ok   - M3 broken awk: 8332 WARN even with loopback
+ok   - M3 broken awk: 18332 WARN even with loopback
+ok   - M3 broken awk: 9332 WARN even with loopback
+ok   - M3 broken awk: 19332 WARN even with loopback
+ok   - hermetic guard: docker socket probed only through its override
+ok   - hermetic guard: apt-get absent on HERMETIC
+ok   - hermetic guard: apt-get on SAFEPATH is stub or absent
+ok   - hermetic guard: docker absent on HERMETIC
+ok   - hermetic guard: docker on SAFEPATH is stub or absent
+ok   - hermetic guard: firewall-cmd absent on HERMETIC
+ok   - hermetic guard: firewall-cmd on SAFEPATH is stub or absent
+ok   - hermetic guard: getenforce absent on HERMETIC
+ok   - hermetic guard: getenforce on SAFEPATH is stub or absent
+ok   - hermetic guard: ip6tables absent on HERMETIC
+ok   - hermetic guard: ip6tables on SAFEPATH is stub or absent
+ok   - hermetic guard: iptables absent on HERMETIC
+ok   - hermetic guard: iptables on SAFEPATH is stub or absent
+ok   - hermetic guard: ldd absent on HERMETIC
+ok   - hermetic guard: ldd on SAFEPATH is stub or absent
+ok   - hermetic guard: lsof absent on HERMETIC
+ok   - hermetic guard: lsof on SAFEPATH is stub or absent
+ok   - hermetic guard: netstat absent on HERMETIC
+ok   - hermetic guard: netstat on SAFEPATH is stub or absent
+ok   - hermetic guard: nft absent on HERMETIC
+ok   - hermetic guard: nft on SAFEPATH is stub or absent
+ok   - hermetic guard: pgrep absent on HERMETIC
+ok   - hermetic guard: pgrep on SAFEPATH is stub or absent
+ok   - hermetic guard: ss absent on HERMETIC
+ok   - hermetic guard: ss on SAFEPATH is stub or absent
+ok   - hermetic guard: strings absent on HERMETIC
+ok   - hermetic guard: strings on SAFEPATH is stub or absent
+ok   - hermetic guard: sudo absent on HERMETIC
+ok   - hermetic guard: sudo on SAFEPATH is stub or absent
+ok   - hermetic guard: systemctl absent on HERMETIC
+ok   - hermetic guard: systemctl on SAFEPATH is stub or absent
+ok   - hermetic guard: ufw absent on HERMETIC
+ok   - hermetic guard: ufw on SAFEPATH is stub or absent
+ok   - hermetic guard: dilithion-node absent on HERMETIC
+ok   - hermetic guard: dilithion-node on SAFEPATH is stub or absent
+ok   - hermetic guard: no test sets PATH to a system bin dir
+-- rpc_listener_states (stub ss / netstat)
+ok   - ss loopback: 8332 loopback
+ok   - ss loopback: [::1]:18332 loopback
+ok   - ss loopback: 9332 not listening
+ok   - ss public: 0.0.0.0:8332 public
+ok   - ss public: [::]:18332 public
+ok   - ss public: *:9332 public
+ok   - ss public: 28332 is not 8332
+ok   - L5 both 127.0.0.1 and 0.0.0.0 on 8332: public
+ok   - nothing on RPC ports: none
+ok   - ss fails, netstat fallback: 0.0.0.0:8332 public
+ok   - netstat fallback: :::18332 public
+ok   - netstat fallback: ::1:9332 loopback
+ok   - ss and netstat both fail: unknown
+ok   - no ss and no netstat installed: unknown
+-- detect_* wiring (stub commands)
+ok   - clean stubs: no doubt
+ok   - iptables extra ACCEPT rule -> doubt
+ok   - L1 -j ufw- inside a comment does not hide the ACCEPT
+ok   - -P INPUT ACCEPT -> doubt
+ok   - iptables unreadable -> doubt
+ok   - nat DNAT rule -> doubt
+ok   - ip6tables extra ACCEPT -> doubt
+ok   - native nft table -> doubt
+ok   - iptables not installed -> doubt
+ok   - docker on PATH -> reason
+ok   - no docker: no reason
+skip - docker socket at override path (no AF_UNIX python3 on this host)
+-- check_ufw_firewall wiring and counters
+ok   - H1 counters: FAILED_CHECKS rose (1) for open RPC
+ok   - H1 counters: CRITICAL_ISSUES rose (1)
+ok   - H1 output names the open port
+ok   - counters: WARNING_CHECKS rose (3)
+ok   - public listener + clean UFW never says secure
+ok   - public listener + clean UFW names other layers
+ok   - loopback listener + clean UFW: not exposed PASS
+ok   - loopback: no failures counted
+ok   - loopback AND 0.0.0.0 on 8332: not 'not exposed'
+ok   - public + nat DNAT: never says secure
+ok   - public + nat DNAT: reason kept in WARN text
+ok   - listeners unreadable: UNKNOWN
+ok   - listeners unreadable: never PASS
+ok   - ufw unreadable: UNKNOWN
+ok   - ufw unreadable + public listener: not secure
+ok   - UFW inactive + public RPC: FAIL counted
+ok   - UFW inactive + loopback RPC: not exposed
+ok   - UFW inactive + loopback: no failure
+-- check_network_security end to end
+ok   - R4 8332 public + 18332 loopback: 8332 is never PASS
+ok   - R4 8332 public + 18332 loopback, no UFW: 8332 WARN
+ok   - R4 8332 public + 18332 loopback, no UFW: names the public listener
+ok   - R4 8332 public, no UFW: WARN not CRITICAL (as 9332 in R5)
+ok   - R4 8332 none + 18332 public: 8332 reported not listening
+ok   - R4 8332 none + 18332 public: no false exposed claim
+ok   - R4 8332 none + 18332 public: no false CRITICAL
+ok   - R4 8332 loopback + 18332 public: 8332 PASS
+ok   - R4 8332 loopback + 18332 public: no false CRITICAL
+ok   - R4 only 18444 listening: 8444 reported not listening
+ok   - R5 18444 public listening: PASS
+ok   - R4 clean node: 8332 localhost PASS
+ok   - R4 clean node: 8444 listening PASS
+ok   - R4 clean node: no failures
+ok   - R4 r4_9332_public_19332_loopback.txt: 9332 never PASS
+ok   - R4 r4_9332_public_19332_loopback.txt: 19332 loopback PASS
+ok   - R4 r4_9332_public_19332_loopback_reversed.txt: 9332 never PASS
+ok   - R4 r4_9332_public_19332_loopback_reversed.txt: 19332 loopback PASS
+ok   - R4 ss empty, netstat unreadable: 8332 never PASS
+ok   - R4 ss empty, netstat unreadable: UNKNOWN
+ok   - R4 ss empty falls through to netstat (public 8332)
+ok   - R4 ss empty + netstat unreadable: states unknown
+-- round 5: every host gets the four-port listener check; address parsing; P2P/Prometheus
+ok   - R5 no firewall + 9332 on 0.0.0.0: WARN line for 9332
+ok   - R5 no firewall + 9332 public: names the exposure
+ok   - R5 no firewall: 8332 loopback PASS (not gated on pgrep)
+ok   - R5 no firewall: 18332 checked (not listening PASS)
+ok   - R5 no firewall + public 9332: WARN not FAIL
+ok   - R5 firewalld host: firewalld seen
+ok   - R5 firewalld host + 9332 on 0.0.0.0: WARN
+ok   - R5 firewalld host: 19332 checked
+ok   - R5 no firewall, listeners unreadable: 9332 UNKNOWN
+ok   - R5 [::1]%lo is loopback
+ok   - R5 [::ffff:127.0.0.1] is loopback
+ok   - R5 127.0.0.1%lo is loopback
+ok   - R5 [fe80::1]%eth0 is public
+ok   - R5 8444 loopback only: WARN, says loopback
+ok   - R5 8444 loopback only: not a PASS
+ok   - R5 18444 public: PASS
+ok   - R5 18444 not listening: no warning
+ok   - R5 Prometheus loopback: PASS
+ok   - R5 Prometheus unknown state: WARN UNKNOWN
+-- round 6: bash $SCAN end to end (exit code and summary)
+ok   - R6c everything loopback: exit 0
+ok   - R6c summary: 0 critical
+ok   - R6a default allow + public 8332: non-zero exit (1)
+ok   - R6a default allow + public 8332: CRITICAL counted (1)
+ok   - R6a summary says FAIL
+ok   - R6b ALLOW Anywhere + public 8332: non-zero exit (1)
+ok   - R6b CRITICAL counted (1)
+ok   - R6 'not listening' PASS notes Docker/iptables forwarding not inspected
+-- round 7: bash $SCAN end to end, node running (exit code, one verdict per port)
+ok   - R7a public 8332+9332, UFW denies both: exit 0
+ok   - R7a summary: 0 critical
+ok   - R7a no 'exposed to network' FAIL
+ok   - R7a 8332 verdict is WARN
+ok   - R7a 9332 verdict is WARN
+ok   - R7a: one verdict for RPC port 8332
+ok   - R7a: one verdict for RPC port 18332
+ok   - R7a: one verdict for RPC port 9332
+ok   - R7a: one verdict for RPC port 19332
+ok   - R7b seed allowlist, public 8332+9332: exit 0
+ok   - R7b 8332 verdict is WARN
+ok   - R7b 9332 verdict is WARN
+ok   - R7b: one verdict for RPC port 8332
+ok   - R7b: one verdict for RPC port 18332
+ok   - R7b: one verdict for RPC port 9332
+ok   - R7b: one verdict for RPC port 19332
+ok   - R7c ALLOW Anywhere, public 8332+9332: exit 1
+ok   - R7c CRITICAL counted for both ports (2)
+ok   - R7c 8332 verdict is FAIL
+ok   - R7c 9332 verdict is FAIL
+ok   - R7c summary says FAIL
+ok   - R7c: one verdict for RPC port 8332
+ok   - R7c: one verdict for RPC port 18332
+ok   - R7c: one verdict for RPC port 9332
+ok   - R7c: one verdict for RPC port 19332
+ok   - R7d node running, all loopback: exit 0
+ok   - R7d: one verdict for RPC port 8332
+ok   - R7d: one verdict for RPC port 18332
+ok   - R7d: one verdict for RPC port 9332
+ok   - R7d: one verdict for RPC port 19332
+ok   - R7e UFW inactive, public 8332+9332: exit 1
+ok   - R7e: one verdict for RPC port 8332
+ok   - R7e: one verdict for RPC port 18332
+ok   - R7e: one verdict for RPC port 9332
+ok   - R7e: one verdict for RPC port 19332
+ok   - R7f no firewall tool: 8332 WARN
+ok   - R7f no firewall tool: exit 0 (WARN)
+ok   - R7f: one verdict for RPC port 8332
+ok   - R7f: one verdict for RPC port 18332
+ok   - R7f: one verdict for RPC port 9332
+ok   - R7f: one verdict for RPC port 19332
+ok   - R7g UFW unreadable: 8332 never PASS
+ok   - R7g: one verdict for RPC port 8332
+ok   - R7g: one verdict for RPC port 18332
+ok   - R7g: one verdict for RPC port 9332
+ok   - R7g: one verdict for RPC port 19332
+ok   - R7h firewalld: 9332 WARN
+ok   - R7h: one verdict for RPC port 8332
+ok   - R7h: one verdict for RPC port 18332
+ok   - R7h: one verdict for RPC port 9332
+ok   - R7h: one verdict for RPC port 19332
+-- round 8: config check (rpcbind/rpcallowip ignored by the node; --public-api)
+ok   - R8a rpcbind/rpcallowip in conf, no --public-api: exit 0
+ok   - R8a summary: 0 critical
+ok   - R8a config verdict is WARN
+ok   - R8a config verdict says ignored by this node
+ok   - R8a config verdict cites server.cpp
+ok   - R8a one verdict for the config subject
+ok   - R8a no --public-api verdict (flag absent)
+ok   - R8a: one verdict for RPC port 8332
+ok   - R8a: one verdict for RPC port 18332
+ok   - R8a: one verdict for RPC port 9332
+ok   - R8a: one verdict for RPC port 19332
+ok   - R8b --public-api + public + ALLOW Anywhere: exit 1
+ok   - R8b CRITICAL counted for both ports (2)
+ok   - R8b 8332 verdict is FAIL
+ok   - R8b config subject itself is not a FAIL
+ok   - R8b exactly one --public-api verdict
+ok   - R8b --public-api verdict is WARN (the firewall section holds the CRITICAL)
+ok   - R8b: one verdict for RPC port 8332
+ok   - R8b: one verdict for RPC port 18332
+ok   - R8b: one verdict for RPC port 9332
+ok   - R8b: one verdict for RPC port 19332
+ok   - R8c --public-api, loopback listeners: exit 0
+ok   - R8c no PASS that claims the RPC config is secure
+ok   - R8c exactly one --public-api verdict
+ok   - R8c --public-api verdict is WARN
+ok   - R8c --public-api verdict defers to the firewall verdict
+ok   - R8c: one verdict for RPC port 8332
+ok   - R8c: one verdict for RPC port 18332
+ok   - R8c: one verdict for RPC port 9332
+ok   - R8c: one verdict for RPC port 19332
+ok   - R8d clean conf, plain node: config PASS
+ok   - R8d one verdict for the config subject
+ok   - R8d no --public-api verdict
+ok   - R8e rpcallowip only: exit 0
+ok   - R8e rpcallowip only: WARN ignored
+-- invocation modes
+ok   - M1 cat script | bash -s -- --help prints usage
+ok   - M1 bash -c "$(cat script)" --help prints usage
+ok   - L4 SECURITY_SCAN_LIB_ONLY ignored when the script is run directly
+ok   - L4 SECURITY_SCAN_LIB_ONLY ignored when the script is piped
+== 261 passed, 0 failed ==
