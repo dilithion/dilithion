@@ -363,6 +363,32 @@ if [ "$FW_IMPL" != "old" ]; then
     out="$( hash -r; PATH="$SAFEPATH"; check_monitoring_security 2>&1 )"
     expect_has   "R5 Prometheus unknown state: WARN UNKNOWN" "$(printf '%s\n' "$out" | grep Prometheus)" "UNKNOWN"
 
+    # ---- Round 6: the real script under `set -e`, exit code and summary counters -----------
+    echo "-- round 6: bash \$SCAN end to end (exit code and summary)"
+    E2E_HOME="$(mktemp -d "$HERE/.e2e_home.XXXXXX")"
+    trap 'rm -f "$CHECK_OUT"; rm -rf "$E2E_HOME"' EXIT
+    scan_e2e() {  # <ss fixture> <ufw fixture>; sets E2E_RC, E2E_OUT, E2E_CRIT
+        ( clean_env; export STUB_SS_OUT="$SSFX/$1" STUB_UFW_OUT="$FX/$2" STUB_PGREP_FAIL=1 \
+              HOME="$E2E_HOME" DILITHION_BINARY_PATH="$HERE/stubs_bin/dilithion-node"
+          hash -r; PATH="$HERE/stubs_ufw:$SAFEPATH"
+          env -u SECURITY_SCAN_LIB_ONLY bash "$SCAN" --quick > "$CHECK_OUT" 2>&1 ); E2E_RC=$?
+        E2E_OUT="$(sed 's/\x1b\[[0-9;]*m//g' "$CHECK_OUT")"
+        E2E_CRIT="$(printf '%s\n' "$E2E_OUT" | sed -n 's/^  Critical: *//p')"
+    }
+    scan_e2e r4_clean_node.txt e_clean_default_deny.txt
+    [ "$E2E_RC" -eq 0 ] && ok "R6c everything loopback: exit 0" || bad "R6c everything loopback: exit $E2E_RC, critical=$E2E_CRIT: $(printf '%s\n' "$E2E_OUT" | grep -F '[FAIL]')"
+    [ "$E2E_CRIT" = "0" ] && ok "R6c summary: 0 critical" || bad "R6c summary: critical='$E2E_CRIT'"
+    scan_e2e r4_8332_public_18332_loopback.txt c_default_allow_incoming.txt
+    [ "$E2E_RC" -ne 0 ] && ok "R6a default allow + public 8332: non-zero exit ($E2E_RC)" || bad "R6a default allow + public 8332: exit $E2E_RC (expected non-zero)"
+    [ "${E2E_CRIT:-0}" -ge 1 ] && ok "R6a default allow + public 8332: CRITICAL counted ($E2E_CRIT)" || bad "R6a default allow + public 8332: critical='$E2E_CRIT'"
+    expect_has "R6a summary says FAIL" "$E2E_OUT" "Overall Assessment: FAIL"
+    scan_e2e r4_8332_public_18332_loopback.txt q_allow_anywhere_8332.txt
+    [ "$E2E_RC" -ne 0 ] && ok "R6b ALLOW Anywhere + public 8332: non-zero exit ($E2E_RC)" || bad "R6b ALLOW Anywhere + public 8332: exit $E2E_RC"
+    [ "${E2E_CRIT:-0}" -ge 1 ] && ok "R6b CRITICAL counted ($E2E_CRIT)" || bad "R6b critical='$E2E_CRIT'"
+    # not listening: PASS text says forwarding was not inspected
+    scan_e2e r4_clean_node.txt e_clean_default_deny.txt
+    expect_has "R6 'not listening' PASS notes Docker/iptables forwarding not inspected" "$(printf '%s\n' "$E2E_OUT" | grep -F 'RPC port 9332 ')" "Docker/iptables forwarding not inspected"
+
     # ---- M1/L4: how the script is run -------------------------------------------------
     echo "-- invocation modes"
     out="$( cat "$SCAN" | env -u SECURITY_SCAN_LIB_ONLY bash -s -- --help 2>&1 )"

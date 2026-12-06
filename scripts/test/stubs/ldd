@@ -1,0 +1,4 @@
+#!/bin/bash
+# test stub: the stub binary links the libraries the scan requires
+echo "libleveldb.so.1 => /usr/lib/libleveldb.so.1"
+echo "librandomx.so => /usr/lib/librandomx.so"

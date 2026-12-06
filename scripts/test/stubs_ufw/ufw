@@ -1,0 +1,3 @@
+#!/bin/bash
+# test stub: serves canned `ufw status verbose` text
+cat "$STUB_UFW_OUT"

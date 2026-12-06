@@ -28,7 +28,7 @@ AUTO_FIX=false
 
 # Paths
 DATA_DIR="$HOME/.dilithion"
-BINARY_PATH="/usr/local/bin/dilithion-node"
+BINARY_PATH="${DILITHION_BINARY_PATH:-/usr/local/bin/dilithion-node}"   # override for non-standard installs and tests
 CONFIG_FILE="$DATA_DIR/dilithion.conf"
 WALLET_FILE="$DATA_DIR/wallet.dat"
 
@@ -226,12 +226,12 @@ ufw_rpc_verdicts() {
             st = lst[p]; if (st == "") st = "unknown"
             if (st == "loopback" || st == "none") {
                 note = anyallow[k] ? " (note: UFW allows it from Anywhere, so it would be open if the node bound publicly)" : ""
-                printf "PASS||RPC port %d (%s) not exposed: %s%s\n", p, lbl, (st == "loopback" ? "bound to loopback only" : "not listening"), note
+                printf "PASS||RPC port %d (%s) not exposed: %s%s\n", p, lbl, (st == "loopback" ? "bound to loopback only" : "not listening (Docker/iptables forwarding not inspected)"), note
             } else if (anyallow[k]) {
                 printf "FAIL|CRITICAL|RPC port %d (%s) allowed from Anywhere in UFW and %s (INSECURE!)\n", p, lbl, (st == "public" ? "listening on a public address" : "listener state unknown")
             } else if (policy == "allow" && !(blk4[k] && blk6[k])) {
                 # default allow needs an unscoped DENY for BOTH v4 and v6; a scoped or one-family DENY is not enough
-                printf "FAIL|HIGH|RPC port %d (%s) is listening publicly and UFW default incoming policy is allow without an unscoped DENY for both IPv4 and IPv6 (INSECURE!)\n", p, lbl
+                printf "FAIL|CRITICAL|RPC port %d (%s) is listening publicly and UFW default incoming policy is allow without an unscoped DENY for both IPv4 and IPv6 (INSECURE!)\n", p, lbl
             } else if (spec[k] != "") {
                 printf "WARN||RPC port %d (%s) listening publicly, allowed in UFW from specific source(s) only: %s (verify these are trusted)\n", p, lbl, spec[k]
             } else if (policy != "deny" && policy != "reject" && policy != "allow") {
@@ -416,7 +416,7 @@ report_rpc_without_ufw() {
                     check_warn "RPC port $port is listening on a public address and $why; verify the host firewall (iptables, nftables, firewalld, cloud rules)"
                 fi ;;
             unknown) check_warn "RPC port $port: listeners could not be read and $why (UNKNOWN, not proven safe)" ;;
-            *)       check_pass "RPC port $port not exposed: $([ "$state" = loopback ] && echo 'bound to loopback only' || echo 'not listening')" ;;
+            *)       check_pass "RPC port $port not exposed: $([ "$state" = loopback ] && echo 'bound to loopback only' || echo 'not listening (Docker/iptables forwarding not inspected)')" ;;
         esac
     done
 }
