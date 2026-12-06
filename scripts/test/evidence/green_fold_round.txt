@@ -1,0 +1,60 @@
+== implementation under test: new ==
+ok   - 1 deny-one-ip + allow-anywhere on 8332 fails  [FAIL]
+ok   - 1 v6-only allow on 8332 fails  [FAIL]
+ok   - 2 only 18332 allowed: 8332 not confused (PASS)  [PASS]
+ok   - 2 only 18332 allowed: 18332 itself fails  [FAIL]
+ok   - 2 only 18444 allowed: 8444 not credited  [WARN]
+ok   - 2 comment mentioning 8332 is not a rule  [PASS]
+ok   - 2 range 8000:9000 covers 8332  [FAIL]
+ok   - 2 range 8000:9000 covers DilV 9332? no (9332>9000)  [PASS]
+ok   - 2 comma list 8332,8444/tcp covers 8332  [FAIL]
+ok   - 2 udp-only 8332 does not cover tcp RPC  [PASS]
+ok   - 2 explicit DENY on 8332 passes  [PASS]
+ok   - 3 default allow, no 8332 line: not PASS  [FAIL]
+ok   - 3 default allow but 8332 denied: PASS  [PASS]
+ok   - 4 docker present: clean UFW is WARN not PASS  [WARN]
+ok   - 4 iptables rules outside ufw: WARN not PASS  [WARN]
+ok   - 4 docker present: explicit DENY still WARN  [WARN]
+ok   - 4 docker present: ALLOW anywhere still FAIL  [FAIL]
+ok   - e clean default-deny, no docker: PASS  [PASS]
+ok   - e real ufw 0.36.2 output: PASS  [PASS]
+ok   - e real ufw 0.36.2 output: P2P 8444 PASS  [PASS]
+ok   - f RPC allowed from one IP: WARN  [WARN]
+ok   - testnet 18332 clean: PASS  [PASS]
+ok   - DilV 9332 clean: PASS  [PASS]
+ok   - DilV testnet 19332 clean: PASS  [PASS]
+ok   - DilV 9332 under docker: WARN  [WARN]
+ok   - H1 default allow + DENY on eth0 only: not PASS  [WARN]
+ok   - H1 default allow + v6-only DENY: not PASS  [WARN]
+ok   - H1 default allow + v4-only DENY: not PASS  [WARN]
+ok   - H1 default allow + unscoped DENY for v4 and v6: PASS  [PASS]
+ok   - H1 default allow + v4 and v6 DENY, docker: WARN  [WARN]
+ok   - M3 empty input: RPC 8332 WARN  [WARN]
+ok   - M3 empty input: RPC 19332 WARN  [WARN]
+ok   - M3 broken awk: 8332 WARN
+ok   - M3 broken awk: 18332 WARN
+ok   - M3 broken awk: 9332 WARN
+ok   - M3 broken awk: 19332 WARN
+-- detect_* wiring (stub commands)
+ok   - clean stubs: no doubt
+ok   - iptables extra ACCEPT rule -> doubt
+ok   - L1 -j ufw- inside a comment does not hide the ACCEPT
+ok   - M2 -P INPUT ACCEPT -> doubt
+ok   - iptables unreadable -> doubt
+ok   - M2 nat DNAT rule -> doubt
+ok   - M2 ip6tables extra ACCEPT -> doubt
+ok   - M2 ip6tables unreadable -> doubt
+ok   - M2 native nft table -> doubt
+ok   - M2 nft unreadable -> doubt
+ok   - iptables not installed -> doubt
+ok   - docker on PATH -> reason
+ok   - no docker: no reason
+-- live path wiring: check_ufw_firewall (stub commands)
+ok   - wiring: clean stubs + clean ufw -> secure PASS
+ok   - wiring: nat DNAT -> never says secure
+ok   - wiring: unreadable ufw -> UNKNOWN
+ok   - wiring: unreadable ufw -> not secure
+-- M1: running the script piped must run main, not exit silently
+ok   - M1 cat script | bash -s -- --help prints usage
+ok   - M1 bash -c "$(cat script)" --help prints usage
+== 55 passed, 0 failed ==

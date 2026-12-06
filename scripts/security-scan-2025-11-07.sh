@@ -125,8 +125,8 @@ check_warn() {
 # still reports FAIL), and application-profile rules are flagged as unparsed.
 # ------------------------------------------------------------------------------
 ufw_rpc_verdicts() {
-    local docker_reason="${1:-}" ipt_reason="${2:-}"
-    awk -v docker_reason="$docker_reason" -v ipt_reason="$ipt_reason" '
+    local docker_reason="${1:-}" ipt_reason="${2:-}" out p
+    out="$(awk -v docker_reason="$docker_reason" -v ipt_reason="$ipt_reason" '
     function trim(s) { gsub(/^[ \t]+|[ \t]+$/, "", s); return s }
     function covers(spec, port,    n, items, i, lo, hi, r) {
         sub(/\/(tcp|udp)$/, "", spec)
@@ -136,6 +136,14 @@ ufw_rpc_verdicts() {
             else { lo = items[i] + 0; hi = lo }
             if (port >= lo && port <= hi) return 1
         }
+        return 0
+    }
+    function is_scoped(    i) {
+        for (i = 1; i <= n; i++) if (t[i] == "on") return 1
+        return 0
+    }
+    function is_v6(    i) {
+        for (i = 1; i <= n; i++) if (t[i] == "(v6)") return 1
         return 0
     }
     function is_anywhere(f) {
@@ -193,7 +201,9 @@ ufw_rpc_verdicts() {
                 if (any) anyallow[k] = 1
                 else spec[k] = spec[k] (spec[k] == "" ? "" : ", ") from
             } else if (any) {
-                blocked[k] = 1
+                # a DENY only blocks everywhere if it has no "on <iface>" and exists for both IP families
+                denyany[k] = 1
+                if (!is_scoped()) { if (is_v6()) blk6[k] = 1; else blk4[k] = 1 }
             }
         }
     }
@@ -211,21 +221,31 @@ ufw_rpc_verdicts() {
             }
             if (anyallow[k]) {
                 printf "FAIL|CRITICAL|RPC port %d (%s) allowed from Anywhere in UFW (INSECURE!)\n", p, lbl
-            } else if (policy == "allow" && !blocked[k]) {
+            } else if (policy == "allow" && !denyany[k]) {
                 printf "FAIL|HIGH|RPC port %d (%s) not blocked and UFW default incoming policy is allow (INSECURE!)\n", p, lbl
             } else if (spec[k] != "") {
                 printf "WARN||RPC port %d (%s) allowed in UFW from specific source(s) only: %s (verify these are trusted)\n", p, lbl, spec[k]
-            } else if (policy != "deny" && policy != "reject" && !blocked[k]) {
+            } else if (policy == "allow" && !(blk4[k] && blk6[k])) {
+                printf "WARN||RPC port %d (%s): UFW default incoming policy is allow and the DENY rules do not cover every interface and both IP families (UNKNOWN, not proven secure)\n", p, lbl
+            } else if (policy != "deny" && policy != "reject" && policy != "allow") {
                 printf "WARN||RPC port %d (%s): UFW default incoming policy could not be read (UNKNOWN, not proven secure)\n", p, lbl
             } else if (doubt != "") {
                 printf "WARN||RPC port %d (%s): UNKNOWN. UFW rules do not allow it, but this cannot be proven secure (%s)\n", p, lbl, doubt
-            } else if (blocked[k]) {
+            } else if (denyany[k]) {
                 printf "PASS||RPC port %d (%s) blocked by UFW rule (secure)\n", p, lbl
             } else {
                 printf "PASS||RPC port %d (%s) not allowed by UFW, default incoming policy is deny (secure)\n", p, lbl
             }
         }
-    }'
+    }')" || true
+    # fail closed: a port with no verdict (parser error, empty output) is UNKNOWN, never silently absent
+    for p in 8332 18332 9332 19332; do
+        case "$out" in
+            *"RPC port $p "*) ;;
+            *) out="$out"$'\n'"WARN||RPC port $p (verdict unavailable): firewall verdict could not be computed (UNKNOWN, not proven secure)" ;;
+        esac
+    done
+    printf '%s\n' "$out" | sed '/^$/d'
 }
 
 # Feed ufw_rpc_verdicts output through the check_* helpers.
@@ -247,21 +267,82 @@ detect_docker_reason() {
     fi
 }
 
+# stdin: iptables-save style rules. Prints each -A rule whose LAST "-j" target is not a
+# ufw-* chain (the last -j is the real jump; an earlier "-j ufw-x" inside a comment is ignored).
+non_ufw_jumps() {
+    awk '$1 == "-A" { t = ""; for (i = 1; i < NF; i++) if ($i == "-j") t = $(i + 1)
+                      if (t != "" && t !~ /^ufw-/) print }'
+}
+
+# $1 = iptables or ip6tables. Reasons for INPUT policy, non-ufw rules, or unreadable.
+inspect_input_chain() {
+    local cmd="$1" rules extra
+    if ! rules="$("$cmd" -S INPUT 2>/dev/null)" || [ -z "$rules" ]; then
+        echo "$cmd INPUT could not be read (run the scan as root to verify)"
+        return 0
+    fi
+    if printf '%s\n' "$rules" | grep -q '^-P INPUT ACCEPT'; then
+        echo "$cmd INPUT policy is ACCEPT"
+    fi
+    extra="$(printf '%s\n' "$rules" | non_ufw_jumps | head -3)"
+    if [ -n "$extra" ]; then
+        echo "$cmd INPUT has rules outside UFW's chains, which can override it"
+    fi
+}
+
 detect_iptables_reason() {
     if ! command -v iptables &> /dev/null; then
         echo "iptables could not be inspected (not installed)"
         return 0
     fi
-    local rules
-    if ! rules="$(iptables -S INPUT 2>/dev/null)" || [ -z "$rules" ]; then
-        echo "iptables INPUT could not be read (run the scan as root to verify)"
-        return 0
+    inspect_input_chain iptables
+    if command -v ip6tables &> /dev/null; then
+        inspect_input_chain ip6tables
     fi
-    # -A INPUT rules that do not jump to a ufw-* chain are outside UFW's control
-    local extra
-    extra="$(printf '%s\n' "$rules" | grep '^-A INPUT' | grep -v -- '-j ufw-' | head -3)"
-    if [ -n "$extra" ]; then
-        echo "iptables INPUT has rules outside UFW's chains, which can override it"
+}
+
+# nat DNAT/REDIRECT rules (port forwards from Docker, podman, LXC, libvirt, k8s...) and
+# nftables tables beyond the iptables-nft compatibility ones. Unreadable counts as doubt.
+detect_nat_nft_reason() {
+    local nat tables
+    if command -v iptables &> /dev/null; then
+        if ! nat="$(iptables -t nat -S 2>/dev/null)"; then
+            echo "iptables nat table could not be read (run the scan as root to verify)"
+        elif printf '%s\n' "$nat" | awk '$1 == "-A" { t = ""; for (i = 1; i < NF; i++) if ($i == "-j") t = $(i + 1); if (t == "DNAT" || t == "REDIRECT") f = 1 } END { exit !f }'; then
+            echo "nat table has DNAT/REDIRECT port forwards that bypass UFW"
+        fi
+    fi
+    if command -v nft &> /dev/null; then
+        if ! tables="$(nft list ruleset 2>/dev/null)"; then
+            echo "nftables ruleset could not be read (run the scan as root to verify)"
+        elif printf '%s\n' "$tables" | awk '$1 == "table" && $3 !~ /^(filter|nat|mangle|raw|security)$/ { f = 1 } END { exit !f }'; then
+            echo "nftables has tables beyond the iptables compatibility ones, which can override UFW"
+        fi
+    fi
+}
+
+# All non-Docker doubt reasons, joined with "; " (empty = none).
+detect_firewall_doubts() {
+    local r joined=""
+    while IFS= read -r r; do
+        [ -n "$r" ] && joined="$joined${joined:+; }$r"
+    done < <(detect_iptables_reason; detect_nat_nft_reason)
+    printf '%s' "$joined"
+}
+
+# UFW section of the network check. $1 = text of `ufw status verbose`.
+check_ufw_firewall() {
+    local ufw_text="$1" doubts
+    if printf '%s\n' "$ufw_text" | grep -q "Status: active"; then
+        check_pass "UFW firewall is active"
+        doubts="$(detect_firewall_doubts)"
+        printf '%s\n' "$ufw_text" \
+            | ufw_rpc_verdicts "$(detect_docker_reason)" "$doubts" \
+            | report_ufw_verdicts
+    elif printf '%s\n' "$ufw_text" | grep -q "Status: inactive"; then
+        check_warn "UFW firewall is inactive"
+    else
+        check_warn "UFW status could not be read (run the scan as root): firewall exposure UNKNOWN, not proven secure"
     fi
 }
 
@@ -346,20 +427,8 @@ check_network_security() {
 
     # Check firewall status
     if command -v ufw &> /dev/null; then
-        local ufw_text
-        ufw_text="$(ufw status verbose 2>&1)" || true
-        if printf '%s\n' "$ufw_text" | grep -q "Status: active"; then
-            check_pass "UFW firewall is active"
-            # P2P and all RPC ports (DIL/DilV, mainnet/testnet) are decided by
-            # ufw_rpc_verdicts: exact port matching, default policy, Docker/iptables doubt
-            printf '%s\n' "$ufw_text" \
-                | ufw_rpc_verdicts "$(detect_docker_reason)" "$(detect_iptables_reason)" \
-                | report_ufw_verdicts
-        elif printf '%s\n' "$ufw_text" | grep -q "Status: inactive"; then
-            check_warn "UFW firewall is inactive"
-        else
-            check_warn "UFW status could not be read (run the scan as root): firewall exposure UNKNOWN, not proven secure"
-        fi
+        # P2P and all RPC ports (DIL/DilV, mainnet/testnet) are decided by ufw_rpc_verdicts
+        check_ufw_firewall "$(ufw status verbose 2>&1 || true)"
     elif command -v firewall-cmd &> /dev/null; then
         if systemctl is-active --quiet firewalld; then
             check_pass "firewalld is active"
@@ -747,7 +816,8 @@ main() {
     fi
 }
 
-# Run main function (not when sourced, so tests can load the functions)
-if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+# Run main function. Only the test suite sets SECURITY_SCAN_LIB_ONLY to load the
+# functions without running a scan; every other invocation (direct, piped, bash -c) scans.
+if [ -z "${SECURITY_SCAN_LIB_ONLY:-}" ]; then
     main "$@"
 fi
