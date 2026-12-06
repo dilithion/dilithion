@@ -185,6 +185,8 @@ jobs:
         bash scripts/check_participant_waits.sh
         bash scripts/check_http_socket_timeouts.sh --self-test
         bash scripts/check_http_socket_timeouts.sh
+        bash scripts/check_test_fixed_byte_corruption.sh --self-test
+        bash scripts/check_test_fixed_byte_corruption.sh
 
     - name: Graveyard drain-cost observation (report-only)
       run: |
