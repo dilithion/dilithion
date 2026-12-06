@@ -1,0 +1,7 @@
+#!/bin/bash
+# test stub: serves canned ip6tables output
+[ -n "${STUB_IP6_FAIL:-}" ] && exit 1
+case "$*" in
+    "-S INPUT") cat "$STUB_IP6_INPUT" ;;
+    *) exit 1 ;;
+esac

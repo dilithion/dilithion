@@ -1,0 +1,4 @@
+#!/bin/bash
+# test stub: a node binary that answers --help
+echo "dilithion-node stub"
+exit 0

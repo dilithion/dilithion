@@ -1,0 +1,7 @@
+#!/bin/bash
+# test stub: serves canned `nft list ruleset`
+[ -n "${STUB_NFT_FAIL:-}" ] && exit 1
+case "$*" in
+    "list ruleset") cat "$STUB_NFT" ;;
+    *) exit 1 ;;
+esac

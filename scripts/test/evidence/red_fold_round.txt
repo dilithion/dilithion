@@ -1,0 +1,74 @@
+== implementation under test: new ==
+ok   - 1 deny-one-ip + allow-anywhere on 8332 fails  [FAIL]
+ok   - 1 v6-only allow on 8332 fails  [FAIL]
+ok   - 2 only 18332 allowed: 8332 not confused (PASS)  [PASS]
+ok   - 2 only 18332 allowed: 18332 itself fails  [FAIL]
+ok   - 2 only 18444 allowed: 8444 not credited  [WARN]
+ok   - 2 comment mentioning 8332 is not a rule  [PASS]
+ok   - 2 range 8000:9000 covers 8332  [FAIL]
+ok   - 2 range 8000:9000 covers DilV 9332? no (9332>9000)  [PASS]
+ok   - 2 comma list 8332,8444/tcp covers 8332  [FAIL]
+ok   - 2 udp-only 8332 does not cover tcp RPC  [PASS]
+ok   - 2 explicit DENY on 8332 passes  [PASS]
+ok   - 3 default allow, no 8332 line: not PASS  [FAIL]
+ok   - 3 default allow but 8332 denied: PASS  [PASS]
+ok   - 4 docker present: clean UFW is WARN not PASS  [WARN]
+ok   - 4 iptables rules outside ufw: WARN not PASS  [WARN]
+ok   - 4 docker present: explicit DENY still WARN  [WARN]
+ok   - 4 docker present: ALLOW anywhere still FAIL  [FAIL]
+ok   - e clean default-deny, no docker: PASS  [PASS]
+ok   - e real ufw 0.36.2 output: PASS  [PASS]
+ok   - e real ufw 0.36.2 output: P2P 8444 PASS  [PASS]
+ok   - f RPC allowed from one IP: WARN  [WARN]
+ok   - testnet 18332 clean: PASS  [PASS]
+ok   - DilV 9332 clean: PASS  [PASS]
+ok   - DilV testnet 19332 clean: PASS  [PASS]
+ok   - DilV 9332 under docker: WARN  [WARN]
+FAIL - H1 default allow + DENY on eth0 only: not PASS: wanted WARN for 'RPC port 8332 ', got: PASS||RPC port 8332 (DIL mainnet RPC) blocked by UFW rule (secure)
+FAIL - H1 default allow + v6-only DENY: not PASS: wanted WARN for 'RPC port 8332 ', got: PASS||RPC port 8332 (DIL mainnet RPC) blocked by UFW rule (secure)
+FAIL - H1 default allow + v4-only DENY: not PASS: wanted WARN for 'RPC port 8332 ', got: PASS||RPC port 8332 (DIL mainnet RPC) blocked by UFW rule (secure)
+ok   - H1 default allow + unscoped DENY for v4 and v6: PASS  [PASS]
+ok   - H1 default allow + v4 and v6 DENY, docker: WARN  [WARN]
+ok   - M3 empty input: RPC 8332 WARN  [WARN]
+ok   - M3 empty input: RPC 19332 WARN  [WARN]
+FAIL - M3 broken awk: 8332 wanted WARN, got: <no line>
+FAIL - M3 broken awk: 18332 wanted WARN, got: <no line>
+FAIL - M3 broken awk: 9332 wanted WARN, got: <no line>
+FAIL - M3 broken awk: 19332 wanted WARN, got: <no line>
+-- detect_* wiring (stub commands)
+C:/Users/will/dilithion-worktrees/security-scan-fw/scripts/test/test_security_scan_firewall.sh: line 159: detect_firewall_doubts: command not found
+ok   - clean stubs: no doubt
+C:/Users/will/dilithion-worktrees/security-scan-fw/scripts/test/test_security_scan_firewall.sh: line 161: detect_firewall_doubts: command not found
+FAIL - iptables extra ACCEPT rule -> doubt: output lacks 'outside UFW': 
+C:/Users/will/dilithion-worktrees/security-scan-fw/scripts/test/test_security_scan_firewall.sh: line 163: detect_firewall_doubts: command not found
+FAIL - L1 -j ufw- inside a comment does not hide the ACCEPT: output lacks 'outside UFW': 
+C:/Users/will/dilithion-worktrees/security-scan-fw/scripts/test/test_security_scan_firewall.sh: line 165: detect_firewall_doubts: command not found
+FAIL - M2 -P INPUT ACCEPT -> doubt: output lacks 'policy': 
+C:/Users/will/dilithion-worktrees/security-scan-fw/scripts/test/test_security_scan_firewall.sh: line 167: detect_firewall_doubts: command not found
+FAIL - iptables unreadable -> doubt: output lacks 'could not be read': 
+C:/Users/will/dilithion-worktrees/security-scan-fw/scripts/test/test_security_scan_firewall.sh: line 169: detect_firewall_doubts: command not found
+FAIL - M2 nat DNAT rule -> doubt: output lacks 'DNAT': 
+C:/Users/will/dilithion-worktrees/security-scan-fw/scripts/test/test_security_scan_firewall.sh: line 171: detect_firewall_doubts: command not found
+FAIL - M2 ip6tables extra ACCEPT -> doubt: output lacks 'ip6tables': 
+C:/Users/will/dilithion-worktrees/security-scan-fw/scripts/test/test_security_scan_firewall.sh: line 173: detect_firewall_doubts: command not found
+FAIL - M2 ip6tables unreadable -> doubt: output lacks 'ip6tables': 
+C:/Users/will/dilithion-worktrees/security-scan-fw/scripts/test/test_security_scan_firewall.sh: line 175: detect_firewall_doubts: command not found
+FAIL - M2 native nft table -> doubt: output lacks 'nftables': 
+C:/Users/will/dilithion-worktrees/security-scan-fw/scripts/test/test_security_scan_firewall.sh: line 177: detect_firewall_doubts: command not found
+FAIL - M2 nft unreadable -> doubt: output lacks 'nftables': 
+C:/Users/will/dilithion-worktrees/security-scan-fw/scripts/test/test_security_scan_firewall.sh: line 179: detect_firewall_doubts: command not found
+FAIL - iptables not installed -> doubt: output lacks 'not installed': 
+ok   - docker on PATH -> reason
+ok   - no docker: no reason
+-- live path wiring: check_ufw_firewall (stub commands)
+C:/Users/will/dilithion-worktrees/security-scan-fw/scripts/test/test_security_scan_firewall.sh: line 188: check_ufw_firewall: command not found
+FAIL - wiring: clean stubs + clean ufw -> secure PASS: output lacks 'RPC port 8332 (DIL mainnet RPC) not allowed by UFW': 
+C:/Users/will/dilithion-worktrees/security-scan-fw/scripts/test/test_security_scan_firewall.sh: line 190: check_ufw_firewall: command not found
+ok   - wiring: nat DNAT -> never says secure
+C:/Users/will/dilithion-worktrees/security-scan-fw/scripts/test/test_security_scan_firewall.sh: line 192: check_ufw_firewall: command not found
+FAIL - wiring: unreadable ufw -> UNKNOWN: output lacks 'could not be read': 
+ok   - wiring: unreadable ufw -> not secure
+-- M1: running the script piped must run main, not exit silently
+FAIL - M1 cat script | bash -s -- --help prints usage: output lacks 'Usage': 
+FAIL - M1 bash -c "$(cat script)" --help prints usage: output lacks 'Usage': 
+== 34 passed, 21 failed ==

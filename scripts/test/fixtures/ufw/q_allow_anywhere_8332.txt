@@ -1,0 +1,10 @@
+Status: active
+Logging: on (low)
+Default: deny (incoming), allow (outgoing), disabled (routed)
+New profiles: skip
+
+To                         Action      From
+--                         ------      ----
+8332/tcp                   ALLOW IN    Anywhere
+8444                       ALLOW IN    Anywhere
+

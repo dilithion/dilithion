@@ -1,0 +1,3 @@
+-P INPUT DROP
+-A INPUT -j ufw-before-input
+-A INPUT -p tcp -m tcp --dport 8332 -m comment --comment "x -j ufw-y" -j ACCEPT

@@ -1,0 +1,405 @@
+#!/bin/bash
+# Tests for the firewall / RPC exposure decision in scripts/security-scan-2025-11-07.sh.
+# Pure text tests: fixtures are `ufw status verbose`, `ss -ltn` and iptables output served by
+# stub commands on PATH. No firewall, node or network needed.
+#
+#   bash scripts/test/test_security_scan_firewall.sh          # test the real script
+#   FW_IMPL=old bash scripts/test/test_security_scan_firewall.sh
+#       # run the verdict cases against an emulation of the OLD three-grep logic
+#       # (shows the original defects: expected to FAIL)
+#
+# Design under test: firewall text alone NEVER proves an RPC port secure. PASS needs the port
+# to be bound to loopback or not listening; a public listener is FAIL (UFW allows it, default
+# allow, ...) or WARN (cannot rule out Docker / iptables / nftables / before.rules).
+# Exit 0 only if every case passes.
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCAN="$HERE/../security-scan-2025-11-07.sh"
+FX="$HERE/fixtures/ufw"
+SSFX="$HERE/fixtures/ss"
+FW="$HERE/fixtures/fw"
+FW_IMPL="${FW_IMPL:-new}"
+
+# Emulates the pre-fix logic (old lines 196-208) on fixture text, port 8332 only.
+old_logic() {
+    local text; text="$(cat)"
+    if printf '%s\n' "$text" | grep -q "8444"; then
+        echo "PASS||P2P port 8444 allowed in firewall"
+    else
+        echo "WARN||P2P port 8444 not explicitly allowed in firewall"
+    fi
+    if printf '%s\n' "$text" | grep "8332" | grep -q "DENY"; then
+        echo "PASS||RPC port 8332 blocked by firewall (secure)"
+    elif ! printf '%s\n' "$text" | grep -q "8332"; then
+        echo "PASS||RPC port 8332 not in firewall rules (default deny)"
+    else
+        echo "FAIL|CRITICAL|RPC port 8332 allowed in firewall (INSECURE!)"
+    fi
+}
+
+PUBLIC="8332=public 18332=public 9332=public 19332=public"
+LOOPBACK="8332=loopback 18332=loopback 9332=loopback 19332=loopback"
+NONE="8332=none 18332=none 9332=none 19332=none"
+UNKNOWN="8332=unknown 18332=unknown 9332=unknown 19332=unknown"
+
+if [ "$FW_IMPL" = "old" ]; then
+    verdicts() { old_logic < "$FX/$1"; }
+else
+    # SECURITY_SCAN_LIB_ONLY=1 makes a SOURCED script define its functions without running main
+    # shellcheck source=/dev/null
+    SECURITY_SCAN_LIB_ONLY=1 source "$SCAN"; set +e
+    if ! declare -F ufw_rpc_verdicts > /dev/null; then
+        echo "ufw_rpc_verdicts is not defined in $SCAN"
+        verdicts() { echo "MISSING||ufw_rpc_verdicts not defined"; }
+    else
+        # $1 fixture, $2 docker reason, $3 iptables reason, $4 listener states
+        verdicts() { ufw_rpc_verdicts "$2" "$3" "${4-$PUBLIC}" < "$FX/$1"; }
+    fi
+fi
+
+PASSES=0
+FAILS=0
+ok()  { echo "ok   - $1"; PASSES=$((PASSES + 1)); }
+bad() { echo "FAIL - $1"; FAILS=$((FAILS + 1)); }
+
+# expect <name> <fixture> <docker> <iptables> <listeners> <port-token> <LEVEL>
+expect() {
+    local name="$1" fixture="$2" docker="$3" ipt="$4" lst="$5" token="$6" level="$7" out line
+    out="$(verdicts "$fixture" "$docker" "$ipt" "$lst")"
+    line="$(printf '%s\n' "$out" | grep -F -- "$token" | head -1)"
+    if [ "${line%%|*}" = "$level" ]; then ok "$name  [$level]"
+    else bad "$name: wanted $level for '$token', got: ${line:-<no line>}"; fi
+}
+expect_has() {
+    if printf '%s\n' "$2" | grep -qF -- "$3"; then ok "$1"; else bad "$1: output lacks '$3': $2"; fi
+}
+expect_lacks() {
+    if printf '%s\n' "$2" | grep -qF -- "$3"; then bad "$1: output has '$3': $2"; else ok "$1"; fi
+}
+
+R8332="RPC port 8332 "
+R18332="RPC port 18332 "
+R9332="RPC port 9332 "
+R19332="RPC port 19332 "
+P2P="P2P port 8444 "
+
+echo "== implementation under test: $FW_IMPL =="
+
+# ---- Verdict table: listener state x UFW text -------------------------------------------
+# Public listener + UFW allows it from Anywhere (defect 1: DENY on another line must not mask)
+expect "1 public + deny-one-ip + allow-anywhere on 8332"   a_deny_one_ip_allow_anywhere_8332.txt "" "" "$PUBLIC" "$R8332" FAIL
+expect "1 public + v6-only allow on 8332"                  i_v6_only_allow_8332.txt "" "" "$PUBLIC" "$R8332" FAIL
+expect "1 public + plain allow anywhere on 8332"           q_allow_anywhere_8332.txt "" "" "$PUBLIC" "$R8332" FAIL
+expect "1 public + allow + docker: still FAIL"             a_deny_one_ip_allow_anywhere_8332.txt "docker is installed" "" "$PUBLIC" "$R8332" FAIL
+
+# Defect 2: exact port matching
+expect "2 only 18332 allowed: 8332 not confused"           b_only_18332_and_18444_allowed.txt "" "" "$PUBLIC" "$R8332" WARN
+expect "2 only 18332 allowed: 18332 itself FAIL"           b_only_18332_and_18444_allowed.txt "" "" "$PUBLIC" "$R18332" FAIL
+expect "2 only 18444 allowed: 8444 not credited"           b_only_18332_and_18444_allowed.txt "" "" "$PUBLIC" "$P2P" WARN
+expect "2 comment mentioning 8332 is not a rule"           j_comment_mentions_rpc_port.txt "" "" "$LOOPBACK" "$R8332" PASS
+expect "2 range 8000:9000 covers 8332"                     g_range_covers_rpc.txt "" "" "$PUBLIC" "$R8332" FAIL
+expect "2 range 8000:9000 does not cover 9332"             g_range_covers_rpc.txt "" "" "$PUBLIC" "$R9332" WARN
+expect "2 comma list 8332,8444/tcp covers 8332"            h_comma_list_covers_rpc.txt "" "" "$PUBLIC" "$R8332" FAIL
+expect "2 udp-only 8332 does not cover tcp RPC"            l_udp_only_8332.txt "" "" "$PUBLIC" "$R8332" WARN
+
+# Defect 3: default policy
+expect "3 default allow, no 8332 line, public: FAIL"       c_default_allow_incoming.txt "" "" "$PUBLIC" "$R8332" FAIL
+expect "3 default allow, unscoped v4+v6 DENY, public: WARN" m_default_allow_but_rpc_denied.txt "" "" "$PUBLIC" "$R8332" WARN
+expect "H1 default allow + DENY on eth0 only: FAIL"        allow_eth0_deny.txt "" "" "$PUBLIC" "$R8332" FAIL
+expect "H1 default allow + v6-only DENY: FAIL"             allow_v6_deny_only.txt "" "" "$PUBLIC" "$R8332" FAIL
+expect "H1 default allow + v4-only DENY: FAIL"             allow_v4_deny_only.txt "" "" "$PUBLIC" "$R8332" FAIL
+
+# Defect 4 and the new design: public + nothing in UFW allowing it is WARN, never PASS
+expect "4 public + clean UFW: WARN not PASS"               e_clean_default_deny.txt "" "" "$PUBLIC" "$R8332" WARN
+expect "4 public + clean UFW + docker: WARN"               e_clean_default_deny.txt "docker is installed" "" "$PUBLIC" "$R8332" WARN
+expect "4 public + clean UFW + iptables doubt: WARN"       e_clean_default_deny.txt "" "iptables INPUT has non-ufw rules" "$PUBLIC" "$R8332" WARN
+expect "4 public + explicit DENY: WARN (other layers)"     k_rpc_denied_explicitly.txt "" "" "$PUBLIC" "$R8332" WARN
+expect "4 public + DENY on eth0 only (default deny): WARN" p_default_deny_scoped_deny_eth0.txt "" "" "$PUBLIC" "$R8332" WARN
+expect "4 public + real ufw 0.36.2 output: WARN"           n_real_ufw_0_36_2_verbose.txt "" "" "$PUBLIC" "$R8332" WARN
+expect "f public + RPC allowed from one IP: WARN"          f_rpc_allowed_from_one_ip.txt "" "" "$PUBLIC" "$R8332" WARN
+expect "public + empty UFW text: WARN"                     empty_input.txt "" "" "$PUBLIC" "$R8332" WARN
+expect "public + empty UFW text: 19332 WARN"               empty_input.txt "" "" "$PUBLIC" "$R19332" WARN
+expect "public + 9332 + docker: WARN"                      e_clean_default_deny.txt "docker is installed" "" "$PUBLIC" "$R9332" WARN
+
+# PASS only when loopback or not listening
+expect "loopback only + clean UFW: PASS"                   e_clean_default_deny.txt "" "" "$LOOPBACK" "$R8332" PASS
+expect "loopback only + docker present: PASS"              e_clean_default_deny.txt "docker is installed" "" "$LOOPBACK" "$R8332" PASS
+expect "loopback only + 18332: PASS"                       e_clean_default_deny.txt "" "" "$LOOPBACK" "$R18332" PASS
+expect "loopback only + 9332: PASS"                        e_clean_default_deny.txt "" "" "$LOOPBACK" "$R9332" PASS
+expect "loopback only + 19332: PASS"                       e_clean_default_deny.txt "" "" "$LOOPBACK" "$R19332" PASS
+expect "not listening + clean UFW: PASS"                   e_clean_default_deny.txt "" "" "$NONE" "$R8332" PASS
+expect "not listening + default allow: PASS"               c_default_allow_incoming.txt "" "" "$NONE" "$R8332" PASS
+# mixed per-port states
+expect "mixed: 8332 loopback, 18332 public"                e_clean_default_deny.txt "" "" "8332=loopback 18332=public 9332=none 19332=none" "$R18332" WARN
+# listeners unreadable
+expect "listeners unknown + clean UFW: WARN not PASS"      e_clean_default_deny.txt "" "" "$UNKNOWN" "$R8332" WARN
+expect "listeners unknown + allow anywhere: FAIL"          q_allow_anywhere_8332.txt "" "" "$UNKNOWN" "$R8332" FAIL
+expect "no listener argument at all: WARN not PASS"        e_clean_default_deny.txt "" "" "" "$R8332" WARN
+
+# P2P keeps its pre-PR behaviour (exact port match only)
+expect "P2P real ufw output: PASS"                         n_real_ufw_0_36_2_verbose.txt "" "" "$PUBLIC" "$P2P" PASS
+
+if [ "$FW_IMPL" != "old" ]; then
+    # ---- M3: fail closed when the parser gives nothing ----------------------------------
+    out="$( hash -r; PATH="$HERE/stubs_awkfail:$PATH"; ufw_rpc_verdicts "" "" "$LOOPBACK" < "$FX/e_clean_default_deny.txt" )"
+    for p in 8332 18332 9332 19332; do
+        line="$(printf '%s\n' "$out" | grep -F "RPC port $p " | head -1)"
+        if [ "${line%%|*}" = "WARN" ]; then ok "M3 broken awk: $p WARN even with loopback"
+        else bad "M3 broken awk: $p wanted WARN, got: ${line:-<no line>}"; fi
+    done
+
+    # ---- Listener detection (stub ss / netstat on PATH) ----------------------------------
+    SAFEPATH="$HERE/stubs:/usr/bin:/bin"
+    clean_env() {
+        export STUB_IPT_INPUT="$FW/input_clean.txt" STUB_IPT_NAT="$FW/nat_clean.txt" \
+               STUB_IP6_INPUT="$FW/input_clean.txt" STUB_NFT="$FW/nft_compat.txt" \
+               STUB_SS_OUT="$SSFX/loopback.txt" STUB_NETSTAT_OUT="$SSFX/loopback.txt"
+        unset STUB_IPT_FAIL STUB_IP6_FAIL STUB_NFT_FAIL STUB_SS_FAIL STUB_NETSTAT_FAIL
+    }
+    states() { ( hash -r; clean_env; "$@"; PATH="$SAFEPATH"; rpc_listener_states ); }
+
+    echo "-- rpc_listener_states (stub ss / netstat)"
+    out="$( hash -r; clean_env; PATH="$SAFEPATH"; rpc_listener_states )"
+    expect_has "ss loopback: 8332 loopback" "$out" "8332=loopback"
+    expect_has "ss loopback: [::1]:18332 loopback" "$out" "18332=loopback"
+    expect_has "ss loopback: 9332 not listening" "$out" "9332=none"
+    out="$( hash -r; clean_env; export STUB_SS_OUT="$SSFX/public.txt"; PATH="$SAFEPATH"; rpc_listener_states )"
+    expect_has "ss public: 0.0.0.0:8332 public" "$out" "8332=public"
+    expect_has "ss public: [::]:18332 public" "$out" "18332=public"
+    expect_has "ss public: *:9332 public" "$out" "9332=public"
+    expect_has "ss public: 28332 is not 8332" "$out" "19332=none"
+    out="$( hash -r; clean_env; export STUB_SS_OUT="$SSFX/both.txt"; PATH="$SAFEPATH"; rpc_listener_states )"
+    expect_has "L5 both 127.0.0.1 and 0.0.0.0 on 8332: public" "$out" "8332=public"
+    out="$( hash -r; clean_env; export STUB_SS_OUT="$SSFX/none.txt"; PATH="$SAFEPATH"; rpc_listener_states )"
+    expect_has "nothing on RPC ports: none" "$out" "8332=none"
+    out="$( hash -r; clean_env; export STUB_SS_FAIL=1 STUB_NETSTAT_OUT="$SSFX/netstat_mixed.txt"; PATH="$SAFEPATH"; rpc_listener_states )"
+    expect_has "ss fails, netstat fallback: 0.0.0.0:8332 public" "$out" "8332=public"
+    expect_has "netstat fallback: :::18332 public" "$out" "18332=public"
+    expect_has "netstat fallback: ::1:9332 loopback" "$out" "9332=loopback"
+    out="$( hash -r; clean_env; export STUB_SS_FAIL=1 STUB_NETSTAT_FAIL=1; PATH="$SAFEPATH"; rpc_listener_states )"
+    expect_has "ss and netstat both fail: unknown" "$out" "8332=unknown"
+    out="$( hash -r; PATH="/usr/bin:/bin"; rpc_listener_states )"
+    expect_has "no ss and no netstat installed: unknown" "$out" "8332=unknown"
+
+    # ---- detect_* wiring: they only shape WARN text now ----------------------------------
+    echo "-- detect_* wiring (stub commands)"
+    out="$( hash -r; clean_env; PATH="$SAFEPATH"; detect_firewall_doubts )"
+    [ -z "$out" ] && ok "clean stubs: no doubt" || bad "clean stubs: doubt '$out'"
+    out="$( hash -r; clean_env; export STUB_IPT_INPUT="$FW/input_extra_accept.txt"; PATH="$SAFEPATH"; detect_firewall_doubts )"
+    expect_has "iptables extra ACCEPT rule -> doubt" "$out" "outside UFW"
+    out="$( hash -r; clean_env; export STUB_IPT_INPUT="$FW/input_evade.txt"; PATH="$SAFEPATH"; detect_firewall_doubts )"
+    expect_has "L1 -j ufw- inside a comment does not hide the ACCEPT" "$out" "outside UFW"
+    out="$( hash -r; clean_env; export STUB_IPT_INPUT="$FW/input_policy_accept.txt"; PATH="$SAFEPATH"; detect_firewall_doubts )"
+    expect_has "-P INPUT ACCEPT -> doubt" "$out" "policy"
+    out="$( hash -r; clean_env; export STUB_IPT_FAIL=1; PATH="$SAFEPATH"; detect_firewall_doubts )"
+    expect_has "iptables unreadable -> doubt" "$out" "could not be read"
+    out="$( hash -r; clean_env; export STUB_IPT_NAT="$FW/nat_dnat.txt"; PATH="$SAFEPATH"; detect_firewall_doubts )"
+    expect_has "nat DNAT rule -> doubt" "$out" "DNAT"
+    out="$( hash -r; clean_env; export STUB_IP6_INPUT="$FW/input_extra_accept.txt"; PATH="$SAFEPATH"; detect_firewall_doubts )"
+    expect_has "ip6tables extra ACCEPT -> doubt" "$out" "ip6tables"
+    out="$( hash -r; clean_env; export STUB_NFT="$FW/nft_native.txt"; PATH="$SAFEPATH"; detect_firewall_doubts )"
+    expect_has "native nft table -> doubt" "$out" "nftables"
+    out="$( hash -r; PATH="/usr/bin:/bin"; detect_firewall_doubts )"
+    expect_has "iptables not installed -> doubt" "$out" "not installed"
+    out="$( hash -r; PATH="$HERE/stubs_docker:/usr/bin:/bin"; detect_docker_reason )"
+    expect_has "docker on PATH -> reason" "$out" "Docker"
+    out="$( hash -r; PATH="/usr/bin:/bin"; detect_docker_reason )"
+    [ -z "$out" ] && ok "no docker: no reason" || bad "no docker: '$out'"
+
+    # ---- check_ufw_firewall end to end (current shell, so counters are real) --------------
+    echo "-- check_ufw_firewall wiring and counters"
+    CHECK_OUT="$(mktemp "$HERE/.check_out.XXXXXX")"; trap 'rm -f "$CHECK_OUT"' EXIT
+    CLEAN_UFW="$(cat "$FX/e_clean_default_deny.txt")"
+    ALLOW_UFW="$(cat "$FX/q_allow_anywhere_8332.txt")"
+    run_check() {   # $1 = ufw text; env for stubs already set by the caller; runs in THIS shell
+        local saved="$PATH"
+        hash -r; PATH="$SAFEPATH"
+        check_ufw_firewall "$1" > "$CHECK_OUT" 2>&1
+        PATH="$saved"; hash -r
+        LAST_OUT="$(cat "$CHECK_OUT")"
+    }
+    reset_counters() { TOTAL_CHECKS=0; PASSED_CHECKS=0; FAILED_CHECKS=0; WARNING_CHECKS=0; CRITICAL_ISSUES=0; HIGH_ISSUES=0; MEDIUM_ISSUES=0; }
+
+    # H1: counters must survive (reporter must not run in a pipeline subshell)
+    clean_env; export STUB_SS_OUT="$SSFX/public.txt"; reset_counters
+    run_check "$ALLOW_UFW"
+    [ "$FAILED_CHECKS" -ge 1 ] && ok "H1 counters: FAILED_CHECKS rose ($FAILED_CHECKS) for open RPC" || bad "H1 counters: FAILED_CHECKS=$FAILED_CHECKS after an open RPC port"
+    [ "$CRITICAL_ISSUES" -ge 1 ] && ok "H1 counters: CRITICAL_ISSUES rose ($CRITICAL_ISSUES)" || bad "H1 counters: CRITICAL_ISSUES=$CRITICAL_ISSUES after an open RPC port"
+    expect_has "H1 output names the open port" "$LAST_OUT" "RPC port 8332"
+
+    clean_env; export STUB_SS_OUT="$SSFX/public.txt"; reset_counters
+    run_check "$CLEAN_UFW"
+    [ "$WARNING_CHECKS" -ge 1 ] && ok "counters: WARNING_CHECKS rose ($WARNING_CHECKS)" || bad "counters: WARNING_CHECKS=$WARNING_CHECKS for public listener, clean UFW"
+    expect_lacks "public listener + clean UFW never says secure" "$LAST_OUT" "secure)"
+    expect_has "public listener + clean UFW names other layers" "$LAST_OUT" "cannot be proven"
+
+    clean_env; export STUB_SS_OUT="$SSFX/loopback.txt"; reset_counters
+    run_check "$CLEAN_UFW"
+    expect_has "loopback listener + clean UFW: not exposed PASS" "$LAST_OUT" "RPC port 8332 (DIL mainnet RPC) not exposed"
+    [ "$FAILED_CHECKS" -eq 0 ] && ok "loopback: no failures counted" || bad "loopback: FAILED_CHECKS=$FAILED_CHECKS"
+
+    clean_env; export STUB_SS_OUT="$SSFX/both.txt"; reset_counters
+    run_check "$CLEAN_UFW"
+    expect_lacks "loopback AND 0.0.0.0 on 8332: not 'not exposed'" "$(printf '%s\n' "$LAST_OUT" | grep 'RPC port 8332 ')" "not exposed"
+
+    clean_env; export STUB_SS_OUT="$SSFX/public.txt" STUB_IPT_NAT="$FW/nat_dnat.txt"; reset_counters
+    run_check "$CLEAN_UFW"
+    expect_lacks "public + nat DNAT: never says secure" "$LAST_OUT" "secure)"
+    expect_has "public + nat DNAT: reason kept in WARN text" "$LAST_OUT" "DNAT"
+
+    clean_env; export STUB_SS_FAIL=1 STUB_NETSTAT_FAIL=1; reset_counters
+    run_check "$CLEAN_UFW"
+    expect_has "listeners unreadable: UNKNOWN" "$LAST_OUT" "UNKNOWN"
+    expect_lacks "listeners unreadable: never PASS" "$(printf '%s\n' "$LAST_OUT" | grep 'RPC port 8332 ')" "[PASS]"
+
+    clean_env; export STUB_SS_OUT="$SSFX/public.txt"; reset_counters
+    run_check "ERROR: You need to be root to run this script"
+    expect_has "ufw unreadable: UNKNOWN" "$LAST_OUT" "could not be read"
+    expect_lacks "ufw unreadable + public listener: not secure" "$LAST_OUT" "secure)"
+
+    clean_env; export STUB_SS_OUT="$SSFX/public.txt"; reset_counters
+    run_check "Status: inactive"
+    [ "$FAILED_CHECKS" -ge 1 ] && ok "UFW inactive + public RPC: FAIL counted" || bad "UFW inactive + public RPC: FAILED_CHECKS=$FAILED_CHECKS"
+    clean_env; export STUB_SS_OUT="$SSFX/loopback.txt"; reset_counters
+    run_check "Status: inactive"
+    expect_has "UFW inactive + loopback RPC: not exposed" "$LAST_OUT" "RPC port 8332 (DIL mainnet RPC) not exposed"
+    [ "$FAILED_CHECKS" -eq 0 ] && ok "UFW inactive + loopback: no failure" || bad "UFW inactive + loopback: FAILED_CHECKS=$FAILED_CHECKS"
+
+    # ---- Round 4: check_network_security end to end (stub pgrep, ss, netstat) -------------
+    echo "-- check_network_security end to end"
+    run_net() {   # runs in THIS shell so counters are real; output in LAST_OUT
+        local saved="$PATH"
+        hash -r; PATH="$SAFEPATH"
+        check_network_security > "$CHECK_OUT" 2>&1
+        PATH="$saved"; hash -r
+        LAST_OUT="$(cat "$CHECK_OUT")"
+    }
+    rpc_line() { printf '%s\n' "$LAST_OUT" | grep -F "$1" | head -1; }
+    net_case() {  # <name> <ss fixture> <netstat fixture or ""> <port-token>
+        clean_env; export STUB_SS_OUT="$SSFX/$2"
+        if [ -n "$3" ]; then export STUB_NETSTAT_OUT="$SSFX/$3"; else export STUB_NETSTAT_FAIL=1; fi
+        reset_counters; run_net
+    }
+
+    net_case "r4a" r4_8332_public_18332_loopback.txt "" ""
+    line="$(rpc_line 'RPC port 8332 ')"
+    expect_lacks "R4 8332 public + 18332 loopback: 8332 is never PASS" "$line" "[PASS]"
+    expect_has   "R4 8332 public + 18332 loopback: 8332 exposed (FAIL)" "$line" "exposed to network"
+    [ "$CRITICAL_ISSUES" -ge 1 ] && ok "R4 8332 public: CRITICAL counted" || bad "R4 8332 public: CRITICAL_ISSUES=$CRITICAL_ISSUES"
+
+    net_case "r4b" r4_8332_none_18332_public.txt "" ""
+    line="$(rpc_line 'RPC port 8332 ')"
+    expect_has   "R4 8332 none + 18332 public: 8332 reported not listening" "$line" "not listening"
+    expect_lacks "R4 8332 none + 18332 public: no false exposed claim" "$line" "exposed to network"
+    [ "$CRITICAL_ISSUES" -eq 0 ] && ok "R4 8332 none + 18332 public: no false CRITICAL" || bad "R4 8332 none + 18332 public: CRITICAL_ISSUES=$CRITICAL_ISSUES"
+
+    net_case "r4b2" r4_8332_loopback_18332_public_18444.txt "" ""
+    line="$(rpc_line 'RPC port 8332 ')"
+    expect_has   "R4 8332 loopback + 18332 public: 8332 PASS" "$line" "[PASS]"
+    [ "$CRITICAL_ISSUES" -eq 0 ] && ok "R4 8332 loopback + 18332 public: no false CRITICAL" || bad "R4 8332 loopback + 18332 public: CRITICAL_ISSUES=$CRITICAL_ISSUES"
+    line="$(rpc_line 'P2P port 8444 ')"
+    expect_has   "R4 only 18444 listening: 8444 reported not listening" "$line" "not listening"
+    expect_has   "R5 18444 public listening: PASS" "$(rpc_line 'P2P port 18444 ')" "[PASS]"
+
+    net_case "r4c" r4_clean_node.txt "" ""
+    expect_has   "R4 clean node: 8332 localhost PASS" "$(rpc_line 'RPC port 8332 ')" "[PASS]"
+    expect_has   "R4 clean node: 8444 listening PASS" "$(rpc_line 'P2P port 8444 ')" "[PASS]"
+    [ "$FAILED_CHECKS" -eq 0 ] && ok "R4 clean node: no failures" || bad "R4 clean node: FAILED_CHECKS=$FAILED_CHECKS"
+
+    # 9332 vs 19332 through the UFW path, both listener orders
+    for f in r4_9332_public_19332_loopback.txt r4_9332_public_19332_loopback_reversed.txt; do
+        clean_env; export STUB_SS_OUT="$SSFX/$f"; reset_counters
+        run_check "$CLEAN_UFW"
+        expect_lacks "R4 $f: 9332 never PASS" "$(printf '%s\n' "$LAST_OUT" | grep -F 'RPC port 9332 ')" "[PASS]"
+        expect_has   "R4 $f: 19332 loopback PASS" "$(printf '%s\n' "$LAST_OUT" | grep -F 'RPC port 19332 ')" "[PASS]"
+    done
+
+    # ss exits 0 with no output must not read as "nothing listens"
+    net_case "r4d" empty.txt "" ""
+    expect_lacks "R4 ss empty, netstat unreadable: 8332 never PASS" "$(rpc_line 'RPC port 8332 ')" "[PASS]"
+    expect_has   "R4 ss empty, netstat unreadable: UNKNOWN" "$(rpc_line 'RPC port 8332 ')" "UNKNOWN"
+    net_case "r4e" empty.txt r4_8332_public_18332_loopback.txt
+    expect_has   "R4 ss empty falls through to netstat (public 8332)" "$(rpc_line 'RPC port 8332 ')" "exposed to network"
+    out="$( hash -r; clean_env; export STUB_SS_OUT="$SSFX/empty.txt" STUB_NETSTAT_FAIL=1; PATH="$SAFEPATH"; rpc_listener_states )"
+    expect_has   "R4 ss empty + netstat unreadable: states unknown" "$out" "8332=unknown"
+
+    # ---- Round 5 -------------------------------------------------------------------------
+    echo "-- round 5: every host gets the four-port listener check; address parsing; P2P/Prometheus"
+    net_env() { clean_env; export STUB_SS_OUT="$SSFX/$1"; unset STUB_PGREP_FAIL; }
+    # no firewall at all, node process not matched by pgrep (e.g. a dilv-node host), 9332 on 0.0.0.0
+    net_env r5_9332_public.txt; export STUB_PGREP_FAIL=1; reset_counters; run_net
+    expect_has   "R5 no firewall + 9332 on 0.0.0.0: WARN line for 9332" "$(rpc_line 'RPC port 9332 ')" "[WARN]"
+    expect_has   "R5 no firewall + 9332 public: names the exposure" "$(rpc_line 'RPC port 9332 ')" "public"
+    expect_has   "R5 no firewall: 8332 loopback PASS (not gated on pgrep)" "$(rpc_line 'RPC port 8332 ')" "[PASS]"
+    expect_has   "R5 no firewall: 18332 checked (not listening PASS)" "$(rpc_line 'RPC port 18332 ')" "[PASS]"
+    [ "$FAILED_CHECKS" -eq 0 ] && ok "R5 no firewall + public 9332: WARN not FAIL" || bad "R5 no firewall + public 9332: FAILED_CHECKS=$FAILED_CHECKS"
+    # firewalld host
+    net_env r5_9332_public.txt; export STUB_PGREP_FAIL=1; reset_counters
+    ( hash -r; PATH="$HERE/stubs_firewalld:$SAFEPATH"; check_network_security > "$CHECK_OUT" 2>&1 ); LAST_OUT="$(cat "$CHECK_OUT")"
+    expect_has   "R5 firewalld host: firewalld seen" "$LAST_OUT" "firewalld is active"
+    expect_has   "R5 firewalld host + 9332 on 0.0.0.0: WARN" "$(rpc_line 'RPC port 9332 ')" "[WARN]"
+    expect_has   "R5 firewalld host: 19332 checked" "$(rpc_line 'RPC port 19332 ')" "[PASS]"
+    # listeners unreadable on a host without UFW
+    net_env r5_9332_public.txt; export STUB_PGREP_FAIL=1 STUB_SS_FAIL=1 STUB_NETSTAT_FAIL=1; reset_counters; run_net
+    expect_has   "R5 no firewall, listeners unreadable: 9332 UNKNOWN" "$(rpc_line 'RPC port 9332 ')" "UNKNOWN"
+    # address forms
+    out="$( hash -r; clean_env; export STUB_SS_OUT="$SSFX/r5_brackets_zones.txt"; PATH="$SAFEPATH"; rpc_listener_states )"
+    expect_has   "R5 [::1]%lo is loopback" "$out" "8332=loopback"
+    expect_has   "R5 [::ffff:127.0.0.1] is loopback" "$out" "18332=loopback"
+    expect_has   "R5 127.0.0.1%lo is loopback" "$out" "9332=loopback"
+    expect_has   "R5 [fe80::1]%eth0 is public" "$out" "19332=public"
+    # P2P wording
+    net_env r5_p2p_loopback_testnet_public.txt; reset_counters; run_net
+    expect_has   "R5 8444 loopback only: WARN, says loopback" "$(rpc_line 'P2P port 8444 ')" "loopback"
+    expect_lacks "R5 8444 loopback only: not a PASS" "$(rpc_line 'P2P port 8444 ')" "[PASS]"
+    expect_has   "R5 18444 public: PASS" "$(rpc_line 'P2P port 18444 ')" "[PASS]"
+    net_env r4_clean_node.txt; reset_counters; run_net
+    expect_lacks "R5 18444 not listening: no warning" "$LAST_OUT" "P2P port 18444"
+    # Prometheus
+    net_env r5_prom_loopback.txt; reset_counters
+    out="$( hash -r; PATH="$SAFEPATH"; check_monitoring_security 2>&1 )"
+    expect_has   "R5 Prometheus loopback: PASS" "$(printf '%s\n' "$out" | grep Prometheus)" "localhost only"
+    net_env r5_prom_loopback.txt; export STUB_SS_FAIL=1 STUB_NETSTAT_FAIL=1
+    out="$( hash -r; PATH="$SAFEPATH"; check_monitoring_security 2>&1 )"
+    expect_has   "R5 Prometheus unknown state: WARN UNKNOWN" "$(printf '%s\n' "$out" | grep Prometheus)" "UNKNOWN"
+
+    # ---- Round 6: the real script under `set -e`, exit code and summary counters -----------
+    echo "-- round 6: bash \$SCAN end to end (exit code and summary)"
+    E2E_HOME="$(mktemp -d "$HERE/.e2e_home.XXXXXX")"
+    trap 'rm -f "$CHECK_OUT"; rm -rf "$E2E_HOME"' EXIT
+    scan_e2e() {  # <ss fixture> <ufw fixture>; sets E2E_RC, E2E_OUT, E2E_CRIT
+        ( clean_env; export STUB_SS_OUT="$SSFX/$1" STUB_UFW_OUT="$FX/$2" STUB_PGREP_FAIL=1 \
+              HOME="$E2E_HOME" DILITHION_BINARY_PATH="$HERE/stubs_bin/dilithion-node"
+          hash -r; PATH="$HERE/stubs_ufw:$SAFEPATH"
+          env -u SECURITY_SCAN_LIB_ONLY bash "$SCAN" --quick > "$CHECK_OUT" 2>&1 ); E2E_RC=$?
+        E2E_OUT="$(sed 's/\x1b\[[0-9;]*m//g' "$CHECK_OUT")"
+        E2E_CRIT="$(printf '%s\n' "$E2E_OUT" | sed -n 's/^  Critical: *//p')"
+    }
+    scan_e2e r4_clean_node.txt e_clean_default_deny.txt
+    [ "$E2E_RC" -eq 0 ] && ok "R6c everything loopback: exit 0" || bad "R6c everything loopback: exit $E2E_RC, critical=$E2E_CRIT: $(printf '%s\n' "$E2E_OUT" | grep -F '[FAIL]')"
+    [ "$E2E_CRIT" = "0" ] && ok "R6c summary: 0 critical" || bad "R6c summary: critical='$E2E_CRIT'"
+    scan_e2e r4_8332_public_18332_loopback.txt c_default_allow_incoming.txt
+    [ "$E2E_RC" -ne 0 ] && ok "R6a default allow + public 8332: non-zero exit ($E2E_RC)" || bad "R6a default allow + public 8332: exit $E2E_RC (expected non-zero)"
+    [ "${E2E_CRIT:-0}" -ge 1 ] && ok "R6a default allow + public 8332: CRITICAL counted ($E2E_CRIT)" || bad "R6a default allow + public 8332: critical='$E2E_CRIT'"
+    expect_has "R6a summary says FAIL" "$E2E_OUT" "Overall Assessment: FAIL"
+    scan_e2e r4_8332_public_18332_loopback.txt q_allow_anywhere_8332.txt
+    [ "$E2E_RC" -ne 0 ] && ok "R6b ALLOW Anywhere + public 8332: non-zero exit ($E2E_RC)" || bad "R6b ALLOW Anywhere + public 8332: exit $E2E_RC"
+    [ "${E2E_CRIT:-0}" -ge 1 ] && ok "R6b CRITICAL counted ($E2E_CRIT)" || bad "R6b critical='$E2E_CRIT'"
+    # not listening: PASS text says forwarding was not inspected
+    scan_e2e r4_clean_node.txt e_clean_default_deny.txt
+    expect_has "R6 'not listening' PASS notes Docker/iptables forwarding not inspected" "$(printf '%s\n' "$E2E_OUT" | grep -F 'RPC port 9332 ')" "Docker/iptables forwarding not inspected"
+
+    # ---- M1/L4: how the script is run -------------------------------------------------
+    echo "-- invocation modes"
+    out="$( cat "$SCAN" | env -u SECURITY_SCAN_LIB_ONLY bash -s -- --help 2>&1 )"
+    expect_has "M1 cat script | bash -s -- --help prints usage" "$out" "Usage"
+    out="$( env -u SECURITY_SCAN_LIB_ONLY bash -c "$(cat "$SCAN")" _ --help 2>&1 )"
+    expect_has "M1 bash -c \"\$(cat script)\" --help prints usage" "$out" "Usage"
+    out="$( SECURITY_SCAN_LIB_ONLY=1 bash "$SCAN" --help 2>&1 )"
+    expect_has "L4 SECURITY_SCAN_LIB_ONLY ignored when the script is run directly" "$out" "Usage"
+    out="$( cat "$SCAN" | SECURITY_SCAN_LIB_ONLY=1 bash -s -- --help 2>&1 )"
+    expect_has "L4 SECURITY_SCAN_LIB_ONLY ignored when the script is piped" "$out" "Usage"
+fi
+
+echo "== $PASSES passed, $FAILS failed =="
+[ "$FAILS" -eq 0 ]

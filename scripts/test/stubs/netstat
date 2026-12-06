@@ -1,0 +1,7 @@
+#!/bin/bash
+# test stub: canned `netstat -ltn` output; STUB_NETSTAT_FAIL=1 makes it fail
+[ -n "${STUB_NETSTAT_FAIL:-}" ] && exit 1
+case "$*" in
+    "-ltn"|"-tuln") cat "$STUB_NETSTAT_OUT" ;;
+    *) exit 1 ;;
+esac

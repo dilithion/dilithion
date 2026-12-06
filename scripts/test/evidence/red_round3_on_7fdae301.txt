@@ -1,0 +1,123 @@
+== implementation under test: new ==
+ok   - 1 public + deny-one-ip + allow-anywhere on 8332  [FAIL]
+ok   - 1 public + v6-only allow on 8332  [FAIL]
+ok   - 1 public + plain allow anywhere on 8332  [FAIL]
+ok   - 1 public + allow + docker: still FAIL  [FAIL]
+FAIL - 2 only 18332 allowed: 8332 not confused: wanted WARN for 'RPC port 8332 ', got: PASS||RPC port 8332 (DIL mainnet RPC) not allowed by UFW, default incoming policy is deny (secure)
+ok   - 2 only 18332 allowed: 18332 itself FAIL  [FAIL]
+ok   - 2 only 18444 allowed: 8444 not credited  [WARN]
+ok   - 2 comment mentioning 8332 is not a rule  [PASS]
+ok   - 2 range 8000:9000 covers 8332  [FAIL]
+FAIL - 2 range 8000:9000 does not cover 9332: wanted WARN for 'RPC port 9332 ', got: PASS||RPC port 9332 (DilV mainnet RPC) not allowed by UFW, default incoming policy is deny (secure)
+ok   - 2 comma list 8332,8444/tcp covers 8332  [FAIL]
+FAIL - 2 udp-only 8332 does not cover tcp RPC: wanted WARN for 'RPC port 8332 ', got: PASS||RPC port 8332 (DIL mainnet RPC) not allowed by UFW, default incoming policy is deny (secure)
+ok   - 3 default allow, no 8332 line, public: FAIL  [FAIL]
+FAIL - 3 default allow, unscoped v4+v6 DENY, public: WARN: wanted WARN for 'RPC port 8332 ', got: PASS||RPC port 8332 (DIL mainnet RPC) blocked by UFW rule (secure)
+ok   - H1 default allow + DENY on eth0 only: WARN  [WARN]
+ok   - H1 default allow + v6-only DENY: WARN  [WARN]
+ok   - H1 default allow + v4-only DENY: WARN  [WARN]
+FAIL - 4 public + clean UFW: WARN not PASS: wanted WARN for 'RPC port 8332 ', got: PASS||RPC port 8332 (DIL mainnet RPC) not allowed by UFW, default incoming policy is deny (secure)
+ok   - 4 public + clean UFW + docker: WARN  [WARN]
+ok   - 4 public + clean UFW + iptables doubt: WARN  [WARN]
+FAIL - 4 public + explicit DENY: WARN (other layers): wanted WARN for 'RPC port 8332 ', got: PASS||RPC port 8332 (DIL mainnet RPC) blocked by UFW rule (secure)
+FAIL - 4 public + DENY on eth0 only (default deny): WARN: wanted WARN for 'RPC port 8332 ', got: PASS||RPC port 8332 (DIL mainnet RPC) blocked by UFW rule (secure)
+FAIL - 4 public + real ufw 0.36.2 output: WARN: wanted WARN for 'RPC port 8332 ', got: PASS||RPC port 8332 (DIL mainnet RPC) not allowed by UFW, default incoming policy is deny (secure)
+ok   - f public + RPC allowed from one IP: WARN  [WARN]
+ok   - public + empty UFW text: WARN  [WARN]
+ok   - public + empty UFW text: 19332 WARN  [WARN]
+ok   - public + 9332 + docker: WARN  [WARN]
+ok   - loopback only + clean UFW: PASS  [PASS]
+FAIL - loopback only + docker present: PASS: wanted PASS for 'RPC port 8332 ', got: WARN||RPC port 8332 (DIL mainnet RPC): UNKNOWN. UFW rules do not allow it, but this cannot be proven secure (docker is installed)
+ok   - loopback only + 18332: PASS  [PASS]
+ok   - loopback only + 9332: PASS  [PASS]
+ok   - loopback only + 19332: PASS  [PASS]
+ok   - not listening + clean UFW: PASS  [PASS]
+FAIL - not listening + default allow: PASS: wanted PASS for 'RPC port 8332 ', got: FAIL|HIGH|RPC port 8332 (DIL mainnet RPC) not blocked and UFW default incoming policy is allow (INSECURE!)
+FAIL - mixed: 8332 loopback, 18332 public: wanted WARN for 'RPC port 18332 ', got: PASS||RPC port 18332 (DIL testnet RPC) not allowed by UFW, default incoming policy is deny (secure)
+FAIL - listeners unknown + clean UFW: WARN not PASS: wanted WARN for 'RPC port 8332 ', got: PASS||RPC port 8332 (DIL mainnet RPC) not allowed by UFW, default incoming policy is deny (secure)
+ok   - listeners unknown + allow anywhere: FAIL  [FAIL]
+FAIL - no listener argument at all: WARN not PASS: wanted WARN for 'RPC port 8332 ', got: PASS||RPC port 8332 (DIL mainnet RPC) not allowed by UFW, default incoming policy is deny (secure)
+ok   - P2P real ufw output: PASS  [PASS]
+ok   - M3 broken awk: 8332 WARN even with loopback
+ok   - M3 broken awk: 18332 WARN even with loopback
+ok   - M3 broken awk: 9332 WARN even with loopback
+ok   - M3 broken awk: 19332 WARN even with loopback
+-- rpc_listener_states (stub ss / netstat)
+C:/Users/will/dilithion-worktrees/security-scan-fw/scripts/test/test_security_scan_firewall.sh: line 162: rpc_listener_states: command not found
+FAIL - ss loopback: 8332 loopback: output lacks '8332=loopback': 
+FAIL - ss loopback: [::1]:18332 loopback: output lacks '18332=loopback': 
+FAIL - ss loopback: 9332 not listening: output lacks '9332=none': 
+C:/Users/will/dilithion-worktrees/security-scan-fw/scripts/test/test_security_scan_firewall.sh: line 166: rpc_listener_states: command not found
+FAIL - ss public: 0.0.0.0:8332 public: output lacks '8332=public': 
+FAIL - ss public: [::]:18332 public: output lacks '18332=public': 
+FAIL - ss public: *:9332 public: output lacks '9332=public': 
+FAIL - ss public: 28332 is not 8332: output lacks '19332=none': 
+C:/Users/will/dilithion-worktrees/security-scan-fw/scripts/test/test_security_scan_firewall.sh: line 171: rpc_listener_states: command not found
+FAIL - L5 both 127.0.0.1 and 0.0.0.0 on 8332: public: output lacks '8332=public': 
+C:/Users/will/dilithion-worktrees/security-scan-fw/scripts/test/test_security_scan_firewall.sh: line 173: rpc_listener_states: command not found
+FAIL - nothing on RPC ports: none: output lacks '8332=none': 
+C:/Users/will/dilithion-worktrees/security-scan-fw/scripts/test/test_security_scan_firewall.sh: line 175: rpc_listener_states: command not found
+FAIL - ss fails, netstat fallback: 0.0.0.0:8332 public: output lacks '8332=public': 
+FAIL - netstat fallback: :::18332 public: output lacks '18332=public': 
+FAIL - netstat fallback: ::1:9332 loopback: output lacks '9332=loopback': 
+C:/Users/will/dilithion-worktrees/security-scan-fw/scripts/test/test_security_scan_firewall.sh: line 179: rpc_listener_states: command not found
+FAIL - ss and netstat both fail: unknown: output lacks '8332=unknown': 
+C:/Users/will/dilithion-worktrees/security-scan-fw/scripts/test/test_security_scan_firewall.sh: line 181: rpc_listener_states: command not found
+FAIL - no ss and no netstat installed: unknown: output lacks '8332=unknown': 
+-- detect_* wiring (stub commands)
+ok   - clean stubs: no doubt
+ok   - iptables extra ACCEPT rule -> doubt
+ok   - L1 -j ufw- inside a comment does not hide the ACCEPT
+ok   - -P INPUT ACCEPT -> doubt
+ok   - iptables unreadable -> doubt
+ok   - nat DNAT rule -> doubt
+ok   - ip6tables extra ACCEPT -> doubt
+ok   - native nft table -> doubt
+ok   - iptables not installed -> doubt
+ok   - docker on PATH -> reason
+ok   - no docker: no reason
+-- check_ufw_firewall wiring and counters
+FAIL - H1 counters: FAILED_CHECKS=0 after an open RPC port
+FAIL - H1 counters: CRITICAL_ISSUES=0 after an open RPC port
+ok   - H1 output names the open port
+FAIL - counters: WARNING_CHECKS=0 for public listener, clean UFW
+FAIL - public listener + clean UFW never says secure: output has 'secure)': [0;32m[PASS][0m UFW firewall is active
+[0;32m[PASS][0m RPC port 8332 (DIL mainnet RPC) not allowed by UFW, default incoming policy is deny (secure)
+[0;32m[PASS][0m RPC port 18332 (DIL testnet RPC) not allowed by UFW, default incoming policy is deny (secure)
+[0;32m[PASS][0m RPC port 9332 (DilV mainnet RPC) not allowed by UFW, default incoming policy is deny (secure)
+[0;32m[PASS][0m RPC port 19332 (DilV testnet RPC) not allowed by UFW, default incoming policy is deny (secure)
+[0;32m[PASS][0m P2P port 8444 allowed in firewall
+FAIL - public listener + clean UFW names other layers: output lacks 'cannot be proven': [0;32m[PASS][0m UFW firewall is active
+[0;32m[PASS][0m RPC port 8332 (DIL mainnet RPC) not allowed by UFW, default incoming policy is deny (secure)
+[0;32m[PASS][0m RPC port 18332 (DIL testnet RPC) not allowed by UFW, default incoming policy is deny (secure)
+[0;32m[PASS][0m RPC port 9332 (DilV mainnet RPC) not allowed by UFW, default incoming policy is deny (secure)
+[0;32m[PASS][0m RPC port 19332 (DilV testnet RPC) not allowed by UFW, default incoming policy is deny (secure)
+[0;32m[PASS][0m P2P port 8444 allowed in firewall
+FAIL - loopback listener + clean UFW: not exposed PASS: output lacks 'RPC port 8332 (DIL mainnet RPC) not exposed': [0;32m[PASS][0m UFW firewall is active
+[0;32m[PASS][0m RPC port 8332 (DIL mainnet RPC) not allowed by UFW, default incoming policy is deny (secure)
+[0;32m[PASS][0m RPC port 18332 (DIL testnet RPC) not allowed by UFW, default incoming policy is deny (secure)
+[0;32m[PASS][0m RPC port 9332 (DilV mainnet RPC) not allowed by UFW, default incoming policy is deny (secure)
+[0;32m[PASS][0m RPC port 19332 (DilV testnet RPC) not allowed by UFW, default incoming policy is deny (secure)
+[0;32m[PASS][0m P2P port 8444 allowed in firewall
+ok   - loopback: no failures counted
+ok   - loopback AND 0.0.0.0 on 8332: not 'not exposed'
+ok   - public + nat DNAT: never says secure
+ok   - public + nat DNAT: reason kept in WARN text
+FAIL - listeners unreadable: UNKNOWN: output lacks 'UNKNOWN': [0;32m[PASS][0m UFW firewall is active
+[0;32m[PASS][0m RPC port 8332 (DIL mainnet RPC) not allowed by UFW, default incoming policy is deny (secure)
+[0;32m[PASS][0m RPC port 18332 (DIL testnet RPC) not allowed by UFW, default incoming policy is deny (secure)
+[0;32m[PASS][0m RPC port 9332 (DilV mainnet RPC) not allowed by UFW, default incoming policy is deny (secure)
+[0;32m[PASS][0m RPC port 19332 (DilV testnet RPC) not allowed by UFW, default incoming policy is deny (secure)
+[0;32m[PASS][0m P2P port 8444 allowed in firewall
+FAIL - listeners unreadable: never PASS: output has '[PASS]': [0;32m[PASS][0m RPC port 8332 (DIL mainnet RPC) not allowed by UFW, default incoming policy is deny (secure)
+ok   - ufw unreadable: UNKNOWN
+ok   - ufw unreadable + public listener: not secure
+FAIL - UFW inactive + public RPC: FAILED_CHECKS=0
+FAIL - UFW inactive + loopback RPC: not exposed: output lacks 'RPC port 8332 (DIL mainnet RPC) not exposed': [1;33m[WARN][0m UFW firewall is inactive
+ok   - UFW inactive + loopback: no failure
+-- invocation modes
+ok   - M1 cat script | bash -s -- --help prints usage
+ok   - M1 bash -c "$(cat script)" --help prints usage
+FAIL - L4 SECURITY_SCAN_LIB_ONLY ignored when the script is run directly: output lacks 'Usage': 
+FAIL - L4 SECURITY_SCAN_LIB_ONLY ignored when the script is piped: output lacks 'Usage': 
+== 51 passed, 39 failed ==
