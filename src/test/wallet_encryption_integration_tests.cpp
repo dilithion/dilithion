@@ -267,8 +267,8 @@ bool Test_TimeoutLock() {
     CWallet wallet;
     wallet.GenerateNewKey();
 
-    std::string passphrase = "TimeoutPass123!@@#";  // WL-009: min 16 chars
-    wallet.EncryptWallet(passphrase);
+    std::string passphrase = "TimeoutKey472!@@#";  // Avoid common password substrings ("pass123")
+    TEST_ASSERT(wallet.EncryptWallet(passphrase), "Encrypt wallet");
     wallet.Lock();
 
     // Unlock with 2 second timeout
@@ -312,7 +312,7 @@ bool Test_KeyPersistence() {
 
     CWallet wallet;
 
-    std::string passphrase = "PersistPass123!@@#";  // WL-009: min 16 chars
+    std::string passphrase = "PersistKey472!@@#";  // Avoid common password substrings ("pass123")
 
     // Generate keys before encryption
     wallet.GenerateNewKey();
@@ -325,7 +325,7 @@ bool Test_KeyPersistence() {
     std::vector<uint8_t> pubkeyBefore = keyBefore.vchPubKey;
 
     // Encrypt wallet
-    wallet.EncryptWallet(passphrase);
+    TEST_ASSERT(wallet.EncryptWallet(passphrase), "Encrypt wallet");
     TEST_SUCCESS("Wallet encrypted");
 
     // Verify key still accessible (wallet unlocked after encryption)

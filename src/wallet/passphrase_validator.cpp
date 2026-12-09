@@ -5,7 +5,6 @@
 #include <rpc/auth.h>  // FIX-001 (CRYPT-003): Constant-time comparison
 #include <algorithm>
 #include <cctype>
-#include <set>
 #include <cmath>
 
 // Top 100 most common passwords (security best practice: reject these)
@@ -19,10 +18,10 @@ const std::vector<std::string> PassphraseValidator::COMMON_PASSWORDS = {
     "qwerty123", "admin", "welcome123", "solo", "love", "passw0rd",
     "password123", "123qwe", "zxcvbnm", "p@ssw0rd", "pass@word1",
     "superman", "hello", "starwars", "whatever", "computer", "internet",
-    "Secret", "Password!", "P@ssword", "Pass123", "test123", "default",
+    "secret", "password!", "p@ssword", "pass123", "test123", "default",
     "admin123", "root", "toor", "123321", "654321", "696969", "qwertyuiop",
-    "Login", "Password1!", "changeme", "temp123", "Welcome1", "Security",
-    "Access", "test", "demo", "guest", "user", "ninja", "killer",
+    "login", "password1!", "changeme", "temp123", "welcome1", "security",
+    "access", "test", "demo", "guest", "user", "ninja", "killer",
     "pepper", "cheese", "letmein123", "charlie1", "freedom", "qazwsx",
     "mustang", "maggie", "hunter", "soccer", "jordan23", "harley",
     "ranger", "buster", "cookie", "tigger", "summer", "flower",
@@ -53,32 +52,40 @@ bool PassphraseValidator::HasSpecialChar(const std::string& passphrase) const {
 }
 
 bool PassphraseValidator::IsCommonPassword(const std::string& passphrase) const {
+    auto to_lower = [](const std::string& s) {
+        std::string out = s;
+        std::transform(out.begin(), out.end(), out.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        return out;
+    };
+
     // Convert to lowercase for case-insensitive comparison
-    std::string lower_passphrase = passphrase;
-    std::transform(lower_passphrase.begin(), lower_passphrase.end(),
-                  lower_passphrase.begin(),
-                  [](unsigned char c) { return std::tolower(c); });
+    std::string lower_passphrase = to_lower(passphrase);
 
     // FIX-001 (CRYPT-003): Check if it matches any common password
     // Use constant-time comparison for defense-in-depth
     for (const auto& common : COMMON_PASSWORDS) {
+        // Normalize dictionary entry too so mixed-case entries can never become dead
+        std::string lower_common = to_lower(common);
+
         // Skip if lengths don't match (optimization, lengths are public)
-        if (lower_passphrase.length() != common.length()) {
+        if (lower_passphrase.length() != lower_common.length()) {
             continue;
         }
 
         // Constant-time comparison
         if (RPCAuth::SecureCompare(
                 (const uint8_t*)lower_passphrase.data(),
-                (const uint8_t*)common.data(),
-                common.length())) {
+                (const uint8_t*)lower_common.data(),
+                lower_common.length())) {
             return true;
         }
     }
 
     // Also check if common password is a substring
     for (const auto& common : COMMON_PASSWORDS) {
-        if (common.length() >= 6 && lower_passphrase.find(common) != std::string::npos) {
+        std::string lower_common = to_lower(common);
+        if (lower_common.length() >= 6 && lower_passphrase.find(lower_common) != std::string::npos) {
             return true;
         }
     }
@@ -87,6 +94,10 @@ bool PassphraseValidator::IsCommonPassword(const std::string& passphrase) const 
 }
 
 bool PassphraseValidator::HasRepeatingChars(const std::string& passphrase) const {
+    if (passphrase.length() < 3) {
+        return false;
+    }
+
     // Check for 3+ consecutive repeating characters
     for (size_t i = 0; i < passphrase.length() - 2; ++i) {
         if (passphrase[i] == passphrase[i + 1] &&
@@ -98,6 +109,10 @@ bool PassphraseValidator::HasRepeatingChars(const std::string& passphrase) const
 }
 
 bool PassphraseValidator::HasSequentialChars(const std::string& passphrase) const {
+    if (passphrase.length() < 3) {
+        return false;
+    }
+
     // Check for 3+ sequential characters (ascending or descending)
     for (size_t i = 0; i < passphrase.length() - 2; ++i) {
         char c1 = passphrase[i];
@@ -179,13 +194,17 @@ int PassphraseValidator::CalculateComplexityScore(const std::string& passphrase)
 
 int PassphraseValidator::CalculateEntropyScore(const std::string& passphrase) const {
     // Calculate character set size
-    std::set<char> unique_chars(passphrase.begin(), passphrase.end());
     size_t charset_size = 0;
 
     if (HasLowercase(passphrase)) charset_size += 26;
     if (HasUppercase(passphrase)) charset_size += 26;
     if (HasDigit(passphrase)) charset_size += 10;
     if (HasSpecialChar(passphrase)) charset_size += 32;  // Estimate
+
+    // Avoid std::log2(0) undefined behavior / -inf cast to int (e.g. whitespace-only input)
+    if (passphrase.empty() || charset_size == 0) {
+        return 0;
+    }
 
     // Calculate entropy: log2(charset_size^length)
     // Simplified: entropy = length * log2(charset_size)
@@ -195,7 +214,7 @@ int PassphraseValidator::CalculateEntropyScore(const std::string& passphrase) co
     // Scale to 0-20 points
     int score = static_cast<int>((entropy / 80.0) * 20.0);
 
-    return std::min(score, 20);
+    return std::clamp(score, 0, 20);
 }
 
 PassphraseValidationResult PassphraseValidator::Validate(const std::string& passphrase) const {
