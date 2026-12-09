@@ -300,6 +300,29 @@ set -u
 #   validation.cpp sha256-restored after each kill; clean rebuild 7/7.
 # TIER: unchanged (full, 900s). It runs in under 1s, so a fast-tier promotion is
 # open -- a separate, deliberate row change, not folded into the lift.
+#
+# QUARANTINE LIFTED 2026-12-09: test_passphrase_validator. Commit ac09642a
+# deliberately relaxed MIN_LENGTH (16->8) and made character-class complexity
+# advisory (warnings instead of hard rejection), leaving only MIN_LENGTH=8 and
+# common-password rejection as hard requirements -- which is why the 2 single-
+# class inputs ("abcdefghijkl", "ABCDEFGHIJKL") accepted at Moderate (57/100).
+# Auditing PassphraseValidator (src/wallet/passphrase_validator.cpp) also
+# uncovered three real defects fixed alongside this lift:
+#   1. 9 capitalized COMMON_PASSWORDS entries were compared without lowercasing
+#      (5 completely dead: "P@ssword", "Security", "Pass123", "Secret", "Access";
+#      4 others dead on exact-match / masked by shorter lowercase entries).
+#   2. CalculateEntropyScore() computed static_cast<int>(std::log2(0)) on
+#      whitespace-only >=8-char inputs (charset_size == 0 -> UBSan crash / -inf).
+#   3. HasRepeatingChars()/HasSequentialChars() subtracted 2 from size_t length
+#      without guarding length < 3.
+# Collateral: updated two passphrases in wallet_encryption_integration_tests.cpp
+# ("TimeoutPass123!@@#", "PersistPass123!@@#") that matched the newly-active
+# "pass123" substring.
+# Measured on macOS Apple clang 21.0.0 (origin/main 513dab28):
+#   before: baseline 14/16; "P@ssword"/"Security"/"Pass1234!"/"MySecret99!"/
+#           "MyAccess99!" accepted (valid=1); "        " triggers UBSan
+#           float-cast-overflow at passphrase_validator.cpp:196 (exit 134).
+#   after : 29/29 PASS under -Wall -Wextra -Werror and -fsanitize=address,undefined.
 ROSTER='
 fast|rpc_auth_tests|120||
 fast|rpc_host_header_tests|60||
@@ -347,7 +370,7 @@ fast|test_only_selector_selftest|60||
 fast|phase1_test|120|STALE TEST (diagnosed, fix deliberately NOT taken here): phase1_simple_test.cpp:25 hard-codes "MIN_TX_FEE = 50000, FEE_PER_BYTE = 25"; the live values in consensus/fees.h:14,17 are MIN_TX_FEE = 0 and FEE_PER_BYTE = 5, so both the fee assert (:26) and the rate assert (:30, expects 25..50 ions/byte, actual 5.0) fail. NOTE FOR WHOEVER FIXES IT: do not just substitute the current constants -- CalculateMinFee IS "MIN_TX_FEE + size*FEE_PER_BYTE" (fees.cpp:10), so an expectation written that way is a tautology that restates the implementation and covers nothing. Un-quarantine only with assertions that hold independently of the formula (e.g. rate == FEE_PER_BYTE exactly, which catches a flat base being reintroduced; strict monotonicity in tx size).|
 fast|timestamp_tests|120||
 fast|seed_attestation_key_tests|180|UNTRIAGED: 3 of ~40 checks fail around key-file MAC verification / migration. Needs the seed-attestation owner; failure mode is not obviously stale.|
-fast|test_passphrase_validator|60|SUSPECTED REAL (policy): 2 of 16 cases -- two passphrases the suite expects REJECTED are now ACCEPTED at "Moderate (57/100)". Either the strength policy was deliberately loosened (then fix the expectations, with a reason) or it regressed. Do not just flip the expectations.|
+fast|test_passphrase_validator|60||
 fast|chain_case_2_5_equivalence_tests|180|UNTRIAGED: scenario_2 (connect-replacement-fails-then-recovers) now truncates the chain and triggers auto_rebuild instead of recovering (chain_case_2_5_equivalence_tests.cpp:304). Behaviour change in ActivateBestChainStep; needs a chainstate owner to say which side is right.|
 fast|headerssync_gate_arming_tests|120||
 fast|headerssync_accumulator_seeding_tests|120||
