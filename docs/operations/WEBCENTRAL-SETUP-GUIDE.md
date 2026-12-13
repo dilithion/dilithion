@@ -202,7 +202,7 @@ Then use the `.htaccess` file (already created in website/ folder) to handle red
    - Password: [Your FTP password]
    - Port: 21
 3. Navigate to `public_html` or `www` folder (web root)
-4. Upload these files from `C:\Users\will\dilithion\website\`:
+4. Upload these files from `<repo>\website\`:
    - `index.html`
    - `style.css`
    - `script.js`

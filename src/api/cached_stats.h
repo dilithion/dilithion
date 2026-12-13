@@ -6,6 +6,8 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <mutex>
 #include <thread>
 #include <string>
 #include <functional>
@@ -121,6 +123,10 @@ private:
     std::thread m_thread;
     std::atomic<bool> m_running{false};
     std::atomic<bool> m_shutdown{false};
+    // Interruptible sleep: Stop() sets m_shutdown under m_wait_mutex and notifies.
+    // INVARIANT: every writer that sets m_shutdown holds m_wait_mutex and notifies m_wait_cv.
+    std::mutex m_wait_mutex;
+    std::condition_variable m_wait_cv;
     UpdateCallback m_callback;
 
     // Cached values (all atomic for lock-free reads)

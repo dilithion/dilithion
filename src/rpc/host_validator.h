@@ -114,7 +114,7 @@ public:
      * CRITICAL — this is an IP-LITERAL classifier, NOT a Host-header parser. It
      * is meant to be fed the KERNEL-reported socket peer (getpeername /
      * GetClientIP), never a client-supplied Host header. The Host header is
-     * attacker-controlled on a --public-api (all-interfaces) bind; the socket
+     * client-supplied on a --public-api (all-interfaces) bind; the socket
      * peer is not. The token-minting wallet-HTML origin decision MUST rest on
      * this predicate applied to the real peer, never on IsLoopbackHost (which
      * trusts the header). The literal name "localhost" is deliberately NOT
@@ -165,7 +165,7 @@ public:
     // active desktop session self-heals well within an hour; a reload re-mints.
     // (Previously 12h — shortened to reduce the leaked-token exposure window.)
     static constexpr int64_t kDefaultTtlSeconds = 60 * 60;
-    // Bound the store so an attacker who can trigger page loads cannot grow it
+    // Bound the store so page loads cannot grow it
     // without limit. Oldest entries are pruned first.
     static constexpr size_t kMaxTokens = 512;
 

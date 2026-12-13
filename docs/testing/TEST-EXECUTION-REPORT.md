@@ -705,7 +705,7 @@ The Dilithion cryptocurrency has achieved **79% test pass rate (11/14 tests)**, 
 
 ## Appendix: Test Execution Commands
 
-All tests executed from working directory: `C:\Users\will\dilithion`
+All tests executed from working directory: `<repo>`
 
 ```bash
 # Build all tests

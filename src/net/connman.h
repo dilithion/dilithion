@@ -52,8 +52,35 @@ struct CConnmanOptions {
  * - Condition variable wake mechanism (no fixed sleep intervals)
  * - Complete decoupling of I/O from message processing
  */
+/// D5 frame hook seam (test only; refused unless the download clock's test mode allows it; default off). One record per
+/// ReadFrameVersion call (VERSION_READ) and one per OnFrame call (ONFRAME). The observer runs under the node's cs_vRecv and
+/// must take no lock.
+struct FrameHookRecord {
+    enum Type { VERSION_READ, ONFRAME } type = VERSION_READ;
+    int peer = 0;
+    size_t buffer_size = 0;
+    size_t prefix_chosen = 0;   // VERSION_READ: the prefix BYTES chosen (80 legacy / 144 VDF)
+    bool prefix_now_visible = false, grew = false, complete = false;   // ONFRAME: the observation passed
+};
+void SetFrameHookObserverForTest(std::function<void(const FrameHookRecord&)> observer);
+
 class CConnman {
 public:
+    // Test seam: fdset_guard_tests.cpp drives a real socket at
+    // fd >= FD_SETSIZE through the PRIVATE SocketEventsSelect() without
+    // starting threads or a peer manager (the positive control for the FD_SET
+    // guard). Do NOT delete it and do NOT make SocketEventsSelect public.
+    //
+    // TEST BUILDS ONLY. The cs_headers edge census
+    // (docs/p2p14-lock-inversion/CENSUS_cs_headers_edges.md §1) is complete by
+    // construction only while production CConnman declares no befriended type,
+    // so this declaration is compiled ONLY where the Makefile's *_fdsettest.o
+    // recompiles define the macro. scripts/check-tip-notify-drain.sh enforces
+    // that it is the sole such declaration and stays under exactly this macro.
+#ifdef DILITHION_CONNMAN_FDSET_TEST_ACCESS
+    friend struct CConnmanFdSetTestAccess;
+#endif
+
     CConnman();
     ~CConnman();
 
@@ -76,9 +103,47 @@ public:
 
     /**
      * Stop the connection manager gracefully
-     * Waits for threads to finish and cleans up resources
+     * Waits for threads to finish and cleans up resources.
+     * Exactly StopThreads() then StopNodes() (Bitcoin Core's CConnman::Stop).
      */
     void Stop();
+
+    /**
+     * v4.6.0 lane E: the THREADS half of Stop() -- interrupt and join every
+     * connman thread (socket handler, message handler, open-connections,
+     * headers worker, block workers). Frees NO CNode: other threads still
+     * hold pins (CNodeRef) from GetNode()/GetNodes() (the RPC workers, the async
+     * broadcaster, a node main's P2P maintenance thread, the headers-manager
+     * threads), so the free has to wait until every one of them has stopped.
+     * NodeContext::StopProducers() calls this; the free is StopNodes().
+     * Idempotent. Must not run on a connman thread.
+     */
+    void StopThreads();
+
+    /**
+     * v4.6.0 lane E: the NODES half of Stop() -- close the listen socket and
+     * close and FREE every CNode. Only after every holder of a CNode* is
+     * stopped (see StopThreads()); NodeContext::Shutdown() and a node main's
+     * normal shutdown path call it after QuiesceAndDetach(DETACH_ALL).
+     * Idempotent.
+     *
+     * Lane M: a node still pinned (CNode::GetRefCount() > 0) by a thread
+     * outside connman is not freed under it. StopNodes logs the count, waits
+     * up to STOPNODES_PIN_DRAIN_MS for the pins to drain, then deliberately
+     * LEAKS any node still pinned (ERROR line) instead of freeing it. No
+     * exception leaves StopNodes once it owns the nodes: each CloseSocket is
+     * contained, and anything else that throws leaks every node still owned.
+     *
+     * Lane M R3-1: called while the socket-handler thread is still joinable
+     * (StopThreads() has not run), StopNodes does NOTHING -- no listen socket
+     * closed, neither node pool taken -- and logs an ERROR line. Residual: that
+     * joinable() read is unsynchronised, so a caller joining the socket handler
+     * on another thread concurrently with StopNodes would race it. No such
+     * caller exists: Stop() and both node mains run StopThreads and StopNodes
+     * on one thread.
+     */
+    void StopNodes();
+    static constexpr int STOPNODES_PIN_DRAIN_MS = 2000;
 
     /**
      * Interrupt the connection manager
@@ -103,7 +168,7 @@ public:
      */
     // Phase 4 port: connection class added (default FullRelay matches
     // pre-port behaviour). `manual=true` overrides the class to Manual.
-    CNode* ConnectNode(
+    CNodeRef ConnectNode(
         const NetProtocol::CAddress& addr,
         bool manual = false,
         CNode::OutboundClass cls = CNode::OutboundClass::FullRelay);
@@ -139,12 +204,31 @@ public:
     /**
      * Get all connected nodes
      */
-    std::vector<CNode*> GetNodes() const;
+    std::vector<CNodeRef> GetNodes() const;
 
     /**
      * Get node by ID
      */
-    CNode* GetNode(int nodeid) const;
+    CNodeRef GetNode(int nodeid) const;
+
+    /**
+     * True iff node `nodeid` is present in m_nodes AND !fDisconnect.
+     * Takes ONLY cs_vNodes, holds it for the lookup and returns a bool (no
+     * CNode* escapes), so it adds no lock edge. The reaper removes a node from
+     * m_nodes (DisconnectNodes phase 1) BEFORE it dispatches the peer-disconnect
+     * callbacks (phase 2), so "not live" is observable by anything ordered after
+     * those callbacks.
+     */
+    bool IsNodeLive(int nodeid) const;
+
+    /**
+     * Lane M: find node `nodeid`, pin it (CNode::AddRef) under cs_vNodes, then
+     * call fn(node) with cs_vNodes RELEASED and drop the pin. The node cannot be
+     * freed while fn runs. fn must not keep the reference after it returns.
+     * Unlike Core's ForNode, fn does not run under cs_vNodes, so it adds no lock
+     * edge after cs_vNodes. @return false if no such node (fn not called).
+     */
+    bool WithPinnedNode(int nodeid, const std::function<void(CNode&)>& fn);
 
     /**
      * Get connection count
@@ -185,26 +269,54 @@ public:
      * Thread-safe, can be called from any thread
      * @param pnode Target node
      * @param msg Message to send
+     * @return true if message was queued. false if pnode is null, or the push would have taken the
+     *         node's send queue past NetBackpressure::SendHardCapBytes(): the message is then not
+     *         queued and the node is marked for disconnect (logged once per node).
      */
-    void PushMessage(CNode* pnode, CSerializedNetMsg&& msg);
+    bool PushMessage(CNode* pnode, CSerializedNetMsg&& msg);
 
     /**
      * Push message by node ID
-     * @return true if message was queued, false if node not found
+     * @return true if message was queued, false if node not found or its send queue hard cap was
+     *         reached (the node is then marked for disconnect)
      */
     bool PushMessage(int nodeid, CSerializedNetMsg&& msg);
 
     /**
      * Push CNetMessage (converts to CSerializedNetMsg)
      * Convenience method for compatibility with existing code
-     * @return true if message was queued, false if node not found
+     * @return true if message was queued, false if node not found or its send queue hard cap was
+     *         reached (the node is then marked for disconnect)
      */
     bool PushMessage(int nodeid, const class CNetMessage& msg);
 
     /**
      * Push CNetMessage by node pointer
+     * @return true if message was queued (see PushMessage(CNode*, CSerializedNetMsg&&))
      */
-    void PushMessage(CNode* pnode, const class CNetMessage& msg);
+    bool PushMessage(CNode* pnode, const class CNetMessage& msg);
+
+    //
+    // NETH-2: per-peer getdata backlog (Core Peer::m_getdata_requests), reached by node id under the
+    // same pin as PushMessage(int, ...). The serving logic lives in CNetMessageProcessor.
+    //
+
+    /** Append unserved getdata items to the peer's backlog. @return false if the node is gone. */
+    bool QueueGetData(int nodeid, std::vector<NetProtocol::CInv>&& items);
+
+    /**
+     * Serve the peer's getdata backlog from the front, ONE node lookup per call (N9). Mirrors Core
+     * ProcessGetData (net_processing.cpp:2642-2665): transaction items are served while the peer is
+     * not send-paused, then AT MOST ONE other (block) item, so the pause is re-read before the next
+     * block and the handler's pass stays bounded. Items not served stay on the backlog, in order.
+     * `serve` returns false on a serving failure, which abandons the rest of the request
+     * (backlog cleared, unscored: the pre-NETH-2 policy, see ServeGetDataItem).
+     * @return false if a serving failure cleared the backlog; true otherwise (also if the node is gone).
+     */
+    bool ServeGetDataBacklog(int nodeid, const std::function<bool(const NetProtocol::CInv&)>& serve);
+
+    /** Drop the peer's remaining getdata backlog (a serving failure aborts the request). */
+    void ClearGetData(int nodeid);
 
     //
     // Message handler registration
@@ -217,6 +329,13 @@ public:
      * Called by ThreadMessageHandler for each complete message
      */
     void SetMessageHandler(MessageHandler handler) { m_msg_handler = handler; }
+
+    // Read-only observability: the number of this object's worker threads that
+    // are currently inside their loop (a trivial const getter over the existing
+    // atomic). UNCONDITIONAL -- never under a macro -- so the class layout is
+    // identical in every translation unit (no ODR split); the unwind test
+    // seam in main reads it for its startup barrier.
+    int LiveThreadCount() const { return m_live_threads.load(); }
 
 private:
     //
@@ -239,6 +358,13 @@ private:
      * - Waits on condition variable when idle
      */
     void ThreadMessageHandler();
+
+    /**
+     * One pass of the message handler (collect, route, process). Returns true when a peer that is
+     * not send-paused still has work. Split out of the thread loop so a test drives the production
+     * pass directly.
+     */
+    bool MessageHandlerPass();
 
     /**
      * Open connections thread
@@ -288,6 +414,14 @@ private:
     void ExtractMessages(CNode* pnode);
 
     /**
+     * D5 route C (E5 + E6 + E7): ONE observation of the frame at the front of the receive buffer, called by
+     * ExtractMessages with cs_vRecv held, after the size refusals and before the partial-frame break. Makes at most
+     * ONE CPeerDownloadClock::OnFrame call, and only when new bytes arrived since the cursor's last observation.
+     */
+    void ObserveFrameLocked(CNode* pnode, const std::string& cmd, uint32_t payload_size,
+                            const std::vector<uint8_t>& buffer);
+
+    /**
      * Wake up the message handler thread
      * Called when new messages are available
      */
@@ -318,6 +452,14 @@ private:
     //
 
     std::vector<std::unique_ptr<CNode>> m_nodes;
+    // Reaped nodes that another thread still pins (Bitcoin Core
+    // CConnman::m_nodes_disconnected). DisconnectNodes moves every reaped node
+    // here and deletes it once CNode::GetRefCount() is zero. Touched only by
+    // DisconnectNodes (the socket-handler thread) and by StopNodes, which runs
+    // after every thread is stopped; Core keeps it unguarded for the same reason.
+    // StopNodes checks that order (threadSocketHandler no longer joinable) and,
+    // when it does not hold, takes neither pool and closes nothing (ERROR line).
+    std::vector<std::unique_ptr<CNode>> m_nodes_disconnected;
     // LOCK ORDERING: cs_vNodes must be acquired BEFORE cs_peers/cs_nodes (CPeerManager).
     // Code holding cs_peers or cs_nodes must NEVER call CConnman methods that acquire cs_vNodes
     // (e.g., GetNode, PushMessage(int)). Violating this causes ABBA deadlock.
@@ -359,11 +501,15 @@ private:
     std::condition_variable condMsgProc;
     std::mutex mutexMsgProc;
     std::atomic<bool> fMsgProcWake{false};
+    size_t m_handler_start = 0;   // N4: rotating start of the message handler's walk of m_nodes (handler thread only)
 
     // Threads
     std::thread threadSocketHandler;
     std::thread threadMessageHandler;
     std::thread threadOpenConnections;
+    // v4.6.0 lane E: every connman thread function holds a LiveThreadScope on
+    // this (util/live_thread_count.h); StopThreads() logs the count it saw.
+    std::atomic<int> m_live_threads{0};
 
     //
     // Async message dispatch (Phase 1 IBD redesign)
@@ -375,6 +521,7 @@ private:
         int node_id;
         std::string command;
         std::vector<uint8_t> data;
+        FrameStamp stamp;   // the receipt stamp of a block / blocktxn frame (matched == false: none)
     };
 
     // Headers queue and worker
@@ -466,6 +613,11 @@ public:
     void SetTestPeerManager(::CPeerManager& pm) {
         m_peer_manager = &pm;
     }
+    // NETH-1 R2i test-only: install the message processor ProcessQueuedMessage routes to, so a
+    // test can execute the real queued-message path (and its disconnect rule) without Start().
+    void SetTestMsgProcessor(CNetMessageProcessor& mp) {
+        m_msg_processor = &mp;
+    }
 
     // Test-only: invoke the private ProcessQueuedMessage without spinning up
     // the BlocksWorker / HeadersWorker / inline control-thread path. Used by
@@ -474,7 +626,11 @@ public:
     // fixtures by convention; matches SetTestPeerManager's "Test-only" tag.
     bool TestProcessQueuedMessage(int node_id, const std::string& command,
                                   const std::vector<uint8_t>& data) {
-        return ProcessQueuedMessage(QueuedMessage{node_id, command, data});
+        return ProcessQueuedMessage(QueuedMessage{node_id, command, data, FrameStamp{}});
+    }
+    bool TestProcessQueuedMessage(int node_id, const std::string& command,
+                                  const std::vector<uint8_t>& data, const FrameStamp& stamp) {
+        return ProcessQueuedMessage(QueuedMessage{node_id, command, data, stamp});
     }
 
     // Centralized wrappers for legacy peer-event handling.

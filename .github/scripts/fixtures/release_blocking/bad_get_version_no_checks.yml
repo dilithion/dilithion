@@ -1,0 +1,75 @@
+# expect: get_version
+name: fixture
+on:
+  workflow_dispatch:
+    inputs:
+      build_ref:
+        required: false
+  push:
+    tags: ['v*', '!v0-rehearsal-*']
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.get_version.outputs.version }}
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v7
+      with:
+        persist-credentials: false
+    - name: Build
+      run: make
+    - name: Extract version from tag
+      id: get_version
+      env:
+        BUILD_REF: ${{ inputs.build_ref }}
+      run: |
+        TAG_RE='^v[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?(-[A-Za-z0-9.]+)?$'
+        if [[ $GITHUB_REF == refs/tags/* && -n "$BUILD_REF" && "$BUILD_REF" != "$GITHUB_XX" ]]; then exit 1; fi
+        if [ -n "$BUILD_REF" ]; then VERSION=$BUILD_REF
+        elif [[ $GITHUB_REF == refs/tags/* ]]; then VERSION=$GITHUB_XX
+        else VERSION="dev-${GITHUB_SHA:0:12}"; fi
+        echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+    - name: Assert binary version stamp matches release tag (BLOCKING)
+      if: startsWith(github.ref, 'refs/tags/') || inputs.build_ref
+      run: bash assert_version_stamp.sh x v1
+    - name: Assert no tracked file is modified by the build (BLOCKING)
+      run: bash assert_clean_tree.sh
+    - name: Clean-room smoke test (BLOCKING)
+      run: bash smoke.sh
+    - name: Upload artifact
+      uses: actions/upload-artifact@v7
+      with:
+        name: x
+        path: y
+  publish:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/') || inputs.build_ref
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+    - name: Download the build artifact
+      uses: actions/download-artifact@v8
+      with:
+        name: x
+        path: dist
+    - name: Re-check the per-job sums against the files
+      run: sha256sum -c dist/SUMS
+    - name: Attest build provenance of the release asset (keyless)
+      uses: actions/attest-build-provenance@v4
+      with:
+        subject-path: dist/x
+    - name: Upload to release (if tag)
+      if: github.event_name == 'push' && github.repository == 'dilithion/dilithion' && startsWith(github.ref, 'refs/tags/v') && !startsWith(github.ref_name, 'v0-rehearsal-')
+      uses: softprops/action-gh-release@v3
+      with:
+        draft: true
+        fail_on_unmatched_files: true
+        files: dist/x

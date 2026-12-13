@@ -474,8 +474,16 @@ void test_wake_message_handler() {
     // Without any connections, the message handler should be idle (waiting on CV)
     // When we stop, it should wake up and exit cleanly
 
-    // Brief delay to let threads start
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    // Let every net thread start and settle before measuring. ThreadOpenConnections polls its
+    // interrupt flag once per second (sleep_for(1s) in a loop), so Stop() always has to wait out
+    // the remainder of the current one-second poll, and the 1000 ms bound below is measured
+    // against that. With only 50 ms of settling, that remainder is ~950 ms in the best case, and
+    // a thread that was slow to start under host load (its first poll begins later than this
+    // test's clock) pushed Stop() past the bound with nothing wrong in the wake path. Settling
+    // for half a poll puts Stop() in the middle of a poll, so its latency is ~500 ms and the
+    // bound is asserted with the SAME 1000 ms limit but ~500 ms of real margin. The bound itself
+    // is not loosened: a handler that is not woken by Interrupt() still fails it.
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
 
     // Verify running
     assert(connman->IsRunning() == true);
@@ -495,40 +503,22 @@ void test_wake_message_handler() {
 }
 
 /**
- * Test 11: Process-queue CAP under high load (BUG #275 defence)
+ * Test 11: Process-queue backlog is bounded in BYTES and loses nothing (NETH-2; was BUG #275)
  *
- * WHAT THIS USED TO ASSERT, AND WHY IT WAS WRONG.
+ * History. BUG #275 capped this queue at 1000 messages and popped the OLDEST when full, bounding
+ * memory by count and silently losing honest messages. The test then pinned the drop. NETH-2
+ * (register P2P-4) replaces the count cap with Bitcoin Core's byte bound (net.cpp:3786, 3798):
+ * past the receive bound the node sets fPauseRecv, the socket thread stops reading the peer, and
+ * nothing already queued is dropped.
  *
- * This scenario pushed 10,000 messages and then asserted
- *     assert(pop_count == NUM_MESSAGES);
- * i.e. that the process queue is UNBOUNDED and LOSSLESS. It failed 12 of 12
- * runs, deterministically, popping exactly 1000. That is not a flake and it is
- * not a defect in CConnman: CNode::PushProcessMsg caps the queue and pops the
- * OLDEST entry when it is full - "BUG #275: Cap process queue to prevent OOM
- * from fast senders". The assertion asserted the ABSENCE of that defence, and
- * predates it.
- *
- * The suite was quarantined as "SUSPECTED REAL: ... Message loss under load in
- * CConnman is not a stale expectation", which is exactly backwards and pointed
- * a maintainer at removing an OOM defence. That reason is corrected in
- * scripts/run_test_suites.sh and the suite is live again.
- *
- * So this scenario now PINS the defence instead of denying it:
- *   - a cap exists and it bites (fewer come out than went in);
- *   - the survivors are the NEWEST, contiguous and in order - drop-OLDEST,
- *     which nothing tested before today;
- *   - the queue is empty afterwards;
- *   - a throughput number is still reported, measured over a batch that fits
- *     under the cap so the figure means what it says.
- *
- * The cap value is deliberately NOT hard-coded: MAX_PROCESS_QUEUE_SIZE is
- * private, and a literal here could drift away from it and quietly stop testing
- * anything. It is DISCOVERED by draining, and only its behaviour is asserted.
- * Whether 1000 is the right value is a design question this test does not
- * answer.
+ * Asserted here:
+ *   - 10,000 messages (more than the old count cap) all come out, in order, none lost;
+ *   - the byte accounting returns to zero when the queue is drained;
+ *   - fPauseRecv is false under the bound, true once the unprocessed bytes pass it, and false
+ *     again once the handler has drained the backlog below it.
  */
 void test_highload_throughput() {
-    std::cout << "Testing process-queue cap under high load..." << std::endl;
+    std::cout << "Testing process-queue byte bound under high load..." << std::endl;
 
     NetProtocol::CAddress addr;
     addr.services = NetProtocol::NODE_NETWORK;
@@ -537,11 +527,9 @@ void test_highload_throughput() {
 
     CNode node(1, addr, false);
 
-    const int OVERSHOOT    = 10000;  // deliberately far above any plausible cap
+    const int COUNT        = 10000;  // well above the old count cap of 1000
     const int PAYLOAD_SIZE = 256;
 
-    // Each message carries its own index in the first four bytes, so the drain
-    // can say WHICH messages survived rather than only how many.
     auto tagged = [PAYLOAD_SIZE](int idx) {
         std::vector<uint8_t> p(PAYLOAD_SIZE);
         p[0] = static_cast<uint8_t>(idx & 0xff);
@@ -556,98 +544,73 @@ void test_highload_throughput() {
              | (static_cast<int>(p[2]) << 16) | (static_cast<int>(p[3]) << 24);
     };
 
-    for (int i = 0; i < OVERSHOOT; ++i) {
+    auto start = std::chrono::steady_clock::now();
+    for (int i = 0; i < COUNT; ++i) {
         CProcessedMsg msg;
         msg.command = "inv";
         msg.data = tagged(i);
         node.PushProcessMsg(std::move(msg));
     }
     assert(node.HasProcessMsgs() == true);
+    // 10,000 x (256 + overhead) is under the 5,000 KB default: no pause.
+    assert(node.fPauseRecv.load() == false);
+    assert(node.GetRecvMemUsage() > static_cast<size_t>(COUNT) * PAYLOAD_SIZE);
 
-    std::vector<int> drained;
+    int drained = 0;
     CProcessedMsg popped;
     while (node.PopProcessMsg(popped)) {
         assert(popped.command == "inv");
         assert(popped.data.size() == static_cast<size_t>(PAYLOAD_SIZE));
-        drained.push_back(tag_of(popped.data));
+        assert(tag_of(popped.data) == drained);   // in order, none dropped
+        ++drained;
     }
-
-    const int cap = static_cast<int>(drained.size());
-
-    // 1. A cap exists AND IT BIT. Both halves matter: if nothing were dropped
-    //    this is the old unbounded queue and the OOM defence is gone; if
-    //    everything were dropped the queue would be useless.
-    assert(cap > 0);
-    // If this fires, either the cap is gone or it is >= OVERSHOOT. The message
-    // "cap did not bite" would be misleading in the second case, so: raise
-    // OVERSHOOT rather than relaxing this, and only conclude "no cap" once
-    // OVERSHOOT is comfortably above MAX_PROCESS_QUEUE_SIZE.
-    assert(cap < OVERSHOOT);
-
-    // 2. DROP-OLDEST: the survivors are the LAST `cap` messages pushed, in
-    //    order. This is what fails if the policy is changed to drop-newest, and
-    //    nothing in the tree asserted it before today.
-    for (int k = 0; k < cap; ++k) {
-        assert(drained[k] == OVERSHOOT - cap + k);
-    }
-
-    // 3. Draining empties it.
-    assert(node.HasProcessMsgs() == false);
-
-    // 4. Throughput over a batch that FITS - so the number is queue throughput
-    //    and not a measure of how fast we discard.
-    auto start = std::chrono::steady_clock::now();
-    for (int i = 0; i < cap; ++i) {
-        CProcessedMsg msg;
-        msg.command = "inv";
-        msg.data = tagged(i);
-        node.PushProcessMsg(std::move(msg));
-    }
-    int perf_count = 0;
-    while (node.PopProcessMsg(popped)) ++perf_count;
     auto total_duration = std::chrono::duration_cast<std::chrono::microseconds>(
         std::chrono::steady_clock::now() - start);
-    assert(perf_count == cap);
+    assert(drained == COUNT);
     assert(node.HasProcessMsgs() == false);
+    assert(node.GetRecvMemUsage() == 0);
+
+    // The pause: lower the receive bound, push past it, drain below it.
+    const size_t saved_send = NetBackpressure::SendBufferMaxBytes();
+    const size_t saved_recv = NetBackpressure::ReceiveFloodBytes();
+    NetBackpressure::SetLimitsBytes(saved_send, 100 * 1000);
+    int pushed = 0;
+    while (!node.fPauseRecv.load()) {
+        CProcessedMsg msg;
+        msg.command = "inv";
+        msg.data = tagged(pushed);
+        node.PushProcessMsg(std::move(msg));
+        ++pushed;
+        assert(pushed < COUNT);   // the bound must bite
+    }
+    assert(node.GetRecvMemUsage() > 100 * 1000);
+    int resumed = 0;
+    while (node.PopProcessMsg(popped)) {
+        assert(tag_of(popped.data) == resumed);
+        ++resumed;
+    }
+    assert(resumed == pushed);                      // pausing drops nothing
+    assert(node.fPauseRecv.load() == false);        // and clears on drain
+    NetBackpressure::SetLimitsBytes(saved_send, saved_recv);
 
     const double us = total_duration.count() > 0 ? static_cast<double>(total_duration.count()) : 1.0;
-    double throughput = (cap * 1000000.0) / us;
-    double data_rate  = (cap * PAYLOAD_SIZE * 1000000.0) / us / 1024 / 1024;
-
-    std::cout << "  [OK] Process queue caps at " << cap << " and keeps the NEWEST"
-              << " (dropped " << (OVERSHOOT - cap) << " of " << OVERSHOOT << ")" << std::endl;
-    std::cout << "  [OK] Throughput over a batch that fits: " << static_cast<int>(throughput)
-              << " msgs/sec, " << std::fixed << std::setprecision(2) << data_rate << " MB/s"
-              << " (" << cap << " messages, " << total_duration.count() / 1000 << "ms)" << std::endl;
+    std::cout << "  [OK] " << COUNT << " messages queued and drained in order, none dropped ("
+              << static_cast<int>((COUNT * 1000000.0) / us) << " msgs/sec, "
+              << total_duration.count() / 1000 << "ms); fPauseRecv set after " << pushed
+              << " messages at a 100 KB bound and cleared on drain" << std::endl;
 }
 
 /**
- * Test 11b: Send-queue cap keeps the OPPOSITE end (BUG #275, second queue)
+ * Test 11b: Send queue is bounded in BYTES and loses nothing (NETH-2; was BUG #275)
  *
- * The two queues cap with two DIFFERENT policies, and neither was pinned:
- *   - PushProcessMsg pops the OLDEST to make room, so the NEWEST survive. The
- *     code's rationale: an inbound flood must not OOM us, and the most recent
- *     messages are the ones still worth processing.
- *   - PushSendMsg drops the INCOMING message and returns, so the OLDEST
- *     survive. The code's rationale: "Drop new messages when queue is full -
- *     peer will re-request if needed."
- *
- * Both are defensible, and they are opposites - which is exactly why a reader
- * cannot infer one from the other, and why each needs its own assertion.
- *
- * Two things are asserted, and the first version of this test only had the
- * second:
- *   (a) the cap EXISTS and bit - fewer messages survive than were pushed;
- *   (b) the survivors are the OLDEST - the very first message pushed is still
- *       at the head after a flood.
- * Without (a) the cap could be deleted outright and this scenario would stay
- * green, because (b) is also true of an unbounded queue. That gap was real: an
- * earlier comment here claimed "there is no public pop for the send queue",
- * which is wrong - MarkBytesSent() pops the front once a message is fully sent,
- * and it is public. The drain below uses it.
+ * BUG #275 dropped the NEWEST message once 1000 were queued, so an honest peer silently lost
+ * responses. NETH-2 queues every message and sets fPauseSend when the queued, unsent bytes pass
+ * the send bound (Core net.cpp:3836-3837); MarkBytesSent recomputes it after every send
+ * (net.cpp:1639). Asserted: 10,000 messages are all retained, oldest first; the pause is set once
+ * the bound is passed and cleared once enough has been sent; the byte count returns to zero.
  */
 void test_send_queue_cap_keeps_oldest() {
-    std::cout << "Testing send-queue cap policy (drop-newest)..." << std::endl;
+    std::cout << "Testing send-queue byte bound (nothing dropped)..." << std::endl;
 
     NetProtocol::CAddress addr;
     addr.services = NetProtocol::NODE_NETWORK;
@@ -656,49 +619,44 @@ void test_send_queue_cap_keeps_oldest() {
 
     CNode node(2, addr, false);
 
-    const int OVERSHOOT = 10000;  // far above any plausible cap
-    for (int i = 0; i < OVERSHOOT; ++i) {
-        std::vector<uint8_t> p(8, 0);
+    const size_t saved_send = NetBackpressure::SendBufferMaxBytes();
+    const size_t saved_recv = NetBackpressure::ReceiveFloodBytes();
+    NetBackpressure::SetLimitsBytes(200 * 1000, saved_recv);
+
+    const int COUNT = 10000;   // well above the old count cap of 1000
+    for (int i = 0; i < COUNT; ++i) {
+        std::vector<uint8_t> p(64, 0);
         p[0] = static_cast<uint8_t>(i & 0xff);
         p[1] = static_cast<uint8_t>((i >> 8) & 0xff);
         p[2] = static_cast<uint8_t>((i >> 16) & 0xff);
         p[3] = static_cast<uint8_t>((i >> 24) & 0xff);
         node.PushSendMsg(CSerializedNetMsg("inv", std::move(p)));
     }
-
     assert(node.HasSendMsgs() == true);
+    assert(node.GetSendMemUsage() > 200 * 1000);
+    assert(node.fPauseSend.load() == true);
 
-    // (b) POLICY: the first message pushed is still at the head after a flood.
-    //     Flip PushSendMsg to pop_front() and this goes red.
-    const CSerializedNetMsg* front = node.GetSendMsg();
-    assert(front != nullptr);
-    assert(front->data.size() >= 4);
-    const int front_tag = static_cast<int>(front->data[0])
-                        | (static_cast<int>(front->data[1]) << 8)
-                        | (static_cast<int>(front->data[2]) << 16)
-                        | (static_cast<int>(front->data[3]) << 24);
-    assert(front_tag == 0);
-
-    // (a) EXISTENCE: drain the queue and count. MarkBytesSent(size of the front)
-    //     retires exactly one message per call. Delete the cap from PushSendMsg
-    //     and this is the assertion that fails - the policy check above would
-    //     not, since an unbounded queue also keeps the oldest at the head.
     int retained = 0;
+    bool unpaused_seen = false;
     while (node.HasSendMsgs()) {
         const CSerializedNetMsg* m = node.GetSendMsg();
         assert(m != nullptr);
+        const int tag = static_cast<int>(m->data[0]) | (static_cast<int>(m->data[1]) << 8)
+                      | (static_cast<int>(m->data[2]) << 16) | (static_cast<int>(m->data[3]) << 24);
+        assert(tag == retained);   // oldest first, none dropped
         node.MarkBytesSent(m->data.size());
         ++retained;
-        assert(retained <= OVERSHOOT);   // a drain that cannot terminate
+        if (!node.fPauseSend.load()) unpaused_seen = true;
+        assert(retained <= COUNT);
     }
-    assert(retained > 0);
-    // If this fires, either PushSendMsg has no cap or the cap is >= OVERSHOOT;
-    // in the latter case raise OVERSHOOT rather than relaxing the assertion.
-    assert(retained < OVERSHOOT);
+    assert(retained == COUNT);
+    assert(unpaused_seen);                        // the pause cleared while draining
+    assert(node.GetSendMemUsage() == 0);
+    assert(node.fPauseSend.load() == false);
+    NetBackpressure::SetLimitsBytes(saved_send, saved_recv);
 
-    std::cout << "  [OK] Send queue caps at " << retained << " and kept the OLDEST"
-              << " (front tag " << front_tag << ", dropped "
-              << (OVERSHOOT - retained) << " of " << OVERSHOOT << ")" << std::endl;
+    std::cout << "  [OK] Send queue retained all " << retained << " messages in order;"
+              << " fPauseSend set past the 200 KB bound and cleared on drain" << std::endl;
 }
 
 /**

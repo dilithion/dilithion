@@ -143,9 +143,9 @@ CBlock MakeBlock(const std::vector<CTransactionRef>& txs) {
     }
     block.vtx = std::move(vtx_data);
 
-    // Build merkle root so the block is internally consistent
-    // (verifytxoutproof compares reconstructed roots against the
-    // block header's hashMerkleRoot).
+    // Build merkle root so the block is internally consistent:
+    // verifytxoutproof compares its reconstructed root against the block
+    // index's header root, and the round-trip test re-checks it.
     CBlockValidator validator;
     block.hashMerkleRoot = validator.BuildMerkleRoot(txs);
     return block;
@@ -262,6 +262,7 @@ struct ClusterChainFixture {
             per_height_block.push_back(block);
 
             auto pidx = std::make_unique<CBlockIndex>();
+            pidx->header.hashMerkleRoot = block.hashMerkleRoot;   // verifytxoutproof's root check reads it
             pidx->nHeight = h;
             pidx->phashBlock = block_hash;
             pidx->pprev = prev_idx;
@@ -532,6 +533,15 @@ BOOST_AUTO_TEST_CASE(txoutproof_round_trip) {
     BOOST_REQUIRE(ExtractScalar(verify_response, "blockhash",
                                 returned_block_hash));
     BOOST_CHECK_EQUAL(returned_block_hash, block_hash.GetHex());
+
+    // D-DIL-2026-09-19-1: the proof's block (height 0, tip 1) is on the
+    // active chain, so the proof verifies and says so.
+    std::string in_active;
+    BOOST_REQUIRE(ExtractScalar(verify_response, "in_active_chain", in_active));
+    BOOST_CHECK_EQUAL(in_active, "true");
+    std::string conf;
+    BOOST_REQUIRE(ExtractScalar(verify_response, "confirmations", conf));
+    BOOST_CHECK_EQUAL(conf, "2");
 
     g_chainstate.Cleanup();
 }

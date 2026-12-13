@@ -1,0 +1,11 @@
+# expect: not pinned
+name: fixture
+on: [push]
+permissions:
+  contents: read
+jobs:
+  b:
+    runs-on: ubuntu-24.04
+    steps:
+    - name: s
+      uses: actions/checkout@3D3C42E5AAC5BA805825DA76410C181273BA90B1

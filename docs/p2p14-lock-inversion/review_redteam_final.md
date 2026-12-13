@@ -1,4 +1,4 @@
-# Red-team review — p2p14/15 lock-order fix, worktree `C:/tmp/a8-p2p15`
+# Red-team review — p2p14/15 lock-order fix, worktree `<worktree>`
 
 Fresh-context adversarial pass, Family-A concurrency, HEAVY tier. Read-only. No Bash — every
 claim below comes from reading the tree with Read/Glob/Grep.

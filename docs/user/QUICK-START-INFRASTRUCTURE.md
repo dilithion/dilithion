@@ -10,7 +10,7 @@
 
 **Step 1: Rebuild Everything**
 ```bash
-cd C:\Users\will\dilithion
+cd <repo>
 git checkout standalone-implementation
 make clean
 make dilithion-node

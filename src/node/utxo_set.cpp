@@ -5,12 +5,14 @@
 #include <node/block_index.h>  // v4.4: VerifyUndoDataInRange takes CBlockIndex*
 #include <consensus/validation.h>
 #include <core/chainparams.h>
+#include <consensus/activation.h>  // CoinbaseMaturityForCoin
 #include <crypto/sha3.h>  // P1-3: For undo data integrity checksum
 #include <leveldb/write_batch.h>
 #include <leveldb/options.h>
 #include <cstring>
 #include <iostream>
 #include <atomic>
+#include <algorithm>
 #include <set>
 
 // v4.4 (fix/integrity-monitor-self-heal): classify a non-ok leveldb::Status
@@ -44,13 +46,17 @@
 //     (shutdown) rather than tolerate.
 // v4.4 test-only fault-injection hook (see utxo_set.h). Compiled OUT of
 // production builds — exists only when DILITHION_ENABLE_FAULT_INJECTION is
-// defined (the chainstate_integrity_tests object). extreview PR #120 HIGH.
+// defined (the chainstate_integrity_tests object).
 #ifdef DILITHION_ENABLE_FAULT_INJECTION
 std::function<leveldb::Status()> g_undo_fetch_fault_injector = nullptr;
+// CON-21(a): post-commit flush fault. See the header for why an environmental
+// fault cannot reach between step 7 and step 8 (one open handle, permissions
+// checked at open). Compiled out of production with the seam above.
+std::function<leveldb::Status()> g_flush_fault_injector = nullptr;
 #endif
 
 void ClassifyUndoFetchStatus(const leveldb::Status& st, UndoIntegrityFailure& failure_out) {
-    // ORDERING IS SAFETY-CRITICAL (extreview PR #120, two models flagged this as
+    // ORDERING IS SAFETY-CRITICAL (external review, flagged this as
     // non-obvious). IsCorruption() is checked FIRST, BEFORE IsIOError(). A
     // leveldb::Status can in principle satisfy both predicates; checking
     // corruption first guarantees any such overlapping status is hard-failed
@@ -91,6 +97,20 @@ enum class UndoChecksumResult {
     ChecksumMismatch,
 };
 
+// CON-21(b) / UndoBlock: scoped guard for the in-memory UTXO statistics. ApplyBlock
+// and UndoBlock mutate `stats` eagerly per transaction and have several `return
+// false` exits before their batch commit. The guard snapshots `stats` on entry
+// (after cs_utxo is taken) and restores it on every exit that does not call
+// commit(); commit() is called only once the batch write has succeeded.
+struct StatsRollback {
+    CUTXOStats& live;
+    CUTXOStats saved;
+    bool committed = false;
+    explicit StatsRollback(CUTXOStats& s) : live(s), saved(s) {}
+    void commit() { committed = true; }
+    ~StatsRollback() { if (!committed) live = saved; }
+};
+
 UndoChecksumResult VerifyUndoChecksum(const std::string& undoValue) {
     // P1-3 framing: payload || checksum, where checksum = SHA3-256(payload), 32 bytes.
     // Minimum size: 4 (spentCount) + 32 (checksum) = 36 bytes.
@@ -122,7 +142,7 @@ bool FetchAndVerifyUndo(leveldb::DB* db,
     std::string undoValue;
     leveldb::Status st = leveldb::Status::OK();
 #ifdef DILITHION_ENABLE_FAULT_INJECTION
-    // TEST-ONLY fault injection (extreview PR #120: the whole seam is compiled
+    // TEST-ONLY fault injection (external review: the whole seam is compiled
     // out of production via DILITHION_ENABLE_FAULT_INJECTION). A non-ok injected
     // Status simulates a storage-layer fault (IsCorruption / IsIOError) that real
     // on-disk data can't easily produce, so the monitor's retry/tolerate/confirm
@@ -139,6 +159,7 @@ bool FetchAndVerifyUndo(leveldb::DB* db,
         failure_out.height = height;
         failure_out.blockHash = blockHash;
         ClassifyUndoFetchStatus(st, failure_out);
+        failure_out.notFound = st.IsNotFound();
         return false;
     }
     switch (VerifyUndoChecksum(undoValue)) {
@@ -148,11 +169,13 @@ bool FetchAndVerifyUndo(leveldb::DB* db,
             failure_out.height = height;
             failure_out.blockHash = blockHash;
             failure_out.cause = "size_invalid";
+            failure_out.notFound = false;
             return false;
         case UndoChecksumResult::ChecksumMismatch:
             failure_out.height = height;
             failure_out.blockHash = blockHash;
             failure_out.cause = "checksum_mismatch";
+            failure_out.notFound = false;
             return false;
     }
     return false;  // Unreachable; silences -Werror=return-type warnings.
@@ -222,6 +245,12 @@ bool CUTXOSet::Open(const std::string& path, bool create_if_missing) {
 
     }
 
+    {
+        std::lock_guard<std::recursive_mutex> lock(cs_utxo);
+        ++m_viewGeneration;
+        m_viewHeight = static_cast<int>(stats.nHeight);
+    }
+
     return true;
 }
 
@@ -261,7 +290,22 @@ void CUTXOSet::Close() {
 
         leveldb::WriteOptions sync_options;
         sync_options.sync = true;  // P0-2 FIX: Ensure stats survive crash
-        db->Put(sync_options, stats_key, stats_value);
+        bool skipCloseStatsWrite = false;
+#ifdef DILITHION_ENABLE_FAULT_INJECTION
+        // TEST-ONLY, same seam and same guard as the ApplyBlock consult site.
+        // Close() ALSO persists stats, so a clean destructor masks CON-21(a)
+        // part (1) exactly as a healthy Flush() does: the fold into the step-7
+        // batch is unobservable if ANY other writer persists the key afterwards.
+        // Three writers exist (ApplyBlock's batch, Flush, Close) and the test
+        // must suppress the other two, or it passes with the fold reverted.
+        // Absent in production: no symbol, no branch, no reachable path.
+        if (g_flush_fault_injector && !g_flush_fault_injector().ok()) {
+            skipCloseStatsWrite = true;
+        }
+#endif
+        if (!skipCloseStatsWrite) {
+            db->Put(sync_options, stats_key, stats_value);
+        }
     }
 
     cache.clear();
@@ -403,6 +447,16 @@ void CUTXOSet::RemoveFromCache(const COutPoint& outpoint) const {
     }
 }
 
+void CUTXOSet::DropCachedLookupAtKey(const std::string& undoKey) const {
+    if (undoKey.size() != 37 || undoKey[0] != 'u') return;
+    COutPoint outpoint;
+    std::memcpy(outpoint.hash.begin(), undoKey.data() + 1, 32);
+    const uint8_t* n = reinterpret_cast<const uint8_t*>(undoKey.data()) + 33;
+    outpoint.n = static_cast<uint32_t>(n[0]) | (static_cast<uint32_t>(n[1]) << 8) |
+                 (static_cast<uint32_t>(n[2]) << 16) | (static_cast<uint32_t>(n[3]) << 24);
+    RemoveFromCache(outpoint);
+}
+
 bool CUTXOSet::GetFromCache(const COutPoint& outpoint, CUTXOEntry& entry) const {
     // TX-004 FIX: Access cache value from pair (first element is CUTXOEntry, second is list iterator)
     auto it = cache.find(outpoint);
@@ -418,29 +472,31 @@ bool CUTXOSet::GetFromCache(const COutPoint& outpoint, CUTXOEntry& entry) const 
 // UTXO Operations
 // ============================================================================
 
-bool CUTXOSet::GetUTXO(const COutPoint& outpoint, CUTXOEntry& entry) const {
+CUTXOSet::LookupResult CUTXOSet::LookupUTXO(const COutPoint& outpoint,
+                                            CUTXOEntry& entry) const {
     if (!IsOpen()) {
-        std::cerr << "[ERROR] CUTXOSet::GetUTXO: Database not open" << std::endl;
-        return false;
+        // Node-state problem, NOT a statement about the outpoint.
+        std::cerr << "[ERROR] CUTXOSet::LookupUTXO: Database not open" << std::endl;
+        return LookupResult::UNAVAILABLE;
     }
 
     std::lock_guard<std::recursive_mutex> lock(cs_utxo);
 
-    // Check if marked for deletion in pending changes
+    // Check if marked for deletion in pending changes — genuinely spent.
     if (cache_deletions.find(outpoint) != cache_deletions.end()) {
-        return false;
+        return LookupResult::NOT_FOUND;
     }
 
     // Check pending additions first
     auto add_it = cache_additions.find(outpoint);
     if (add_it != cache_additions.end()) {
         entry = add_it->second;
-        return true;
+        return LookupResult::FOUND;
     }
 
     // Check memory cache
     if (GetFromCache(outpoint, entry)) {
-        return true;
+        return LookupResult::FOUND;
     }
 
     // Query database
@@ -449,18 +505,50 @@ bool CUTXOSet::GetUTXO(const COutPoint& outpoint, CUTXOEntry& entry) const {
 
     leveldb::Status status = db->Get(leveldb::ReadOptions(), key, &value);
     if (!status.ok()) {
-        return false;
+        // NotFound is the ONLY status that means "this coin is not in the set".
+        // Corruption / IO error / anything else is a node-state problem.
+        if (status.IsNotFound()) {
+            return LookupResult::NOT_FOUND;
+        }
+        std::cerr << "[ERROR] CUTXOSet::LookupUTXO: LevelDB read failed: "
+                  << status.ToString() << std::endl;
+        return LookupResult::UNAVAILABLE;
     }
 
-    // Deserialize entry
-    if (!DeserializeUTXOEntry(value, entry)) {
-        return false;
+    // Deserialize entry. A present value that does not parse is corruption
+    // (UNAVAILABLE), except at a key in the "undo_" range: there the answer is
+    // NOT_FOUND and the parse is silent. A value there that is shorter than four
+    // bytes, or than its first four bytes require, is reported as damage; the
+    // answer stays NOT_FOUND.
+    const bool inUndoKeyRange = key.compare(0, 5, "undo_", 5) == 0;
+    if (!DeserializeUTXOEntry(value, entry, /*silent=*/inUndoKeyRange)) {
+        if (inUndoKeyRange) {
+            // 53 = the fixed bytes of one entry of the undo data ApplyBlock
+            // writes: outpoint 36, value 8, script length 4, height 4, flag 1.
+            uint32_t count = 0;
+            if (value.size() >= 4) {
+                std::memcpy(&count, value.data(), 4);
+            }
+            if (value.size() < 4 ||
+                4 + 53 * static_cast<uint64_t>(count) > value.size()) {
+                std::cerr << "[ERROR] CUTXOSet::LookupUTXO: damaged record in the undo key range"
+                          << " (answered as not found)" << std::endl;
+            }
+            return LookupResult::NOT_FOUND;
+        }
+        std::cerr << "[ERROR] CUTXOSet::LookupUTXO: corrupt UTXO record for outpoint"
+                  << std::endl;
+        return LookupResult::UNAVAILABLE;
     }
 
     // Update cache
     UpdateCache(outpoint, entry);
 
-    return true;
+    return LookupResult::FOUND;
+}
+
+bool CUTXOSet::GetUTXO(const COutPoint& outpoint, CUTXOEntry& entry) const {
+    return LookupUTXO(outpoint, entry) == LookupResult::FOUND;
 }
 
 bool CUTXOSet::HaveUTXO(const COutPoint& outpoint) const {
@@ -557,6 +645,15 @@ bool CUTXOSet::ApplyBlock(const CBlock& block, uint32_t height, const uint256& b
     // that also acquire the lock
     std::lock_guard<std::recursive_mutex> lock(cs_utxo);
 
+    // CON-21(b): `stats` is mutated eagerly per transaction below, and this
+    // function has several `return false` exits before the step-7 commit. Without
+    // a rollback the in-memory counters keep the half-applied block's deltas, and
+    // Close(), Flush() and the NEXT successful block's step-7 batch all persist
+    // that struct. Snapshot here (after the lock) and restore on every exit that
+    // does not reach the commit; commit() is called only once the batch write has
+    // succeeded. Declared after `lock`, so it runs while cs_utxo is still held.
+    StatsRollback statsGuard(stats);
+
     // ============================================================================
     // CS-004: UTXO Set Updates - ApplyBlock Implementation
     // ============================================================================
@@ -575,6 +672,29 @@ bool CUTXOSet::ApplyBlock(const CBlock& block, uint32_t height, const uint256& b
     if (transactions.empty()) {
         std::cerr << "[ERROR] CUTXOSet::ApplyBlock: No transactions in block" << std::endl;
         return false;
+    }
+
+    // Defense in depth (coinbase-by-position): this
+    // mutator treats tx_idx==0 as the coinbase (skips input spending, marks its
+    // outputs fCoinBase). If the first tx is NOT coinbase-form, that trust would
+    // let a normal spend at index 0 create outputs without spending its inputs
+    // (a mint that also leaves the "spent" coins in the set), and a coinbase-form
+    // tx at idx>0 would try to spend the null outpoint. ConnectBlockChecks is
+    // the authoritative validator for this and REJECTS such blocks before
+    // ApplyBlock runs; this refusal is the belt to that brace so ApplyBlock can
+    // never mutate on a position/form mismatch even if called on its own.
+    if (!transactions[0]->IsCoinBase()) {
+        std::cerr << "[ERROR] CUTXOSet::ApplyBlock: first transaction is not coinbase-form "
+                  << "(refusing to apply block at height " << height << ")" << std::endl;
+        return false;
+    }
+    for (size_t tx_idx = 1; tx_idx < transactions.size(); ++tx_idx) {
+        if (transactions[tx_idx]->IsCoinBase()) {
+            std::cerr << "[ERROR] CUTXOSet::ApplyBlock: coinbase-form transaction at index "
+                      << tx_idx << " (refusing to apply block at height " << height << ")"
+                      << std::endl;
+            return false;
+        }
     }
 
     // Step 2: Prepare undo data (spent UTXOs) for potential rollback
@@ -726,14 +846,50 @@ bool CUTXOSet::ApplyBlock(const CBlock& block, uint32_t height, const uint256& b
     // IBD OPTIMIZATION: Use passed blockHash instead of computing RandomX
     std::string undoKey = "undo_";
     undoKey.append(reinterpret_cast<const char*>(blockHash.data), 32);
+    // Cache step I-2: after the transaction loop, so in-block resolution is unchanged.
+    DropCachedLookupAtKey(undoKey);
     batch.Put(undoKey, leveldb::Slice(reinterpret_cast<const char*>(undoData.data()), undoData.size()));
 
     // Step 6: Update height
     stats.nHeight = height;
 
+    // CON-21(a) part 1: fold `stats` into THIS batch so UTXO data and the
+    // statistics that describe it commit as ONE atomic LevelDB write.
+    //
+    // Previously `stats` reached disk only via Flush() at step 8, a SEPARATE
+    // durable write. That split let the data land while the record describing
+    // it did not, so the on-disk `utxo_stats` could lag the UTXO data it
+    // describes. The fold makes that record atomically consistent with the
+    // UTXO set for whatever reads it in future. Today NOTHING outside this
+    // class reads it (MEASURED 2026-09-17, red-team F1): `utxo_stats` is loaded
+    // only by Open() into the in-memory `stats`, whose consumers are this
+    // class's own writers (ApplyBlock, UndoBlock, Flush, Close, Clear);
+    // CUTXOSet::GetStats() has no non-test caller; and the startup integrity
+    // walk (VerifyRecentUndoIntegrity -> VerifyUndoDataInRange) walks the
+    // block index, not this record. A persisted record that lies is a trap for
+    // the next reader, not a live fault. Same 20-byte layout Flush() writes.
+    {
+        std::string stats_key = "utxo_stats";
+        std::string stats_value;
+        stats_value.resize(20);
+        std::memcpy(&stats_value[0], &stats.nUTXOs, 8);
+        std::memcpy(&stats_value[8], &stats.nTotalAmount, 8);
+        std::memcpy(&stats_value[16], &stats.nHeight, 4);
+        batch.Put(stats_key, stats_value);
+    }
+
     // Step 7: Write batch to database
     // During IBD: sync=false for speed (blocks can be re-downloaded on crash)
     // After IBD: sync=true for durability (critical for mined/received blocks)
+    //
+    // THIS IS THE ON-DISK COMMIT POINT. Every exit ABOVE this line has written
+    // nothing durable — the WriteBatch is local and unwritten — so `false` from
+    // any of them means the DATABASE is bit-identical to entry. That is the
+    // CON-21(a) invariant, and below this line it no longer holds. It is a
+    // claim about the database only: in-memory `stats` (step 3a's decrements
+    // made before a later input's NOT_FOUND return) are rolled back on those
+    // exits by CON-21(b)'s statsGuard; the LRU read cache is NOT (CON-11-R
+    // territory, separate row).
     leveldb::WriteOptions write_options;
     write_options.sync = g_utxo_sync_enabled.load(std::memory_order_relaxed);
     leveldb::Status status = db->Write(write_options, &batch);
@@ -741,11 +897,49 @@ bool CUTXOSet::ApplyBlock(const CBlock& block, uint32_t height, const uint256& b
         std::cerr << "[ERROR] CUTXOSet::ApplyBlock: Database write failed: " << status.ToString() << std::endl;
         return false;
     }
+    statsGuard.commit();  // CON-21(b): batch (including stats) is durable; keep the deltas
+    // View identity moves at the commit point, under cs_utxo (RPCH PR-1).
+    ++m_viewGeneration;
+    m_viewHeight = static_cast<int>(height);
 
-    // Step 8: Flush statistics
-    if (!Flush()) {
-        std::cerr << "[ERROR] CUTXOSet::ApplyBlock: Failed to flush statistics" << std::endl;
-        return false;
+    // Step 8: Flush the read-cache write-back maps.
+    //
+    // CON-21(a) part 2: a Flush() failure HERE MUST NOT be reported as
+    // ApplyBlock failure. The block was applied — its batch, now including
+    // stats, committed at step 7. Returning false after a successful commit is
+    // the lie at the root of this defect family: it tells the caller "this
+    // block did not apply" while its spends are durable, so a later attempt on
+    // the same fork (or a rollback re-connect of the old canonical tip) finds
+    // those inputs already spent, gets a clean NOT_FOUND, and that environmental
+    // outcome is then indistinguishable from a judgement about the block.
+    // Four earlier CON-11 attempts each re-introduced that confusion through a
+    // new door; v7 §5 died on exactly this path.
+    //
+    // Flush() is NOT dropped, deliberately. Step 7 is the COMMIT point but not
+    // unconditionally the DURABLE one — it writes with
+    // sync = g_utxo_sync_enabled, which is FALSE during IBD. "Step 7 already
+    // made it durable" is therefore true only outside IBD, i.e. false precisely
+    // when the crash window is widest. Keep the flush; downgrade its failure.
+    bool flushOk;
+    {
+        leveldb::Status injected = leveldb::Status::OK();
+#ifdef DILITHION_ENABLE_FAULT_INJECTION
+        // TEST-ONLY (see utxo_set.h): simulate a flush that fails AFTER the
+        // step-7 commit succeeded. That ordering cannot be produced
+        // environmentally — both writes go through one open handle — and it is
+        // the only world in which either half of CON-21(a) is observable.
+        // Absent in production: no symbol, no branch, no reachable path.
+        if (g_flush_fault_injector) {
+            injected = g_flush_fault_injector();
+        }
+#endif
+        flushOk = injected.ok() ? Flush() : false;
+    }
+    if (!flushOk) {
+        std::cerr << "[WARN] CUTXOSet::ApplyBlock: post-commit flush failed at height "
+                  << height << " — the block IS applied (batch committed above) and this "
+                  << "is reported as success deliberately; stats/cache write-back will be "
+                  << "retried by the next flush. See CON-21(a)." << std::endl;
     }
 
     return true;
@@ -761,6 +955,10 @@ bool CUTXOSet::UndoBlock(const CBlock& block, const uint256& blockHash) {
     // Using recursive_mutex allows this to call other member functions
     // that also acquire the lock
     std::lock_guard<std::recursive_mutex> lock(cs_utxo);
+
+    // Same eager-stats gap as ApplyBlock (CON-21(b)): step 3a and 3b change `stats`
+    // before several early returns. Restore on every exit before a batch commit.
+    StatsRollback statsGuard(stats);
 
     // ============================================================================
     // CS-004: UTXO Set Updates - UndoBlock Implementation
@@ -849,6 +1047,22 @@ bool CUTXOSet::UndoBlock(const CBlock& block, const uint256& blockHash) {
 
         if (stats.nHeight > 0) stats.nHeight--;
 
+        // CON-21(a) part 1, undo side: fold `stats` into THIS batch so the
+        // reconstructed undo and the statistics that describe it commit as ONE
+        // atomic LevelDB write. Same 20-byte layout Flush() writes.
+        {
+            std::string stats_key = "utxo_stats";
+            std::string stats_value;
+            stats_value.resize(20);
+            std::memcpy(&stats_value[0], &stats.nUTXOs, 8);
+            std::memcpy(&stats_value[8], &stats.nTotalAmount, 8);
+            std::memcpy(&stats_value[16], &stats.nHeight, 4);
+            batch.Put(stats_key, stats_value);
+        }
+
+        // THIS IS THE ON-DISK COMMIT POINT for the reconstruction path (see the
+        // main path's step 6 below for the full CON-21(a) rationale, including
+        // what is NOT rolled back in memory when the commit itself fails).
         leveldb::WriteOptions wo;
         wo.sync = true;
         status = db->Write(wo, &batch);
@@ -857,9 +1071,31 @@ bool CUTXOSet::UndoBlock(const CBlock& block, const uint256& blockHash) {
                       << status.ToString() << std::endl;
             return false;
         }
-        if (!Flush()) {
-            std::cerr << "[ERROR] CUTXOSet::UndoBlock: Failed to flush after reconstructed undo" << std::endl;
-            return false;
+        statsGuard.commit();  // batch (including stats) is durable
+        // View identity moves at the commit point, under cs_utxo (RPCH PR-1).
+        ++m_viewGeneration;
+        m_viewHeight = static_cast<int>(stats.nHeight);
+        // CON-21(a) part 2, undo side: a Flush() failure HERE MUST NOT be
+        // reported as UndoBlock failure — the undo is already durable. See the
+        // main path's step 7 below.
+        bool flushOk;
+        {
+            leveldb::Status injected = leveldb::Status::OK();
+#ifdef DILITHION_ENABLE_FAULT_INJECTION
+            // TEST-ONLY (see utxo_set.h): same seam as ApplyBlock step 8 — a
+            // flush that fails AFTER the commit above succeeded.
+            if (g_flush_fault_injector) {
+                injected = g_flush_fault_injector();
+            }
+#endif
+            flushOk = injected.ok() ? Flush() : false;
+        }
+        if (!flushOk) {
+            std::cerr << "[WARN] CUTXOSet::UndoBlock: post-commit flush failed after reconstructed "
+                      << "undo (now at height " << stats.nHeight << ") — the block IS undone "
+                      << "(batch committed above) and this is reported as success deliberately; "
+                      << "stats/cache write-back will be retried by the next flush. See CON-21(a)."
+                      << std::endl;
         }
         std::cout << "[Chain] Successfully reconstructed undo for coinbase-only block" << std::endl;
         return true;
@@ -1037,6 +1273,8 @@ bool CUTXOSet::UndoBlock(const CBlock& block, const uint256& blockHash) {
     }
 
     // Step 4: Delete undo data (no longer needed)
+    // Cache step I-2: after the restore loop, with the key actually deleted.
+    DropCachedLookupAtKey(undoKey);
     batch.Delete(undoKey);
 
     // Step 5: Update height
@@ -1044,7 +1282,40 @@ bool CUTXOSet::UndoBlock(const CBlock& block, const uint256& blockHash) {
         stats.nHeight--;
     }
 
+    // CON-21(a) part 1, undo side: fold `stats` into THIS batch so the undone
+    // UTXO data and the statistics that describe it commit as ONE atomic
+    // LevelDB write — the mirror of ApplyBlock's fold.
+    //
+    // Previously the post-undo `stats` reached disk only via Flush() at step 7
+    // (or Close()), a SEPARATE durable write. That split let the undo land
+    // while the record describing it did not, leaving the on-disk `utxo_stats`
+    // one block AHEAD of the UTXO set after a crash. The fold keeps that record
+    // atomically consistent with the UTXO set for whatever reads it in future;
+    // today nothing outside this class does — see ApplyBlock's fold comment for
+    // the measured reader census (red-team 2026-09-17 F1). Same 20-byte layout
+    // Flush() writes.
+    {
+        std::string stats_key = "utxo_stats";
+        std::string stats_value;
+        stats_value.resize(20);
+        std::memcpy(&stats_value[0], &stats.nUTXOs, 8);
+        std::memcpy(&stats_value[8], &stats.nTotalAmount, 8);
+        std::memcpy(&stats_value[16], &stats.nHeight, 4);
+        batch.Put(stats_key, stats_value);
+    }
+
     // Step 6: Write batch to database with sync for durability (P0-4 FIX)
+    //
+    // THIS IS THE ON-DISK COMMIT POINT. Every exit ABOVE this line has written
+    // nothing durable — the WriteBatch is local and unwritten — so `false` from
+    // any of them means the DATABASE is bit-identical to entry. That claim is
+    // about the database only: in-memory `stats` is mutated before those exits
+    // (step 3a decrements it for every output of the block before step 3b's
+    // five "insufficient undo data" returns, and step 3b increments it per
+    // restored input) and is restored on them by statsGuard; the LRU read cache
+    // is NOT rolled back (CON-11-R territory).
+    // Below this line the on-disk claim no longer holds either (CON-21(a),
+    // mirrored from ApplyBlock step 7).
     leveldb::WriteOptions undo_write_options;
     undo_write_options.sync = true;  // Critical: ensure undo changes survive crash
     status = db->Write(undo_write_options, &batch);
@@ -1052,11 +1323,42 @@ bool CUTXOSet::UndoBlock(const CBlock& block, const uint256& blockHash) {
         std::cerr << "[ERROR] CUTXOSet::UndoBlock: Database write failed: " << status.ToString() << std::endl;
         return false;
     }
+    statsGuard.commit();  // batch (including stats) is durable
+    // View identity moves at the commit point, under cs_utxo (RPCH PR-1).
+    ++m_viewGeneration;
+    m_viewHeight = static_cast<int>(stats.nHeight);
 
-    // Step 7: Flush statistics
-    if (!Flush()) {
-        std::cerr << "[ERROR] CUTXOSet::UndoBlock: Failed to flush statistics" << std::endl;
-        return false;
+    // Step 7: Flush the read-cache write-back maps.
+    //
+    // CON-21(a) part 2, undo side: a Flush() failure HERE MUST NOT be reported
+    // as UndoBlock failure. The block was undone — its batch, now including
+    // stats, committed at step 6. Returning false after a successful commit is
+    // the same lie ApplyBlock told before CON-21(a), on the disconnect side:
+    // it tells DisconnectTip "this block did not undo" while the undo is
+    // durable, so DisconnectTip records an undo failure and returns BEFORE
+    // clearing pnext / BLOCK_VALID_CHAIN — the block index still says
+    // "connected" over a UTXO set that has already undone the block, and three
+    // repeats halt activation.
+    //
+    // Flush() is NOT dropped: it still writes back the cache maps. Keep the
+    // flush; downgrade its failure.
+    bool flushOk;
+    {
+        leveldb::Status injected = leveldb::Status::OK();
+#ifdef DILITHION_ENABLE_FAULT_INJECTION
+        // TEST-ONLY (see utxo_set.h): same seam as ApplyBlock step 8 — a
+        // flush that fails AFTER the commit above succeeded.
+        if (g_flush_fault_injector) {
+            injected = g_flush_fault_injector();
+        }
+#endif
+        flushOk = injected.ok() ? Flush() : false;
+    }
+    if (!flushOk) {
+        std::cerr << "[WARN] CUTXOSet::UndoBlock: post-commit flush failed (now at height "
+                  << stats.nHeight << ") — the block IS undone (batch committed above) and "
+                  << "this is reported as success deliberately; stats/cache write-back will "
+                  << "be retried by the next flush. See CON-21(a)." << std::endl;
     }
 
     return true;
@@ -1182,11 +1484,11 @@ bool CUTXOSet::IsCoinBaseMature(const COutPoint& outpoint, uint32_t currentHeigh
         return true;
     }
 
-    // Coinbase requires coinbaseMaturity confirmations (chain-specific)
+    // Coinbase requires the maturity of the coin (chain-specific, keyed on the
+    // height the coin was created at)
     // currentHeight must be at least (entry.nHeight + coinbaseMaturity)
-    unsigned int coinbaseMaturity = Dilithion::g_chainParams
-        ? static_cast<unsigned int>(Dilithion::g_chainParams->coinbaseMaturity)
-        : COINBASE_MATURITY;
+    unsigned int coinbaseMaturity =
+        CoinbaseMaturityForCoin(Dilithion::g_chainParams, entry.nHeight);
     if (currentHeight < entry.nHeight + coinbaseMaturity) {
         return false;
     }
@@ -1290,6 +1592,8 @@ bool CUTXOSet::Clear() {
     stats.nUTXOs = 0;
     stats.nTotalAmount = 0;
     stats.nHeight = 0;
+    ++m_viewGeneration;  // RPCH PR-1: the view changed under cs_utxo
+    m_viewHeight = 0;
 
     // Clear caches
     cache.clear();
@@ -1524,6 +1828,22 @@ bool CUTXOSet::VerifyUndoDataInRange(
 
         // pwalker->nHeight is in [fromHeight, toHeight].
         if (!FetchAndVerifyUndo(db.get(), pwalker->GetBlockHash(), pwalker->nHeight, failure_out)) {
+            if (failure_out.notFound) {
+                // The blocks of this chain above the walker, nearest first,
+                // including those above toHeight.
+                std::vector<std::pair<int, uint256>> above;
+                for (CBlockIndex* q = pindexFrom; q != nullptr && q->nHeight > pwalker->nHeight; q = q->pprev) {
+                    above.emplace_back(q->nHeight, q->GetBlockHash());
+                }
+                std::reverse(above.begin(), above.end());
+                int rangeReads = 0;
+                bool rangeAborted = false;
+                if (IsRecordGapAccountedFor(pwalker->nHeight, pwalker->GetBlockHash(), above, rangeReads, nullptr, rangeAborted)) {
+                    failure_out = UndoIntegrityFailure{};
+                    pwalker = pwalker->pprev;
+                    continue;
+                }
+            }
             return false;
         }
 
@@ -1561,7 +1881,8 @@ bool CUTXOSet::VerifyUndoDataFromSnapshot(
     std::lock_guard<std::recursive_mutex> lock(cs_utxo);
 
     int readsSinceCheck = 0;
-    for (const auto& entry : snapshot) {
+    for (size_t i = 0; i < snapshot.size(); ++i) {
+        const auto& entry = snapshot[i];
         if (++readsSinceCheck >= 10) {
             readsSinceCheck = 0;
             if (abortFlag && abortFlag->load(std::memory_order_seq_cst)) {
@@ -1570,10 +1891,75 @@ bool CUTXOSet::VerifyUndoDataFromSnapshot(
             }
         }
         if (!FetchAndVerifyUndo(db.get(), entry.second, entry.first, failure_out)) {
+            if (failure_out.notFound) {
+                // The snapshot entries before this one, nearest first.
+                std::vector<std::pair<int, uint256>> above(snapshot.rbegin() + (snapshot.size() - i), snapshot.rend());
+                bool snapAborted = false;
+                if (IsRecordGapAccountedFor(entry.first, entry.second, above, readsSinceCheck, abortFlag, snapAborted)) {
+                    failure_out = UndoIntegrityFailure{};
+                    continue;
+                }
+                if (snapAborted) {
+                    failure_out = UndoIntegrityFailure{};
+                    failure_out.cause = "aborted_for_shutdown";
+                }
+            }
             return false;
         }
     }
     return true;
+}
+
+// ============================================================================
+// IsRecordGapAccountedFor: a walk found no record at block H (clean "not found").
+// The gap is accepted iff a block D above H on the walked chain has a record that
+// verifies (footer and parse, via ReadUndoBlock) and lists H's key in its own
+// undo data: an absent undo record so accounted for; every other absence or
+// mismatch stays a failure. Reads no height and
+// no chain parameter; writes nothing. chainAbove: (height, hash) of blocks on the
+// walked chain, nearest first; entries at or below h are ignored. The read
+// counter is shared with the walk, and abortFlag is checked at the walk's
+// 10-read interval.
+// ============================================================================
+bool CUTXOSet::IsRecordGapAccountedFor(int h, const uint256& hashH,
+                                       const std::vector<std::pair<int, uint256>>& chainAbove,
+                                       int& readsSinceCheck,
+                                       const std::atomic<bool>* abortFlag,
+                                       bool& aborted) const
+{
+    aborted = false;
+    if (!IsOpen()) {
+        return false;
+    }
+    std::lock_guard<std::recursive_mutex> lock(cs_utxo);
+
+    std::string wanted = "undo_";
+    wanted.append(reinterpret_cast<const char*>(hashH.data), 32);
+
+    for (const auto& blk : chainAbove) {
+        if (blk.first <= h) {
+            continue;
+        }
+        if (++readsSinceCheck >= 10) {
+            readsSinceCheck = 0;
+            if (abortFlag && abortFlag->load(std::memory_order_seq_cst)) {
+                aborted = true;
+                return false;
+            }
+        }
+        CBlockUndo undo;
+        if (!ReadUndoBlock(blk.second, undo)) {
+            continue;
+        }
+        for (const CSpentInput& e : undo.vSpent) {
+            if (SerializeOutPoint(e.outpoint) == wanted) {
+                std::cerr << "[IntegrityCheck] height=" << h
+                          << " record state accepted (reference height=" << blk.first << ")" << std::endl;
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 // ============================================================================

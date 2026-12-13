@@ -19,7 +19,7 @@ std::string GetVersionString() {
 
 std::string GetFullVersionString() {
     std::string version = GetVersionString();
-    if (version == "dev") {
+    if (version.compare(0, 3, "dev") == 0) {
         return "Dilithion Node (dev build - " + std::string(DILITHION_BUILD_DATE) + ")";
     }
     return "Dilithion Node " + version;

@@ -347,6 +347,11 @@ private:
     std::thread m_cleanup_thread;          // LP-12 (M-01): rate-limiter maintenance
     CHttpWorkQueue<SOCKET> m_work_queue;   // Work queue for pending requests
     std::atomic<bool> m_running{false};    // Running flag
+    // Interruptible sleep for CleanupThread: Stop() clears m_running under
+    // m_cleanup_mutex and notifies, so the thread wakes at once.
+    // INVARIANT: every writer that clears m_running holds m_cleanup_mutex and notifies m_cleanup_cv.
+    std::mutex m_cleanup_mutex;
+    std::condition_variable m_cleanup_cv;
 
     // LP-12 (H-01): anti-DNS-rebinding Host allowlist for the public REST
     // surface. Configured before Start(); the gate is fail-closed when not

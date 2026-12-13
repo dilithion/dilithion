@@ -9,7 +9,7 @@
 // alternate port::CPeerManager-backed implementation; Block 8 retired the
 // --usenewpeerman flag that selected between them). The interface +
 // adapter are preserved for future architectural evolution per
-// .claude/contracts/v5_architecture_decision_prep.md.
+// the v5 architecture decision prep (internal).
 
 #ifndef DILITHION_NET_PORT_SYNC_COORDINATOR_ADAPTER_H
 #define DILITHION_NET_PORT_SYNC_COORDINATOR_ADAPTER_H

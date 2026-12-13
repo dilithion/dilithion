@@ -381,6 +381,10 @@ JsonObject DigitalDNARpc::cmd_collectdigitaldna(const JsonObject& params) {
     std::string action = it != params.end() ? it->second : "status";
 
     if (action == "start") {
+        // Shutdown in progress: do not create a collector nobody will cancel.
+        if (!g_node_state.running.load()) {
+            return error(-1, "Node is shutting down; collection not started");
+        }
         auto cur = g_node_context.GetDNACollector();
         if (cur && cur->is_collecting()) {
             return error(-1, "Collection already in progress");
@@ -413,8 +417,18 @@ JsonObject DigitalDNARpc::cmd_collectdigitaldna(const JsonObject& params) {
             }
         }
 
-        new_collector->start_collection();
-        set_collector(std::move(new_collector));
+        if (!new_collector->start_collection()) {
+            return error(-1, "Collection not started");
+        }
+        set_collector(new_collector);
+        // Shutdown may have read the collector slot before it held this one.
+        // The run flag is cleared BEFORE shutdown reads the slot, so if it is
+        // clear here, cancel this collector ourselves (the shutdown join then
+        // releases it promptly).
+        if (!g_node_state.running.load()) {
+            new_collector->request_stop();
+            return error(-1, "Node is shutting down; collection not started");
+        }
 
         JsonObject result;
         result["status"] = "started";
@@ -482,7 +496,7 @@ JsonObject DigitalDNARpc::cmd_validatedigitaldna(const JsonObject& params) {
     result["similar_count"] = std::to_string(similar.size());
 
     // Validate components
-    bool latency_valid = dna->latency.seed_stats[0].samples > 0;
+    bool latency_valid = !dna->latency.seed_stats.empty() && dna->latency.seed_stats[0].samples > 0;
     bool timing_valid = dna->timing.iterations_per_second > 0;
     bool perspective_valid = dna->perspective.total_unique_peers() > 0;
 
@@ -1460,7 +1474,7 @@ JsonObject DigitalDNARpc::cmd_getpeertrust(const JsonObject& params) {
         // Pull inbound status from CNode (source of truth)
         bool is_inbound = false;
         if (g_node_context.connman) {
-            CNode* pnode = g_node_context.connman->GetNode(peer->id);
+            auto pnode = g_node_context.connman->GetNode(peer->id);
             if (pnode) {
                 is_inbound = pnode->fInbound;
             }

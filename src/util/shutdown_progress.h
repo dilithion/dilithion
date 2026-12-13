@@ -85,8 +85,13 @@ namespace ShutdownProgress {
 //   2  undo-data integrity failure (wrapper restarts and wipes)
 //   3  lifetime-miner-snapshot mismatch (dilv-node)
 //   4  THIS -- forced exit after the shutdown deadline expired
-// Anyone adding a new exit code: take 5 or above, not this one.
+//   5  kExitProducerStopUnconfirmed below -- a producer thread could not be
+//      confirmed stopped, so the node exited WITHOUT teardown rather than
+//      free what that thread reads (v4.6.0 lane E, E5; see
+//      NodeContext::StopProducers())
+// Anyone adding a new exit code: take 6 or above, not one of these.
 inline constexpr int kExitForcedAfterShutdownTimeout = 4;
+inline constexpr int kExitProducerStopUnconfirmed = 5;
 
 // The stage currently being executed. A pointer to a string LITERAL only --
 // never to a heap string -- so the watchdog thread can read it without any

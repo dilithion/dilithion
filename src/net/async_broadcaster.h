@@ -176,7 +176,21 @@ public:
      */
     void SetRetryDelay(int delay_ms) { m_retry_delay_ms.store(delay_ms); }
 
+    // Read-only observability: the number of this object's worker threads that
+    // are currently inside their loop (a trivial const getter over the existing
+    // atomic). UNCONDITIONAL -- never under a macro -- so the class layout is
+    // identical in every translation unit (no ODR split); the unwind test
+    // seam in main reads it for its startup barrier.
+    int LiveThreadCount() const { return m_live_threads.load(); }
+
+    //! Regtest-only (the mains refuse the flag without --regtest): while set, the three BroadcastBlock overloads
+    //! queue nothing. Replies to a GETHEADERS request are sent outside the broadcaster and are not affected.
+    static void SetRegtestMuteBlockAnnounce(bool mute) { s_mute_block_announce.store(mute, std::memory_order_relaxed); }
+    static bool RegtestMuteBlockAnnounce() { return s_mute_block_announce.load(std::memory_order_relaxed); }
+
 private:
+    static inline std::atomic<bool> s_mute_block_announce{false};
+
     /**
      * Worker thread main loop
      * Processes tasks from queue until stopped
@@ -221,6 +235,9 @@ private:
 
     // Worker thread
     std::thread m_worker;
+    // v4.6.0 lane E: WorkerThread() holds a LiveThreadScope on this
+    // (util/live_thread_count.h); Stop() logs the count it saw.
+    std::atomic<int> m_live_threads{0};
     std::atomic<bool> m_running{false};
 
     // Statistics (thread-safe atomics where possible)

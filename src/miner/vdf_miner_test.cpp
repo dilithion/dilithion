@@ -269,7 +269,7 @@ static void test_finalize_invalidates_hash_cache()
 
     // After finalization, block is version 4 (VDF) — GetHash uses SHA3
     uint256 hash1 = block.GetHash();
-    CHECK(block.fHashCached);
+    CHECK(block.HasCachedHash());
 
     // Calling FinalizeVDFBlock again should invalidate the cache
     // (compute a new VDF with different prevHash to get different output)

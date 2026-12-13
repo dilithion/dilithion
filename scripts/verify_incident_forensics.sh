@@ -6,7 +6,7 @@
 #
 # Background: a sibling-of-live-state forensic copy is not durable. Off-host
 # upload + URI logged in CURRENT_STATE.md is the durable preservation pattern
-# (see memory/feedback_preserve_to_safe_location.md). This script catches:
+# (per the project's preserve-to-a-safe-location rule). This script catches:
 #   1. Registry entries whose tar URI no longer exists in the bucket
 #      (silent loss / mistaken cleanup).
 #   2. Bucket objects that have no entry in the registry

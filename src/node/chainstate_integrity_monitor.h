@@ -66,7 +66,7 @@ public:
     static constexpr int kRevalidateAttempts = 3;
     static constexpr std::chrono::seconds kRevalidateBackoff{30};
 
-    // Persistent-IsIOError escalation (extreview PR #120 B1 — Will's decision).
+    // Persistent-IsIOError escalation (operator-visible escalation).
     // A persistent storage IsIOError (a dying disk, a stuck file lock) survives
     // the intra-cycle retry loop above and is TOLERATED every cycle — we never
     // brick or auto-rebuild on a hardware fault (an auto-rebuild can't fix a
@@ -134,7 +134,7 @@ public:
     bool IsRunningForTesting() const { return m_worker.joinable(); }
 
     /**
-     * Operator/RPC-observable health signal (extreview PR #120 B1).
+     * Operator/RPC-observable health signal (external review).
      *
      * Returns true once the monitor has tolerated kEscalateAfterCycles
      * CONSECUTIVE cycles of a persistent transient-class (IsIOError) read fault
@@ -200,7 +200,7 @@ private:
     int m_consecutive_transient_cycles{0};
 
     static std::atomic<bool> s_instance_alive;
-    // Process-wide degraded-health flag (extreview PR #120 B1). Set when the
+    // Process-wide degraded-health flag (external review). Set when the
     // consecutive-persistent-transient count reaches kEscalateAfterCycles;
     // cleared when a cycle completes healthy. Read by IsIntegrityHealthDegraded().
     static std::atomic<bool> s_health_degraded;

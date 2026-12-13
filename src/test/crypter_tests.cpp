@@ -2,12 +2,25 @@
 // Distributed under the MIT software license
 
 #include <wallet/crypter.h>
+#include <crypto/hmac_sha3.h>   // E-18: independent single-block reference for the HKDF regression guard
 #include <iostream>
 #include <cassert>
 #include <cstring>
 #include <vector>
 
 using namespace std;
+
+// E-18 helper: lowercase hex of a byte buffer (for golden-vector comparison / dump).
+static string ToHex(const uint8_t* p, size_t n) {
+    static const char* h = "0123456789abcdef";
+    string s;
+    s.reserve(n * 2);
+    for (size_t i = 0; i < n; i++) {
+        s.push_back(h[p[i] >> 4]);
+        s.push_back(h[p[i] & 0x0f]);
+    }
+    return s;
+}
 
 /**
  * Test 1: Random Generation
@@ -476,6 +489,99 @@ bool TestWalletScenario() {
 /**
  * Main Test Runner
  */
+/**
+ * E-18: HKDF-Expand hard-fail hardening + byte-identical regression guard.
+ *
+ * Proves:
+ *  (1a) BYTE-IDENTICAL — HKDF_Expand_SHA3_256(...,32) reproduces the exact
+ *       single-block computation the pre-fix code performed, cross-checked
+ *       against an INDEPENDENT HMAC-SHA3-256(prk, info||0x01) (RFC 5869 T(1)).
+ *  (1b) FROZEN GOLDEN — that output equals a vector computed offline by a
+ *       decorrelated implementation (Python hashlib HMAC-SHA3-256); any future
+ *       change to the derivation breaks this.
+ *  (1c) PUBLIC PATH — DeriveEncryptionKey("privkey") yields the identical bytes,
+ *       proving existing wallets' derived keys are unchanged (no migration).
+ *  (2)  >32 LANDMINE closed — okmLen=33 returns false and writes NOTHING
+ *       (was: silent void return leaving okm uninitialised).
+ *  (3)  <32 OVERFLOW landmine closed — okmLen=16 returns false and writes NOTHING
+ *       (was: fell through and wrote 32 bytes, overrunning a <32 buffer).
+ *
+ * MUTATION-PROOF (guard is load-bearing): backing buffers are over-allocated to
+ * 64 bytes with a 0xCC sentinel and asserted UNCHANGED. Reverting the guard to
+ * the old `if (okmLen > 32)` lets okmLen=16 fall through, overwrite the sentinel,
+ * and return true -> sub-test (3) fails. A `< 32`-only guard lets okmLen=33 fall
+ * through -> sub-test (2) fails. Removing the guard fails both. Changing the
+ * 32-byte computation fails (1a)/(1b)/(1c).
+ */
+bool TestHKDFExpand() {
+    cout << "\nTesting HKDF-Expand hard-fail hardening (E-18)..." << endl;
+
+    // Deterministic inputs: prk = 0x40..0x5f, info = the "privkey" domain string.
+    vector<uint8_t> prk(32);
+    for (int i = 0; i < 32; i++) prk[i] = static_cast<uint8_t>(0x40 + i);
+    const string info = "dilithion-encryption-privkey";
+
+    // (1a) Independent single-block reference: OKM = HMAC(PRK, info || 0x01).
+    vector<uint8_t> refData(info.begin(), info.end());
+    refData.push_back(0x01);
+    uint8_t expected[32];
+    HMAC_SHA3_256(prk.data(), prk.size(), refData.data(), refData.size(), expected);
+
+    uint8_t actual[32];
+    memset(actual, 0xCC, sizeof(actual));
+    bool ok32 = HKDF_Expand_SHA3_256(prk.data(), prk.size(),
+                                     info.c_str(), info.length(), actual, 32);
+    if (!ok32) { cout << "  X okmLen=32 unexpectedly failed" << endl; return false; }
+    if (memcmp(actual, expected, 32) != 0) {
+        cout << "  X 32-byte output != independent HMAC single-block (derivation CHANGED)" << endl;
+        return false;
+    }
+    cout << "  ok okmLen=32 succeeds and equals independent HMAC(prk, info||0x01)" << endl;
+
+    // (1b) Frozen golden vector (offline Python HMAC-SHA3-256 — decorrelated impl).
+    const string GOLDEN_HEX = "75dd6ab258aa13c87abc1d8428854a32ef5dcee50346f20b095ade648b5704c3";
+    const string actualHex = ToHex(actual, 32);
+    cout << "    derived(32) = " << actualHex << endl;
+    if (actualHex != GOLDEN_HEX) {
+        cout << "  X 32-byte output != frozen golden vector " << GOLDEN_HEX << endl;
+        return false;
+    }
+    cout << "  ok okmLen=32 matches frozen golden vector (Python HMAC-SHA3-256)" << endl;
+
+    // (1c) Public DeriveEncryptionKey path: info = "dilithion-encryption-" + context,
+    //      so masterKey=prk, context="privkey" must reproduce the same bytes.
+    vector<uint8_t> derived;
+    DeriveEncryptionKey(prk, "privkey", derived);
+    if (derived.size() != 32 || memcmp(derived.data(), expected, 32) != 0) {
+        cout << "  X DeriveEncryptionKey(\"privkey\") output changed" << endl;
+        return false;
+    }
+    cout << "  ok DeriveEncryptionKey(\"privkey\") unchanged (byte-identical)" << endl;
+
+    // (2) >32 landmine: okmLen=33 rejected, writes nothing. 64-byte backing is
+    //     over-allocated so a broken guard is detected SAFELY (no real overflow).
+    vector<uint8_t> big(64, 0xCC);
+    bool ok33 = HKDF_Expand_SHA3_256(prk.data(), prk.size(),
+                                     info.c_str(), info.length(), big.data(), 33);
+    if (ok33) { cout << "  X okmLen=33 returned true (should hard-fail)" << endl; return false; }
+    for (size_t i = 0; i < big.size(); i++) {
+        if (big[i] != 0xCC) { cout << "  X okmLen=33 wrote to buffer (should write nothing)" << endl; return false; }
+    }
+    cout << "  ok okmLen=33 rejected (returns false, writes nothing)" << endl;
+
+    // (3) <32 overflow landmine: okmLen=16 rejected, writes nothing.
+    vector<uint8_t> small(64, 0xCC);
+    bool ok16 = HKDF_Expand_SHA3_256(prk.data(), prk.size(),
+                                     info.c_str(), info.length(), small.data(), 16);
+    if (ok16) { cout << "  X okmLen=16 returned true (should hard-fail)" << endl; return false; }
+    for (size_t i = 0; i < small.size(); i++) {
+        if (small[i] != 0xCC) { cout << "  X okmLen=16 wrote to buffer (would overflow a <32 buffer)" << endl; return false; }
+    }
+    cout << "  ok okmLen=16 rejected (returns false, no 32-byte overwrite)" << endl;
+
+    return true;
+}
+
 int main() {
     cout << "======================================" << endl;
     cout << "Wallet Encryption Tests" << endl;
@@ -487,6 +593,7 @@ int main() {
 
     allPassed &= TestRandomGeneration();
     allPassed &= TestKeyDerivation();
+    allPassed &= TestHKDFExpand();
     allPassed &= TestBasicEncryption();
     allPassed &= TestVariousDataSizes();
     allPassed &= TestWrongKeyRejection();

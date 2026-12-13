@@ -1,7 +1,8 @@
 name: Repo Hygiene
 
 # Prevents cruft (build artifacts, session docs, coverage HTML dumps,
-# private dev config, Windows path-escape bugs) from landing in main.
+# private dev config, Windows path-escape bugs, review-seat names and
+# private governance paths in src/) from landing in main.
 # Runs on every PR and every push to main.
 #
 # The actual checks live in scripts/check-repo-hygiene.sh — that script
@@ -44,13 +45,42 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # We only need current state, not full history.
           fetch-depth: 1
 
       - name: Make hygiene script executable
         run: chmod +x scripts/check-repo-hygiene.sh
+
+      # Review-seat name guard, given its OWN step so a breach is legible in
+      # the Actions UI instead of being one ::error:: inside the full hygiene
+      # log. The regex and the redaction recipe live in the script (single
+      # source of truth, and runnable locally as
+      #     ./scripts/check-repo-hygiene.sh --check seat-names
+      # ); the full run below re-runs the same function as Check 9.
+      #
+      # RULE: public artifacts carry review VERDICTS and round structure,
+      # never which model sat in which seat — the roster is our review supply
+      # chain. Fix a failure by REDACTING the seat name, never by deleting the
+      # comment. This is prevention only: git history still holds every name
+      # ever committed.
+      - name: Check for review-seat model names under src/
+        run: ./scripts/check-repo-hygiene.sh --check seat-names
+
+      # Private-governance-path guard, its own step for the same legibility
+      # reason. Rule, both layers (private-by-construction locations, and any
+      # cited *.md that does not resolve to a tracked file) and the redaction
+      # recipe live in the script; run locally as
+      #     ./scripts/check-repo-hygiene.sh --check private-paths
+      # The full run below re-runs the same function as Check 10.
+      #
+      # RULE: public source may cite a document only if a reader of the
+      # public tree can open it. Fix a failure by naming the document by what
+      # it is and dropping the private path, never by deleting the comment.
+      # Prevention only: git history still holds every path ever committed.
+      - name: Check for private governance paths under src/
+        run: ./scripts/check-repo-hygiene.sh --check private-paths
 
       - name: Run repo hygiene checks
         run: ./scripts/check-repo-hygiene.sh

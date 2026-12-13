@@ -10,8 +10,11 @@
 #include <string>
 
 /**
- * Get version string from git tag or build info
- * Returns format: "vX.Y.Z" or "dev-YYYYMMDD" if no tag
+ * Get the version string the Makefile stamped from `git describe`.
+ * Returns "vX.Y.Z" ONLY for a build of that tagged commit; otherwise
+ * "vX.Y.Z-N-g<sha>" (N commits past the nearest v* tag), with "-dirty"
+ * appended for an uncommitted tree, or "dev-<sha>" / "dev" when no tag or
+ * no git is reachable. A release binary must therefore report the bare tag.
  */
 std::string GetVersionString();
 

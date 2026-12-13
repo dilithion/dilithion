@@ -161,7 +161,7 @@ BOOST_AUTO_TEST_SUITE(phase4_5_consensus_fixes_tests)
 // ============================================================================
 
 /**
- * CVE-2012-2459 — corrected to reflect LIVE behavior.
+ * CVE-2012-2459 — merkle-layer behaviour, and WHY it is not where the fix lives.
  *
  * The ORIGINAL test asserted that BuildMerkleRoot returns a NULL root when the
  * transaction list contains duplicates. That assertion is FALSE against the
@@ -171,14 +171,21 @@ BOOST_AUTO_TEST_SUITE(phase4_5_consensus_fixes_tests)
  * a class/signature that no longer exists — it could not even compile, so it
  * gave false "CVE covered" comfort.
  *
- * Live truth (see _LIVE_CODE_DIVERGENCE_SCOPE JOB 1):
- *  - BuildMerkleRoot does NOT null out on duplicates (documented below), and
- *  - the CVE consensus-split path is closed on the connect path — historically
- *    incidentally by ApplyBlock's UTXO double-spend rejection, and now EXPLICITLY
- *    by the duplicate-txid guard added to CUTXOSet::ApplyBlock.
+ * 2026-09-02 (audit CON-9) — the previous version of THIS comment claimed "the
+ * CVE is closed at the connect path". That covered only the CONSENSUS-SPLIT half
+ * (ApplyBlock's duplicate-txid guard). It did NOT cover the DENIAL-OF-SERVICE
+ * half: a twin block (last tx duplicated) shares its merkle root AND block hash
+ * with the honest block, was persisted BEFORE any content check on the
+ * non-orphan path, and its ConnectTip rejection stamped BLOCK_FAILED_VALID on a
+ * hash the honest block shares — so the honest block could never be accepted.
+ * A test that pins the live behaviour and calls it "closed" is the
+ * test-armoured-defect shape. The cost half is now closed by the Phase 2.75
+ * context-free content check in ProcessNewBlock (before any persist); the
+ * twin-block cases below are its regression tests.
  *
- * This case documents the merkle-layer behavior so a future re-introduction of
- * a null-on-duplicate merkle rule (which would be a consensus change) is caught.
+ * This case still documents the merkle-layer behaviour so a future
+ * re-introduction of a null-on-duplicate merkle rule (a consensus change) is
+ * caught — that is a separate, valid purpose.
  */
 BOOST_AUTO_TEST_CASE(cve_2012_2459_merkle_layer_does_not_null_on_duplicate) {
     CBlockValidator validator;
@@ -196,6 +203,69 @@ BOOST_AUTO_TEST_CASE(cve_2012_2459_merkle_layer_does_not_null_on_duplicate) {
     BOOST_CHECK_MESSAGE(dup_root != null_hash,
         "LIVE: merkle root over duplicate txs is non-null (BUG #49 removed the "
         "merkle-layer CVE check; the guard lives on the connect path)");
+}
+
+/**
+ * CVE-2012-2459 — THE TWIN, and the predicate that must catch it (audit CON-9).
+ *
+ * Both merkle builders pair an odd trailing hash with ITSELF
+ * (i2 = min(i+1, levelSize-1)). So a block B with transactions [a,b,c] and a
+ * block M with [a,b,c,c] have the SAME merkle root — and, since the header is
+ * identical, the SAME block hash. VerifyMerkleRoot therefore PASSES the twin;
+ * only CheckNoDuplicateTransactions rejects it. That is the trap: a persist
+ * gated on the merkle root alone stores the twin under the honest block's hash.
+ *
+ * This case pins (1) that the twin exists in THIS codebase (same root, same hash),
+ * (2) that the merkle check alone lets it through, and (3) that the duplicate-txid
+ * check — the one the Phase 2.75 pre-persist choke point in ProcessNewBlock relies
+ * on — rejects it. Mutation control: make CheckNoDuplicateTransactions return true
+ * and (3) REDDENS; make BuildMerkleRoot pad with a NULL hash instead of self-pairing
+ * and (1) REDDENS (which would itself be a consensus change — and is why the fix is
+ * a pre-persist content check, not a merkle-rule change).
+ */
+BOOST_AUTO_TEST_CASE(cve_2012_2459_twin_block_same_hash_caught_only_by_dup_check) {
+    CBlockValidator validator;
+    std::string err;
+
+    // Honest block B: coinbase-shaped tx0 + two distinct input-less txs (odd count).
+    std::vector<CTransactionRef> honest_txs{
+        MakeCoinbaseLikeTx(0x11), MakeInputlessTx(0x22), MakeInputlessTx(0x33)};
+    CBlock B = MakeBlockFromTxs(honest_txs);
+    B.hashMerkleRoot = validator.BuildMerkleRoot(honest_txs);
+
+    // Twin M: same header, last transaction duplicated (the CVE-2012-2459 shape).
+    std::vector<CTransactionRef> twin_txs{
+        honest_txs[0], honest_txs[1], honest_txs[2], honest_txs[2]};
+    CBlock M = MakeBlockFromTxs(twin_txs);
+    M.hashMerkleRoot = B.hashMerkleRoot;          // identical header ...
+    M.hashPrevBlock  = B.hashPrevBlock;
+    M.nTime = B.nTime; M.nBits = B.nBits; M.nNonce = B.nNonce; M.nVersion = B.nVersion;
+
+    // (1) The twin exists here: same root over the duplicated list, same block hash.
+    BOOST_REQUIRE_MESSAGE(validator.BuildMerkleRoot(twin_txs) == B.hashMerkleRoot,
+        "the merkle builder must self-pair the odd trailing hash, giving the twin the "
+        "same root — if this fails the CVE shape does not exist in this codebase");
+    BOOST_CHECK_MESSAGE(M.GetHash() == B.GetHash(),
+        "the twin must share the honest block's hash (header identical)");
+
+    // Round-trip both through the real deserializer, as ProcessNewBlock does.
+    std::vector<CTransactionRef> b_txs, m_txs;
+    BOOST_REQUIRE(validator.DeserializeBlockTransactions(B, b_txs, err));
+    BOOST_REQUIRE(validator.DeserializeBlockTransactions(M, m_txs, err));
+    BOOST_REQUIRE_EQUAL(b_txs.size(), 3u);
+    BOOST_REQUIRE_EQUAL(m_txs.size(), 4u);
+
+    // (2) The merkle check alone is NOT sufficient: it passes BOTH.
+    BOOST_CHECK_MESSAGE(validator.VerifyMerkleRoot(B, b_txs, err), "honest block passes merkle");
+    BOOST_CHECK_MESSAGE(validator.VerifyMerkleRoot(M, m_txs, err),
+        "the TWIN passes the merkle check too — this is the trap the choke point must not rely on");
+
+    // (3) The duplicate-txid check is what separates them.
+    BOOST_CHECK_MESSAGE(validator.CheckNoDuplicateTransactions(b_txs, err),
+        "honest block has no duplicate txids (positive control)");
+    BOOST_CHECK_MESSAGE(!validator.CheckNoDuplicateTransactions(m_txs, err),
+        "the twin MUST be rejected by CheckNoDuplicateTransactions — this is the load-bearing "
+        "predicate of the pre-persist choke point");
 }
 
 /**

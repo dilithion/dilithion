@@ -106,7 +106,7 @@ curl -s --user rpc:rpc -H 'X-Dilithion-RPC: 1' -H 'content-type:application/json
 
 ## verifytxoutproof
 
-Decodes a `gettxoutproof` blob and returns the witnessed txids plus reconstructed merkle root.
+Decodes a `gettxoutproof` blob, **refuses it unless the proof's own block is on the active chain**, checks the reconstructed merkle root against that block's header, and returns the witnessed txids.
 
 ### Param
 
@@ -116,22 +116,48 @@ Decodes a `gettxoutproof` blob and returns the witnessed txids plus reconstructe
 
 ### Response
 
+A valid proof on an active-chain block:
+
 ```json
 {
-  "merkleroot": "<reconstructed-root-hex>",
-  "blockhash":  "<block-hex-from-proof>",
-  "txids":      ["<txid>", ...]
+  "merkleroot":      "<reconstructed-root-hex, equal to the block header's>",
+  "blockhash":       "<block-hex-from-proof>",
+  "in_active_chain": true,
+  "confirmations":   <tip-height - block-height + 1>,
+  "txids":           ["<txid>", ...]
 }
 ```
 
-### Caller-side verification
+A proof whose partial merkle tree does NOT reproduce the block header's merkle root (tampered txid, tampered sibling hash, a hand-built proof naming a real block):
 
-`verifytxoutproof` does NOT confirm that the reconstructed merkle root matches any block on the active chain -- it returns the root for the caller to compare. Standard SPV pattern:
+```json
+[]
+```
 
-1. Call `verifytxoutproof` to get the reconstructed root.
-2. Independently fetch the block at `blockhash` (e.g. via `getblockheader`).
-3. Compare `merkleroot` from (1) against the block header's merkle root.
-4. The proof is valid iff the roots match AND the witnessed txids are non-empty.
+This is Bitcoin Core's behaviour: Core's `verifytxoutproof` returns an empty array for a proof that does not match its block.
+
+### Errors
+
+- `Block not found in chain` — the block the proof names is unknown to this node, or is not on the active chain (an abandoned branch after a reorg). Bitcoin Core raises the same error for the same cases.
+- Malformed proofs (bad hex, truncated, oversize `nTransactions`, unconsumed hashes, duplicated interior hashes) raise their own parse errors first.
+
+**Order (differs from Core):** Core compares the root first (against the header carried inside its proof) and returns `[]` before any block lookup. Dilithion's proof carries only the block hash, so the root can only be checked against the node's own copy of that block's header: the block lookup and active-chain check come first, the root comparison second. A proof that is both off-chain and root-invalid therefore gets the error here and `[]` in Core; both reject it.
+
+**Legacy index records:** a block-index record written before the header merkle root entered the stored format (2025-11-26) loads with a zero root. When the node's copy of the root is zero, the handler compares against the root in the block body read from the chain database instead; if the body cannot be read the result is `[]` (never an accept). Neither live chain has such a record (both start after that date); this is defensive.
+
+**Behaviour changes (v4.6.0, D-DIL-2026-09-19-1):**
+1. A proof whose block is unknown or not on the active chain is now REJECTED with `Block not found in chain`. Before, the txids were returned and the active-chain check was left to the caller.
+2. A proof whose partial merkle tree does not reproduce its block's merkle root now returns `[]`. Before, it got a normal response and the caller had to compare `merkleroot` against the block header.
+
+`gettxoutproof` is unchanged and, like Core's, will still BUILD a proof against an abandoned block (via txindex, or with an explicit `blockhash`); `verifytxoutproof` rejects that proof.
+
+### What the verdict covers
+
+The active-chain check is keyed to **the block named in the proof**, not to any txid. After a reorg the same transaction can sit in both an abandoned block A and the active block B; a proof naming A is refused even though `getrawtransaction <txid> true` reports `in_active_chain: true` (it resolves the txid to B). For a proof witnessing several txids, the one verdict covers every txid in `txids`, because all of them are witnessed against that one block.
+
+### Caller-side use
+
+The node does the whole check. A non-empty `txids` in an object response means every listed txid is included in a block that is on the active chain, as of the moment the call answered (`confirmations` says how deep). `[]` or an error means the proof proves nothing. Use the returned `txids`; do not substitute a per-txid check (`getrawtransaction <txid> true`), which answers for whichever block the txid resolves to, and after a reorg that need not be the block the proof names.
 
 ### Example
 
@@ -296,6 +322,6 @@ LOW. All read-only or blocking-only; no consensus, no P2P, no storage schema cha
 | `waitfornewblock`      | `src/rpc/blockchain.cpp` v28.0 |
 | `waitforblock`         | `src/rpc/blockchain.cpp` v28.0 |
 | `waitforblockheight`   | `src/rpc/blockchain.cpp` v28.0 |
-| `gettxoutproof`        | `src/rpc/rawtransaction.cpp` v28.0 |
-| `verifytxoutproof`     | `src/rpc/rawtransaction.cpp` v28.0 |
+| `gettxoutproof`        | `src/rpc/rawtransaction.cpp` v28.0 (now `src/rpc/txoutproof.cpp` on master `0e9018e8`, read 2026-09-18) |
+| `verifytxoutproof`     | `src/rpc/rawtransaction.cpp` v28.0 (now `src/rpc/txoutproof.cpp` on master `0e9018e8`, read 2026-09-18; active-chain refusal and merkle-root check match Core since D-DIL-2026-09-19-1; check order differs — see "Order" above) |
 | `testmempoolaccept`    | `src/rpc/mempool.cpp` v28.0 |

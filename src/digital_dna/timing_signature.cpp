@@ -13,9 +13,13 @@ namespace digital_dna {
 TimingSignatureCollector::TimingSignatureCollector(const TimingConfig& config)
     : config_(config) {}
 
+static_assert(TimingSignatureCollector::PHASE_VDF_SQUARING == vdf::PHASE_SQUARING &&
+        TimingSignatureCollector::PHASE_VDF_PROOF == vdf::PHASE_PROOF,
+    "timing phase markers must match the VDF prover's");
+
 TimingSignature TimingSignatureCollector::collect(const std::array<uint8_t, 32>& challenge) {
-    collecting_ = true;
-    progress_ = 0.0;
+    collecting_.store(true);
+    progress_.store(0.0);
 
     TimingSignature sig;
     sig.total_iterations = config_.total_iterations;
@@ -23,6 +27,8 @@ TimingSignature TimingSignatureCollector::collect(const std::array<uint8_t, 32>&
     // Reserve space for checkpoints
     uint64_t checkpoint_count = config_.total_iterations / config_.checkpoint_interval;
     sig.checkpoints.reserve(checkpoint_count);
+
+    phase_.store(PHASE_CHECKPOINTS);
 
     // Start timing
     auto start = std::chrono::high_resolution_clock::now();
@@ -47,14 +53,27 @@ TimingSignature TimingSignatureCollector::collect(const std::array<uint8_t, 32>&
             cp.elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
                 now - bench_start).count();
             sig.checkpoints.push_back(cp);
-            progress_ = 0.5 * static_cast<double>(done + chunk) / bench_total;
+            progress_.store(0.5 * static_cast<double>(done + chunk) / bench_total);
+            if (cancel_.load()) {
+                collecting_.store(false);
+                return sig;  // cancelled: partial, caller discards it
+            }
         }
     }
 
     // Phase 2: Real VDF computation for output + proof (sequential, non-parallelizable)
     vdf::VDFConfig vdf_cfg;
     vdf_cfg.target_iterations = config_.total_iterations;
-    vdf::VDFResult result = vdf::compute(challenge, config_.total_iterations, vdf_cfg, nullptr);
+    // Cancellable prover: a stop request interrupts the squaring loop and the proof
+    // generation within a few tens of milliseconds (the plain vdf::compute() cannot
+    // be interrupted and takes ~10 s for the default 1M iterations). Identical
+    // output to vdf::compute() when not cancelled.
+    vdf::VDFResult result =
+        vdf::compute_cancellable(challenge, config_.total_iterations, vdf_cfg, &cancel_, &phase_);
+    if (result.proof.empty() && cancel_.load()) {
+        collecting_.store(false);
+        return sig;  // cancelled: partial, caller discards it
+    }
 
     // Store VDF output and proof (witnesses can verify this)
     sig.vdf_output = result.output;
@@ -68,8 +87,8 @@ TimingSignature TimingSignatureCollector::collect(const std::array<uint8_t, 32>&
     // Compute derived metrics
     compute_derived_metrics(sig);
 
-    collecting_ = false;
-    progress_ = 1.0;
+    collecting_.store(false);
+    progress_.store(1.0);
 
     return sig;
 }

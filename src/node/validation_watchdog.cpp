@@ -3,11 +3,23 @@
 
 #include <node/validation_watchdog.h>
 
+#include <cstring>
 #include <iostream>
 #include <chrono>
 #include <ctime>
 #include <iomanip>
 #include <sstream>
+#include <mutex>
+
+namespace {
+// Rebuild the first 16 bytes of a hash from the two stored words (the rest zero: enough for
+// logging / identification). memcpy, never a uint64_t* cast (alignment; UBSan), same bytes.
+void RebuildHash(uint256& hash, uint64_t lo, uint64_t hi) {
+    std::memset(hash.begin(), 0, 32);
+    std::memcpy(hash.begin(), &lo, sizeof(lo));
+    std::memcpy(hash.begin() + 8, &hi, sizeof(hi));
+}
+}  // namespace
 
 CValidationWatchdog::CValidationWatchdog() = default;
 
@@ -35,7 +47,11 @@ void CValidationWatchdog::Stop() {
         return;  // Already stopped
     }
 
-    m_shutdown.store(true);
+    {
+        std::lock_guard<std::mutex> lock(m_wait_mutex);
+        m_shutdown.store(true);
+    }
+    m_wait_cv.notify_all();
     m_running.store(false);
 
     if (m_thread.joinable()) {
@@ -54,9 +70,13 @@ void CValidationWatchdog::ReportValidationStart(const uint256& hash, int height)
 
     // Store hash as two 64-bit values for atomic access
     // This avoids needing a mutex for the common path
-    const uint64_t* hash_data = reinterpret_cast<const uint64_t*>(hash.begin());
-    m_current_hash_low.store(hash_data[0]);
-    m_current_hash_high.store(hash_data[1]);
+    // memcpy, not a uint64_t* cast: uint256's bytes carry no 8-byte alignment guarantee
+    // (UBSan: misaligned load). Native byte order, identical to the old cast.
+    uint64_t hash_lo = 0, hash_hi = 0;
+    std::memcpy(&hash_lo, hash.begin(), sizeof(hash_lo));
+    std::memcpy(&hash_hi, hash.begin() + 8, sizeof(hash_hi));
+    m_current_hash_low.store(hash_lo);
+    m_current_hash_high.store(hash_hi);
 
     // Store height and start time
     m_current_height.store(height);
@@ -96,21 +116,19 @@ bool CValidationWatchdog::GetCurrentValidation(uint256& hash, int& height, int64
     height = m_current_height.load();
 
     // Reconstruct hash from two 64-bit values
-    uint64_t* hash_data = reinterpret_cast<uint64_t*>(hash.begin());
-    hash_data[0] = m_current_hash_low.load();
-    hash_data[1] = m_current_hash_high.load();
-    // Note: uint256 is 32 bytes = 4 uint64_t, but we only store first 2
-    // This is enough for logging/identification purposes
-    hash_data[2] = 0;
-    hash_data[3] = 0;
+    RebuildHash(hash, m_current_hash_low.load(), m_current_hash_high.load());
 
     return true;
 }
 
 void CValidationWatchdog::WatchdogThread() {
     while (!m_shutdown.load()) {
-        // Sleep for check interval
-        std::this_thread::sleep_for(std::chrono::milliseconds(CHECK_INTERVAL_MS));
+        // Wait for the check interval, or until Stop() wakes us
+        {
+            std::unique_lock<std::mutex> lock(m_wait_mutex);
+            m_wait_cv.wait_for(lock, std::chrono::milliseconds(CHECK_INTERVAL_MS),
+                               [this] { return m_shutdown.load(); });
+        }
 
         if (m_shutdown.load()) {
             break;
@@ -135,11 +153,7 @@ void CValidationWatchdog::WatchdogThread() {
 
             // Reconstruct hash for logging
             uint256 hash;
-            uint64_t* hash_data = reinterpret_cast<uint64_t*>(hash.begin());
-            hash_data[0] = m_current_hash_low.load();
-            hash_data[1] = m_current_hash_high.load();
-            hash_data[2] = 0;
-            hash_data[3] = 0;
+            RebuildHash(hash, m_current_hash_low.load(), m_current_hash_high.load());
 
             // Increment timeout counter
             m_timeout_count.fetch_add(1);
@@ -157,7 +171,11 @@ void CValidationWatchdog::WatchdogThread() {
 
             // Don't spam - wait longer before next check for same block
             // The block might eventually complete or the node might need restart
-            std::this_thread::sleep_for(std::chrono::seconds(VALIDATION_TIMEOUT_SECONDS));
+            {
+                std::unique_lock<std::mutex> lock(m_wait_mutex);
+                m_wait_cv.wait_for(lock, std::chrono::seconds(VALIDATION_TIMEOUT_SECONDS),
+                                   [this] { return m_shutdown.load(); });
+            }
         }
     }
 }

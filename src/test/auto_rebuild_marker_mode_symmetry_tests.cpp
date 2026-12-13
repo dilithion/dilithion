@@ -106,11 +106,22 @@ uint256 MakeBlockHash(uint8_t seed) {
 // 3× in a row on the same hash to satisfy "persistent" semantics. We use
 // a height of 1 to avoid any tip-related side effects — RecordUndoFailure
 // just bumps the counter and flips the atomic.
+// ⚠️ DRIVER CHANGED 2026-09-09 (CON-11 class ruling) — and note what did NOT
+// change: this suite's subject. It tests MARKER-MODE SYMMETRY; the undo path
+// was only ever a convenient way to flip the flag.
+//
+// RecordUndoFailure no longer flips it, and that is deliberate: persistent
+// UndoBlock failure is a LOCAL fault (undo data missing or unreadable on this
+// disk), so under CON-11 it now FAILS STOP instead of requesting a rebuild
+// that becomes the datadir-wipe marker. Driving this suite through it would
+// now be asserting the very behaviour the release removes.
+//
+// So it is driven through a J cause instead — DepthRejection, a reorg deeper
+// than the cap, where wipe-and-IBD genuinely IS the remedy and the marker path
+// legitimately survives. Same flag, same marker, same symmetry under test, and
+// the setup no longer smuggles in a contract this release deletes.
 void DriveChainRebuildViaProductionPath(CChainState& cs) {
-    const uint256 failing = MakeBlockHash(0xAB);
-    for (int i = 0; i < 3; ++i) {
-        cs.RecordUndoFailure(failing, 1);
-    }
+    cs.FlagChainRebuild(CChainState::ChainRebuildReason::DepthRejection);
     assert(cs.NeedsChainRebuild() && "test setup: production path failed to flip flag");
 }
 
@@ -145,9 +156,15 @@ void test_marker_written_when_chain_rebuild_flagged() {
     assert(fired && "first invocation with flag set must fire");
     assert(std::filesystem::exists(td.marker()) && "marker file must be on disk");
     const std::string body = ReadMarker(td.marker());
-    assert(body.find("Persistent UndoBlock failure at height") != std::string::npos
-           && "reason must include UndoBlock failure prefix");
-    assert(body.find("hash=") != std::string::npos && "reason must include failing hash");
+    // Reason text follows the driver, which changed with the CON-11 class
+    // ruling (see DriveChainRebuildViaProductionPath). The PROPERTY under test
+    // is unchanged and is the one that matters: the marker carries a
+    // cause-specific reason rather than a generic one, so an operator reading
+    // it knows WHY their datadir is about to be rebuilt.
+    assert(body.find("Reorg depth exceeded MAX_REORG_DEPTH at height") != std::string::npos
+           && "reason must name the specific cause, not a generic rebuild");
+    assert(body.find("wipe-and-IBD required") != std::string::npos
+           && "reason must state the remedy the operator is consenting to");
     assert(running.load() == false && "running flag must be cleared");
 
     std::cout << " OK\n";

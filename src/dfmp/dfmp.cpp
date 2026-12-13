@@ -531,8 +531,14 @@ uint256 CalculateEffectiveTarget(const uint256& baseTarget, int64_t multiplierFP
     //    multiplierFP reaching here is in [FP_SCALE, FP_HEAT_MULTIPLIER_MAX] and never
     //    negative/wrapped, so the floor is a true safety floor.
     //
-    //  - BELOW the gate (saturate=false) — the LIVE rule today, since
-    //    dfmpOverflowFixActivationHeight is 999999999 on all three chains — it is STILL a
+    //  - BELOW the gate (saturate=false) — still the live rule on DIL below its
+    //    activation height. NOTE: this comment used to say
+    //    "dfmpOverflowFixActivationHeight is 999999999 on all three chains". That is
+    //    FALSE as of the v4.6.0 re-pin — DIL and DilV carry finite heights and testnet
+    //    0; read the values in core/chainparams.cpp (not restated here, because a
+    //    restated height went stale on the next re-pin). It is also moot on DilV, where every
+    //    block is a VDF block and CheckProofOfWorkDFMP returns before any heat math.
+    //    Below the gate it is STILL a
     //    WRAP-CATCHER, and load-bearing consensus. The legacy heat exponential overflows
     //    int64 at heat == effectiveFreeThreshold + 60, and this floor is what converts the
     //    resulting negative multiplier into the documented "penalty silently OFF" (1.0x)

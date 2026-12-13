@@ -11,7 +11,9 @@
 
 #include <chrono>
 #include <cstring>
+#include <exception>
 #include <iostream>
+#include <iterator>
 #include <random>
 
 namespace digital_dna {
@@ -190,6 +192,108 @@ void VerificationManager::SendVDFChallenge(const PendingVerification& pv) {
     send_challenge_(pv.peer_id, data);
 }
 
+void VerificationManager::LogRefusal(RefusalReason reason, const std::string& text) {
+    // One line per reason per REFUSAL_LOG_INTERVAL_SEC; the lines in between are counted and reported
+    // on the next line that is written. '\n' not std::endl: no flush per line.
+    std::lock_guard<std::mutex> lock(log_mutex_);
+    const auto now = std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    RefusalLogState& st = refusal_log_[reason];
+    if (st.seen && (now - st.last_emit) < REFUSAL_LOG_INTERVAL_SEC) {
+        ++st.suppressed;
+        return;
+    }
+    std::string line = "[DNA-VERIFY] " + text;
+    if (st.suppressed > 0) {
+        line += " (" + std::to_string(st.suppressed) + " similar refusals suppressed since the last line)";
+    }
+    st.seen = true;
+    st.last_emit = now;
+    st.suppressed = 0;
+    if (refusal_sink_) {
+        refusal_sink_(line);
+    } else {
+        std::cout << line << '\n';
+    }
+}
+
+void VerificationManager::ReleaseChallengeSlot(int peer_id, int64_t taken_at) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = last_challenge_answered_.find(peer_id);
+    if (it != last_challenge_answered_.end() && it->second == taken_at) {
+        last_challenge_answered_.erase(it);
+    }
+    auto drop = [taken_at](std::deque<int64_t>& d) {
+        for (auto r = d.rbegin(); r != d.rend(); ++r) {
+            if (*r == taken_at) {
+                d.erase(std::next(r).base());
+                return;
+            }
+        }
+    };
+    drop(node_challenge_times_);
+    drop(node_burst_times_);
+}
+
+VerificationManager::SlotResult VerificationManager::TryTakeChallengeSlot(int peer_id, int64_t& taken_at) {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    // The clock is read under the lock, so callers that race on it cannot push times out of order
+    // into the deques below (which are pruned from the front on that assumption).
+    const int64_t now = slot_clock_ ? slot_clock_()
+        : std::chrono::duration_cast<std::chrono::seconds>(
+              std::chrono::steady_clock::now().time_since_epoch()).count();
+
+    auto it = last_challenge_answered_.find(peer_id);
+    if (it != last_challenge_answered_.end() &&
+        (now - it->second) < CHALLENGE_ANSWER_WINDOW_SEC) {
+        return SlotResult::PEER_WINDOW;
+    }
+
+    // Node-wide limits, whatever the peer id: forget answers older than each window, then refuse when
+    // a limit is spent. Nothing is recorded on a refusal, so a refused challenge costs no slot.
+    while (!node_challenge_times_.empty() &&
+           (now - node_challenge_times_.front()) >= CHALLENGE_ANSWER_WINDOW_SEC) {
+        node_challenge_times_.pop_front();
+    }
+    while (!node_burst_times_.empty() &&
+           (now - node_burst_times_.front()) >= CHALLENGE_BURST_WINDOW_SEC) {
+        node_burst_times_.pop_front();
+    }
+    if (node_challenge_times_.size() >= node_challenge_budget_) {
+        return SlotResult::NODE_BUDGET;
+    }
+    if (node_burst_times_.size() >= node_challenge_burst_) {
+        return SlotResult::NODE_BURST;
+    }
+
+    // Bound the map. Drop expired entries first; if it is still full, drop the
+    // oldest so a stream of new peer ids cannot grow it without limit.
+    if (it == last_challenge_answered_.end() &&
+        last_challenge_answered_.size() >= max_challenge_peers_) {
+        for (auto e = last_challenge_answered_.begin(); e != last_challenge_answered_.end();) {
+            if ((now - e->second) >= CHALLENGE_ANSWER_WINDOW_SEC) {
+                e = last_challenge_answered_.erase(e);
+            } else {
+                ++e;
+            }
+        }
+        if (last_challenge_answered_.size() >= max_challenge_peers_) {
+            auto oldest = last_challenge_answered_.begin();
+            for (auto e = last_challenge_answered_.begin(); e != last_challenge_answered_.end(); ++e) {
+                if (e->second < oldest->second) oldest = e;
+            }
+            last_challenge_answered_.erase(oldest);
+        }
+    }
+
+    last_challenge_answered_[peer_id] = now;
+    node_challenge_times_.push_back(now);
+    node_burst_times_.push_back(now);
+    taken_at = now;
+    return SlotResult::TAKEN;
+}
+
 // ============================================================================
 // Challenge Received (we are the target)
 // ============================================================================
@@ -197,43 +301,121 @@ void VerificationManager::SendVDFChallenge(const PendingVerification& pv) {
 void VerificationManager::OnChallengeReceived(int peer_id, const std::vector<uint8_t>& data) {
     auto challenge = VerificationChallenge::deserialize(data);
     if (!challenge) {
-        std::cout << "[DNA-VERIFY] Invalid challenge from peer " << peer_id << std::endl;
+        LogRefusal(R_INVALID, "Invalid challenge from peer " + std::to_string(peer_id));
+        return;
+    }
+
+    // A node with no identity of its own has nothing to answer for. my_mik_ is
+    // all zeros until SetMyMIK runs, so without this test a challenge whose
+    // target field is zeros would match a relay-only node and make it compute.
+    // The verifier side tests the same flag (OnNewRegistration, Tick).
+    // has_mik_ and my_mik_ are written under mutex_ by SetMyMIK, so both are read under it:
+    // the identity is copied to a local and the local is used below.
+    std::array<uint8_t, 20> my_mik;
+    uint64_t required_iters;
+    bool have_identity;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        have_identity = has_mik_;
+        my_mik = my_mik_;
+        required_iters = challenge_iters_;
+    }
+    if (!have_identity) {
+        LogRefusal(R_NO_IDENTITY, "No identity of our own, refusing challenge from peer " + std::to_string(peer_id));
         return;
     }
 
     // Verify the challenge is for us
-    if (challenge->target_mik != my_mik_) {
-        std::cout << "[DNA-VERIFY] Challenge not for us, ignoring" << std::endl;
+    if (challenge->target_mik != my_mik) {
+        LogRefusal(R_NOT_FOR_US, "Challenge not for us, ignoring (peer " + std::to_string(peer_id) + ")");
         return;
     }
 
-    // Cap iterations to prevent DoS (max 200K)
-    if (challenge->vdf_iterations > 200000) {
-        std::cout << "[DNA-VERIFY] Challenge iterations too high (" << challenge->vdf_iterations << "), ignoring" << std::endl;
+    // Only the iteration count an honest verifier sends (VDF_CHALLENGE_ITERS). The sender must not
+    // choose the size of the work.
+    if (challenge->vdf_iterations != required_iters) {
+        LogRefusal(R_BAD_ITERS, "Challenge iterations " + std::to_string(challenge->vdf_iterations) +
+                   " is not the required " + std::to_string(required_iters) + ", ignoring (peer " +
+                   std::to_string(peer_id) + ")");
+        return;
+    }
+
+    // One answered challenge per peer per CHALLENGE_ANSWER_WINDOW_SEC, at most NODE_CHALLENGE_BURST per
+    // CHALLENGE_BURST_WINDOW_SEC and at most NODE_CHALLENGE_BUDGET per window for the whole node. The
+    // slot is taken before computing and only after the checks above, so a malformed, misaddressed or
+    // wrong-size challenge does not use up an honest verifier's slot or the budget.
+    int64_t taken_at = 0;
+    switch (TryTakeChallengeSlot(peer_id, taken_at)) {
+    case SlotResult::TAKEN:
+        break;
+    case SlotResult::PEER_WINDOW:
+        LogRefusal(R_PEER_WINDOW, "Challenge refused (peer " + std::to_string(peer_id) +
+                   "): that peer was already answered in this window");
+        return;
+    case SlotResult::NODE_BUDGET:
+        LogRefusal(R_NODE_BUDGET, "Challenge refused (peer " + std::to_string(peer_id) +
+                   "): the node-wide answer budget for this window is spent");
+        return;
+    case SlotResult::NODE_BURST:
+        LogRefusal(R_NODE_BURST, "Challenge refused (peer " + std::to_string(peer_id) +
+                   "): too many answers in the burst window");
         return;
     }
 
     std::cout << "[DNA-VERIFY] Received VDF challenge: " << challenge->vdf_iterations
-              << " iterations from peer " << peer_id << std::endl;
+              << " iterations from peer " << peer_id << '\n';
 
-    // Compute VDF proof
-    vdf::VDFConfig config;
-    config.target_iterations = challenge->vdf_iterations;
+    // Compute VDF proof. The slot is charged for the work, not for the answer: once vdf::compute has
+    // been entered, a throw (or an empty proof) keeps the peer, burst and budget records, so a seed
+    // that makes the work fail cannot get it repeated for free. Only a failure BEFORE the work starts
+    // (the test hook) gives the slot back, since no work was done.
+    vdf::VDFResult result;
+    uint64_t elapsed_us = 0;
+    bool work_started = false;
+    try {
+        std::function<void()> hook;
+        ComputeFn compute_fn;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            hook = before_compute_hook_;
+            compute_fn = compute_fn_;
+        }
+        if (hook) hook();
 
-    auto start = std::chrono::steady_clock::now();
-    vdf::VDFResult result = vdf::compute(challenge->vdf_seed, challenge->vdf_iterations, config);
-    auto end = std::chrono::steady_clock::now();
-    uint64_t elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(end - start).count();
+        vdf::VDFConfig config;
+        config.target_iterations = challenge->vdf_iterations;
+
+        work_started = true;
+        auto start = std::chrono::steady_clock::now();
+        result = compute_fn ? compute_fn(challenge->vdf_seed, challenge->vdf_iterations, config)
+                            : vdf::compute(challenge->vdf_seed, challenge->vdf_iterations, config);
+        auto end = std::chrono::steady_clock::now();
+        elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(end - start).count();
+    } catch (const std::exception& e) {
+        if (!work_started) ReleaseChallengeSlot(peer_id, taken_at);
+        LogRefusal(work_started ? R_WORK_THREW : R_PREWORK_THREW,
+                   std::string("VDF computation threw (") + e.what() + "), peer " + std::to_string(peer_id) +
+                   (work_started ? ": work was done, slot kept" : ": no work was done, slot released"));
+        return;
+    } catch (...) {
+        if (!work_started) ReleaseChallengeSlot(peer_id, taken_at);
+        LogRefusal(work_started ? R_WORK_THREW_UNKNOWN : R_PREWORK_THREW_UNKNOWN,
+                   std::string("VDF computation threw, peer ") + std::to_string(peer_id) +
+                   (work_started ? ": work was done, slot kept" : ": no work was done, slot released"));
+        return;
+    }
 
     if (result.proof.empty()) {
-        std::cout << "[DNA-VERIFY] VDF computation failed!" << std::endl;
+        // The work was done, so the slot stays charged.
+        LogRefusal(R_EMPTY_PROOF, "VDF computation produced no proof (peer " + std::to_string(peer_id) +
+                   "), slot kept");
         return;
     }
 
     // Build response
     VerificationResponse response;
     response.nonce = challenge->nonce;
-    response.target_mik = my_mik_;
+    response.target_mik = my_mik;
     response.vdf_output = result.output;
     response.vdf_proof = result.proof;
     response.vdf_elapsed_us = elapsed_us;

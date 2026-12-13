@@ -61,7 +61,7 @@ bool CCooldownTracker::IsInCooldown(const Address& addr, int height, int64_t cur
     //
     // This subsumes the V1/V2 stall exemption tiers, the time-based expiry,
     // and the post-stabilization branching at chain.cpp:1339-1500. See
-    // .claude/contracts/v4_2_time_decay_cooldown_spec.md.
+    // the v4.2 time-decay cooldown spec (internal).
     //
     // CheckConsecutiveMiner and CheckMIKWindowCap remain ACTIVE alongside
     // this path — they enforce orthogonal invariants (no same MIK twice in a
@@ -524,8 +524,8 @@ int CCooldownTracker::GetLifetimeMinerCountAtHeight(int atHeight) const
     // 2026-05-02 because of this. The HIGH-2 audit's test only covered
     // the increment direction (count doesn't go up); the failing
     // direction (count goes down as window slides) was untested. See
-    // v4_1_lifetime_validator_bug.md for the post-mortem and
-    // feedback_storage_of_record_invariant.md for the project rule
+    // the v4.1 lifetime-validator bug post-mortem (internal), and
+    // the project's storage-of-record invariant rule, which was
     // derived from this incident.
     std::lock_guard<std::mutex> lock(m_mutex);
     int count = 0;

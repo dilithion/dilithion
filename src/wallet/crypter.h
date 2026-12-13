@@ -380,6 +380,31 @@ void DeriveEncryptionKey(const std::vector<uint8_t>& masterKey,
                         std::vector<uint8_t>& derivedKey);
 
 /**
+ * E-18: HKDF-Expand (RFC 5869) using SHA3-256 as the PRF, single block.
+ *
+ * Computes OKM = HMAC-SHA3-256(prk, info || 0x01), which is exactly 32 bytes.
+ * REQUIRES okmLen == 32 and fails loudly (returns false, writes nothing) on any
+ * other length — a >32 request would otherwise leave `okm` uninitialised, and a
+ * <32 request would overrun the buffer (HMAC always writes 32 bytes).
+ *
+ * Exposed (rather than file-local) so the guard can be unit- and mutation-tested
+ * directly; safe to expose precisely because it now hard-fails on misuse instead
+ * of silently producing bad key material. The 32-byte path is byte-identical to
+ * the historic single-block computation, so all existing derived keys are stable.
+ *
+ * @param prk     Pseudo-random key (master key material)
+ * @param prkLen  Length of prk in bytes
+ * @param info    Domain-separation context string
+ * @param infoLen Length of info in bytes
+ * @param okm     Output buffer; exactly 32 bytes are written on success
+ * @param okmLen  Requested output length; MUST be 32
+ * @return true and writes 32 bytes on success; false and writes nothing if okmLen != 32
+ */
+bool HKDF_Expand_SHA3_256(const uint8_t* prk, size_t prkLen,
+                          const char* info, size_t infoLen,
+                          uint8_t* okm, size_t okmLen);
+
+/**
  * Generate cryptographically secure random bytes
  *
  * Platform-specific implementation:

@@ -8,8 +8,8 @@
 // C++ idiom Dilithion-native (std::mutex, std::map, std::mt19937_64, SHA-3,
 // manual stream ops). Implements the FROZEN IAddressManager interface.
 //
-// Architecture document: .claude/contracts/bitcoin_core_port_architecture.md
-// Phase 1 plan: .claude/contracts/port_phase_1_implementation_plan.md
+// Architecture document: the Bitcoin Core port architecture (internal)
+// Phase 1 plan: the port's Phase 1 implementation plan (internal)
 //
 // Design goals (from upstream):
 //  * Keep address tables in-memory; asynchronously dump to peers.dat

@@ -967,4 +967,95 @@ BOOST_AUTO_TEST_CASE(testaccept_helper_reject_wording_matches_documented_prefix)
     BOOST_CHECK_EQUAL(expected_rpc, "Failed to add to mempool: Already in mempool");
 }
 
+// ============================================================================
+// L5 R3-4: the relay handler's pre-check predicate IS AddTx's conflict predicate
+// ============================================================================
+//
+// net.cpp refuses a relayed tx before scripts when ANY input satisfies
+// mempool->IsSpent(prevout) (Bitcoin Core v28 PreChecks order, LF-7). That is only
+// sound if IsSpent never refuses what AddTx would admit, and never admits what
+// AddTx would refuse. Both read mapSpentOutpoints under the same lock
+// (mempool.cpp:1038 vs ValidateLocked :481-487); this test pins the equality over
+// a mixed set of outpoints, multi-input txs (conflict on a LATER input), and after
+// the erase writers (RemoveTx, Clear).
+namespace {
+// A tx spending exactly `ins`, with a unique output script per `tag` (unique txid).
+CTransactionRef MakeSpendOf(const std::vector<COutPoint>& ins, uint8_t tag) {
+    CTransaction tx;
+    tx.nVersion = 1;
+    tx.nLockTime = 0;
+    for (const auto& in : ins) {
+        std::vector<uint8_t> sig{tag, 0xAA, 0xBB};
+        tx.vin.push_back(CTxIn(in, sig));
+    }
+    std::vector<uint8_t> spk{0x76, 0xa9, 0x14, tag, 0x5E};
+    tx.vout.push_back(CTxOut(1000, spk));
+    return MakeTransactionRef(tx);
+}
+COutPoint Op(uint8_t seed, uint32_t n) {
+    uint256 h;
+    std::memset(h.data, seed, 32);
+    return COutPoint(h, n);
+}
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(mempool_isspent_is_addtx_conflict_predicate) {
+    CTxMemPool mempool;
+    const int64_t now = std::time(nullptr);
+
+    // Seed: tx1 spends A0; tx2 spends B0 and B1 (two inputs); tx3 spends C0.
+    const COutPoint A0 = Op(0x71, 0), A1 = Op(0x71, 1), B0 = Op(0x72, 0), B1 = Op(0x72, 1),
+                    B2 = Op(0x72, 2), C0 = Op(0x73, 0), D0 = Op(0x74, 0);
+    auto tx1 = MakeSpendOf({A0}, 1);
+    auto tx2 = MakeSpendOf({B0, B1}, 2);
+    auto tx3 = MakeSpendOf({C0}, 3);
+    for (const auto& t : {tx1, tx2, tx3}) BOOST_REQUIRE(mempool.AddTx(t, 100, now, 1, nullptr, true));
+
+    // Does a tx spending `ins` get refused by AddTx as a conflict? Probes then removes
+    // an admitted probe so the set under test is unchanged. Returns the verdict and
+    // checks the IsSpent disjunction was computed BEFORE the AddTx call.
+    uint8_t tag = 100;
+    auto check = [&](const std::vector<COutPoint>& ins, const char* what) {
+        bool any_spent = false;
+        for (const auto& in : ins) any_spent = any_spent || mempool.IsSpent(in);
+        auto probe = MakeSpendOf(ins, tag++);
+        std::string err;
+        const bool admitted = mempool.AddTx(probe, 100, now, 1, &err, true);
+        BOOST_CHECK_MESSAGE(any_spent == !admitted, std::string("IsSpent disjunction != AddTx refusal for ") + what + " err=" + err);
+        if (!admitted) {
+            BOOST_CHECK_MESSAGE(err.find("double-spend") != std::string::npos,
+                                std::string("refusal is not the conflict refusal for ") + what + ": " + err);
+        } else {
+            BOOST_REQUIRE(mempool.RemoveTx(probe->GetHash()));
+        }
+    };
+
+    // Each single outpoint, spent and unspent.
+    for (const auto& op : {A0, B0, B1, C0}) {
+        BOOST_CHECK(mempool.IsSpent(op));
+        check({op}, "spent single");
+    }
+    for (const auto& op : {A1, B2, D0}) {
+        BOOST_CHECK(!mempool.IsSpent(op));
+        check({op}, "unspent single");
+    }
+    // Conflict only on a LATER input (a first-input-only loop admits these).
+    check({A1, B1}, "unspent then spent");
+    check({D0, A1, C0}, "unspent, unspent, spent");
+    check({A1, B2, D0}, "all unspent multi-input");
+
+    // The erase writers: RemoveTx frees BOTH of tx2's outpoints; Clear frees all.
+    BOOST_REQUIRE(mempool.RemoveTx(tx2->GetHash()));
+    BOOST_CHECK(!mempool.IsSpent(B0));
+    BOOST_CHECK(!mempool.IsSpent(B1));
+    BOOST_CHECK(mempool.IsSpent(A0));
+    check({B0}, "after RemoveTx: freed outpoint");
+    check({A0}, "after RemoveTx: still-spent outpoint");
+    mempool.Clear();
+    for (const auto& op : {A0, B0, B1, C0}) {
+        BOOST_CHECK(!mempool.IsSpent(op));
+        check({op}, "after Clear");
+    }
+}
+
 BOOST_AUTO_TEST_SUITE_END()

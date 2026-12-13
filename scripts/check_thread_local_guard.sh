@@ -81,6 +81,7 @@ src/consensus/chain.cpp:std::atomic<uint64_t>*
 src/consensus/chain.cpp:const char*
 src/consensus/chain.cpp:bool
 src/digital_dna/verification_manager.cpp:std::mt19937_64
+src/net/peer_download_clock.h:int
 EOF
 )"
 

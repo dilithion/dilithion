@@ -277,9 +277,26 @@ void CLogger::WriteToFile(const std::string& message) {
 
     RotateLogIfNeeded();
 
-    *m_logFile << message << std::endl;
+    // OPS-5: 120 of 316 LogPrint* call sites already end their format string in
+    // '\n'; std::endl below then adds a second, emitting a blank line after
+    // ~24% of all records. Strip one trailing newline so both styles of call
+    // site (with or without a trailing '\n') produce exactly one line.
+    std::string line = message;
+    if (!line.empty() && line.back() == '\n') {
+        line.pop_back();
+    }
+    *m_logFile << line << std::endl;
     m_logFile->flush();
-    m_currentLogSize += message.size() + 1;  // +1 for newline
+    // Count exactly what was written: the (newline-stripped) line plus the one
+    // end-of-line std::endl added. The text-mode stream writes CRLF on Windows.
+    // message.size() + 1 over-counted every newline-terminated record by a byte
+    // on Linux (rotation fired early) and under-counted unterminated ones on Windows.
+#ifdef _WIN32
+    constexpr size_t kEolBytes = 2;
+#else
+    constexpr size_t kEolBytes = 1;
+#endif
+    m_currentLogSize += line.size() + kEolBytes;
 }
 
 void CLogger::WriteToConsole(LogLevel level, const std::string& message) {

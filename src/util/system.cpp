@@ -5,6 +5,9 @@
 #include <core/chainparams.h>
 #include <iostream>
 #include <cstdlib>
+#include <cstdio>
+#include <exception>
+#include <new>
 #include <sys/stat.h>
 
 #ifdef _WIN32
@@ -360,4 +363,30 @@ bool AtomicCreateFile(const std::string& file_path) {
     close(fd);
     return true;
 #endif
+}
+
+namespace {
+
+// Port of Bitcoin Core's new_handler_terminate (src/init.cpp). Core:
+//   std::set_new_handler(std::terminate);
+//   LogPrintf("Error: Out of memory. Terminating.\n");
+//   std::terminate();
+// The handler is first replaced with std::terminate, so an allocation failure
+// inside the handler itself ends the process directly instead of recursing.
+// The message goes to stderr (no allocation, no lock) rather than through the
+// logger: see InstallNewHandlerTerminate in system.h.
+void NewHandlerTerminate()
+{
+    std::set_new_handler(std::terminate);
+    static const char kMsg[] = "Error: Out of memory. Terminating.\n";
+    std::fputs(kMsg, stderr);
+    std::fflush(stderr);
+    std::terminate();
+}
+
+} // namespace
+
+void InstallNewHandlerTerminate()
+{
+    std::set_new_handler(NewHandlerTerminate);
 }

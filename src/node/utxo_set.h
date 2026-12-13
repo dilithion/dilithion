@@ -49,6 +49,7 @@ struct UndoIntegrityFailure {
     uint256 blockHash;
     std::string cause;  // "missing" | "checksum_mismatch" | "size_invalid" | "io_error" | "io_corruption" | "db_not_open" | "block_index_missing"
     bool transient = false;  // true => recoverable IsIOError storage blip (do NOT brick); false => hard-fail
+    bool notFound = false;   // true => the walk's own read of the record key returned a clean "not found" status (set on every non-ok status, false otherwise)
 };
 
 /**
@@ -77,7 +78,7 @@ void ClassifyUndoFetchStatus(const leveldb::Status& st, UndoIntegrityFailure& fa
  * tests drive the full ChainstateIntegrityMonitor retry/tolerate/confirm
  * routing through a synthetic persistent-Corruption or transient-IOError fault.
  *
- * COMPILED OUT OF PRODUCTION (extreview PR #120 HIGH, unanimous 3/3 providers).
+ * COMPILED OUT OF PRODUCTION (external review, unanimous review).
  * The whole symbol — declaration, definition, and the FetchAndVerifyUndo call
  * site — lives inside `#ifdef DILITHION_ENABLE_FAULT_INJECTION`. That macro is
  * defined ONLY for the dedicated test object built by the Makefile's
@@ -93,6 +94,36 @@ void ClassifyUndoFetchStatus(const leveldb::Status& st, UndoIntegrityFailure& fa
  */
 #ifdef DILITHION_ENABLE_FAULT_INJECTION
 extern std::function<leveldb::Status()> g_undo_fetch_fault_injector;
+
+/**
+ * CON-21(a) — TEST-ONLY injector for a POST-COMMIT flush failure.
+ *
+ * Same construction, same guard, same production-exclusion as the undo injector
+ * above: declaration, definition and every consult site all live inside
+ * DILITHION_ENABLE_FAULT_INJECTION, so a shipped binary contains no symbol and
+ * no reachable path. Consulted at ApplyBlock step 8, at BOTH of UndoBlock's
+ * post-commit flushes (main path and the BUG #271 coinbase-only reconstruction
+ * path — the undo-side mirror of CON-21(a)), and in Close() (to suppress the
+ * stats write-back that would otherwise mask part (1)).
+ *
+ * WHY A SEAM IS UNAVOIDABLE HERE. ApplyBlock's step-7 commit and step-8 Flush()
+ * write through the SAME open leveldb::DB handle. Filesystem permissions are
+ * checked at OPEN time, not per write, so an environmental fault (read-only dir,
+ * ACL) either affects neither write or would have failed the commit first — and
+ * a failed commit destroys the precondition under test, which is precisely
+ * "commit SUCCEEDED, flush FAILED". There is no external way to land a fault
+ * between two writes to one handle.
+ *
+ * WHAT IT MEASURES, and it is both halves of CON-21(a) at once:
+ *   - part (2): ApplyBlock must return TRUE when Flush() fails after the commit.
+ *   - part (1): stats must STILL be durable in that same world, because they
+ *     were folded into the step-7 batch rather than left to Flush().
+ * Part (1) is NOT observable in the healthy path — Flush() writes the stats key
+ * unconditionally, so it masks the fold. One fault, or neither part is measured.
+ *
+ * Returning ok() means "no injected fault — perform the real flush".
+ */
+extern std::function<leveldb::Status()> g_flush_fault_injector;
 #endif
 
 /**
@@ -146,6 +177,17 @@ private:
     mutable std::recursive_mutex cs_utxo;
     std::string datadir;
 
+    // RPCH PR-1: the identity of the committed view. Both are written under
+    // cs_utxo; the generation is atomic so that a reader which must not queue
+    // behind a long pass over the set can still read it. The
+    // generation rises at every commit point that changes the set (ApplyBlock,
+    // UndoBlock, Clear, Open) and the height is the height of the view after
+    // that commit. A reader that sees the same generation before and after a
+    // pass over the set saw one unchanged view (a block applied then undone
+    // still moves the generation).
+    std::atomic<uint64_t> m_viewGeneration{0};
+    int m_viewHeight{0};
+
     // TX-004 FIX: Proper LRU cache implementation
     // Memory cache for frequently accessed UTXOs with LRU eviction policy
     // Using list for LRU ordering (front = most recently used, back = least recently used)
@@ -175,6 +217,11 @@ private:
     // Internal cache management
     void UpdateCache(const COutPoint& outpoint, const CUTXOEntry& entry) const;
     void RemoveFromCache(const COutPoint& outpoint) const;
+    // Cache step I-2: drops from the read cache the outpoint whose serialised
+    // key equals `undoKey` (a 37-byte key starting with 'u'); any other key is
+    // ignored. Called where a block's undo record is written or deleted, so a
+    // cached answer never outlives the database value at that key.
+    void DropCachedLookupAtKey(const std::string& undoKey) const;
     bool GetFromCache(const COutPoint& outpoint, CUTXOEntry& entry) const;
 
 public:
@@ -201,10 +248,46 @@ public:
     bool IsOpen() const;
 
     /**
+     * Outcome of a UTXO lookup.
+     *
+     * GetUTXO's boolean return conflates FOUR conditions, only one of which is
+     * a statement about the caller's data:
+     *   - the database is not open                       -> UNAVAILABLE
+     *   - LevelDB returned a non-NotFound error (IO/corruption) -> UNAVAILABLE
+     *   - the stored value failed to deserialize (corruption)   -> UNAVAILABLE,
+     *     except at a key in the "undo_" range                  -> NOT_FOUND
+     *     (a damaged value there therefore reads NOT_FOUND; LookupUTXO logs
+     *     one shorter than its first four bytes require as damage)
+     *   - the coin genuinely is not in the set           -> NOT_FOUND
+     *
+     * The connect-path validator brands a block BLOCK_FAILED_VALID on a failed
+     * lookup. Doing that for the UNAVAILABLE cases permanently exiles valid
+     * blocks on a corrupted/unopened chainstate and defeats the BUG #277
+     * recovery path, which deliberately does NOT brand blocks when the UTXO
+     * layer misbehaves. This tri-state lets the caller tell the two apart.
+     */
+    enum class LookupResult {
+        FOUND,        // coin present and returned in `entry`
+        NOT_FOUND,    // no coin under this key (absent, or a key in the "undo_" range whose value does not parse)
+        UNAVAILABLE   // this node cannot answer: db closed / IO error / corrupt record
+    };
+
+    /**
+     * Lookup a UTXO by outpoint, reporting WHY a lookup failed.
+     * @param outpoint The transaction output point to lookup
+     * @param entry Reference to store the UTXO entry if found
+     * @return FOUND / NOT_FOUND / UNAVAILABLE (see LookupResult)
+     */
+    LookupResult LookupUTXO(const COutPoint& outpoint, CUTXOEntry& entry) const;
+
+    /**
      * Lookup a UTXO by outpoint
      * @param outpoint The transaction output point to lookup
      * @param entry Reference to store the UTXO entry if found
      * @return true if UTXO exists and is unspent
+     *
+     * Thin wrapper over LookupUTXO (== FOUND). Every pre-existing caller keeps
+     * its exact behaviour; only the connect-path validator needs the tri-state.
      */
     bool GetUTXO(const COutPoint& outpoint, CUTXOEntry& entry) const;
 
@@ -361,6 +444,20 @@ public:
         const std::atomic<bool>* abortFlag = nullptr);
 
     /**
+     * A walk found no record at block H (height h, hash hashH): decide whether
+     * the gap is accounted for. True iff a block above h in chainAbove (nearest
+     * first) has a record that verifies (ReadUndoBlock) and lists H's record
+     * key. Writes one line on acceptance. readsSinceCheck is the walk's own
+     * read counter; abortFlag is checked at its 10-read interval and sets
+     * `aborted`. Reads no activation height; changes nothing.
+     */
+    bool IsRecordGapAccountedFor(int h, const uint256& hashH,
+                                 const std::vector<std::pair<int, uint256>>& chainAbove,
+                                 int& readsSinceCheck,
+                                 const std::atomic<bool>* abortFlag,
+                                 bool& aborted) const;
+
+    /**
      * v4.4 test-only: write a synthetic undo record for the given block hash.
      * The payload is SHA3-256-framed (P1-3 protocol) before write so it passes
      * VerifyUndoChecksum. Production code MUST NOT call this; it exists for
@@ -415,7 +512,8 @@ public:
 
     /**
      * Check if a coinbase UTXO is mature (can be spent)
-     * Coinbase outputs require COINBASE_MATURITY confirmations
+     * Coinbase outputs require the maturity of the coin (CoinbaseMaturityForCoin:
+     * keyed on the height the coin was created at; COINBASE_MATURITY without params)
      * @param outpoint The UTXO to check
      * @param currentHeight Current blockchain height
      * @return true if UTXO is spendable at currentHeight
@@ -442,11 +540,52 @@ public:
     uint64_t GetUTXOCount() const { return stats.nUTXOs; }
 
     /**
+     * Identity of the view the set holds right now: a generation that rises at
+     * every commit and the height of that view. Both are read under cs_utxo
+     * (recursive, so this may be called from inside a ForEach callback).
+     */
+    struct ViewIdentity {
+        uint64_t generation;
+        int height;
+    };
+    ViewIdentity GetViewIdentity() const {
+        std::lock_guard<std::recursive_mutex> lock(cs_utxo);
+        return ViewIdentity{m_viewGeneration.load(), m_viewHeight};
+    }
+
+    /**
+     * The generation alone, without cs_utxo: it never waits behind a scan or a
+     * commit. A value read here is only compared with another value of the
+     * same counter.
+     */
+    uint64_t ViewGeneration() const { return m_viewGeneration.load(); }
+
+    /**
      * Get the total amount in all UTXOs (monetary supply)
      * @return Total amount in ions
      */
     uint64_t GetTotalAmount() const { return stats.nTotalAmount; }
 };
+
+// ============================================================================
+// Reserved transaction-id range (tier G11, consensus/activation.h)
+// ============================================================================
+//
+// A transaction id whose outpoints' lookup keys fall in the undo key range
+// (stored bytes 0..3 are 6E 64 6F 5F). Such an id is reserved: from the
+// v4.6.0 activation height no
+// block may carry a transaction with one, and no input may spend an outpoint
+// with one. The stored bytes are compared, not the displayed hex (which is
+// reversed: a displayed id in the range ends 5f6f646e).
+inline bool IsUndoRangeTxid(const uint256& txid)
+{
+    return txid.data[0] == 0x6E && txid.data[1] == 0x64 &&
+           txid.data[2] == 0x6F && txid.data[3] == 0x5F;
+}
+inline bool IsUndoRangeOutpoint(const COutPoint& outpoint)
+{
+    return IsUndoRangeTxid(outpoint.hash);
+}
 
 // ============================================================================
 // Template Implementation (WS-002)
@@ -461,7 +600,12 @@ size_t CUTXOSet::ForEach(Callback callback) const {
     }
 
     size_t count = 0;
-    leveldb::Iterator* it = db->NewIterator(leveldb::ReadOptions());
+    // Owned, so the iterator is released on EVERY exit: the normal ends, the
+    // early stop, and an exception out of `callback` (a caller's allocation
+    // failing mid-scan). A raw pointer released by hand leaked the iterator on
+    // a throw, and a later close of the database then tripped leveldb's own
+    // "DB destroyed with a live iterator" assertion.
+    std::unique_ptr<leveldb::Iterator> it(db->NewIterator(leveldb::ReadOptions()));
 
     // Seek to first UTXO key (prefix "u")
     std::string prefix = "u";
@@ -492,6 +636,13 @@ size_t CUTXOSet::ForEach(Callback callback) const {
         // Read 4-byte index (little-endian)
         outpoint.n = keyData[33] | (keyData[34] << 8) | (keyData[35] << 16) | (keyData[36] << 24);
 
+        // Tier G11: entries whose key falls in the undo key range are skipped;
+        // their values are not parsed.
+        if (IsUndoRangeOutpoint(outpoint)) {
+            it->Next();
+            continue;
+        }
+
         // Deserialize CUTXOEntry from value
         CUTXOEntry entry;
         std::string valueStr(value.data(), value.size());
@@ -499,7 +650,6 @@ size_t CUTXOSet::ForEach(Callback callback) const {
         if (DeserializeUTXOEntry(valueStr, entry, true)) {
             // Call callback - if it returns false, stop iteration
             if (!callback(outpoint, entry)) {
-                delete it;
                 return count;
             }
             count++;
@@ -508,7 +658,6 @@ size_t CUTXOSet::ForEach(Callback callback) const {
         it->Next();
     }
 
-    delete it;
     return count;
 }
 

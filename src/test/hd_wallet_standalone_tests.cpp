@@ -73,7 +73,7 @@ bool Test_GenerateHDWallet() {
     // There is no /dev/random path anywhere in src/ or depends/dilithium/ --
     // the suite does not hang, it fails in 2 seconds on this line. The
     // misdiagnosis kept anyone from looking for ~1054 commits, per
-    // missions/security-audit-2026-09/artifacts/audit_wallet_keys.md F2.
+    // the 2026-09 wallet-key audit notes (<strategy-repo>).
     // RELATIONAL, not a pinned number (a8 review LOW-1, measured): a deliberate
     // HD_GAP_LIMIT change SURVIVES this assertion while breaking the relation
     // KILLS it -- so it tests the invariant that must hold rather than the

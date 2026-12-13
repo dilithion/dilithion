@@ -2,6 +2,7 @@
 // Distributed under the MIT software license
 
 #include <x402/x402_types.h>
+#include <rpc/json_util.h>
 #include <sstream>
 #include <algorithm>
 
@@ -57,7 +58,7 @@ static bool ExtractInt(const std::string& json, const std::string& key, int64_t&
     if (numStart == std::string::npos) return false;
 
     try {
-        value = std::stoll(json.substr(numStart));
+        value = std::stoll(json.substr(numStart)); // amount-guard: not-an-amount: integer fields (version, timeout); the amount is read by value in PaymentRequired::FromJSON
         return true;
     } catch (...) {
         return false;
@@ -95,6 +96,31 @@ std::string PaymentRequired::ToJSON() const {
 }
 
 bool PaymentRequired::FromJSON(const std::string& json, PaymentRequired& out, std::string& error) {
+    // The text must be valid JSON. Every field of the first accepts entry (scheme, network,
+    // asset, amount, recipient, timeout) is read by value from accepts[0], and a field that
+    // appears more than once in accepts[0] is refused. The version, error and resource
+    // fields are the simple top-level text scan below.
+    nlohmann::json doc;
+    try {
+        doc = nlohmann::json::parse(json);
+    } catch (const nlohmann::json::exception&) {
+        // parse_error for bad syntax, out_of_range for a number token past the double range
+        error = "Invalid JSON";
+        return false;
+    }
+    if (!doc.is_object()) {
+        error = "Root is not an object";
+        return false;
+    }
+    for (const char* key : {"scheme", "network", "asset", "amount", "recipient", "timeout"}) {
+        size_t n = 0;
+        RPCUtil::CountMembersAtPath(json, {"accepts", "0"}, key, n);
+        if (n > 1) {
+            error = std::string("More than one ") + key + " in accepts[0]";
+            return false;
+        }
+    }
+
     int64_t ver;
     if (!ExtractInt(json, "version", ver)) {
         error = "Missing version field";
@@ -108,17 +134,52 @@ bool PaymentRequired::FromJSON(const std::string& json, PaymentRequired& out, st
     ExtractString(json, "description", out.resource.description);
     ExtractString(json, "mimeType", out.resource.mimeType);
 
-    // Parse accepts array (simplified: extract first entry)
+    // Parse accepts array (first entry only), every field by value
     out.accepts.clear();
-    PaymentOption opt;
-    if (ExtractString(json, "scheme", opt.scheme) &&
-        ExtractString(json, "network", opt.network)) {
-        ExtractString(json, "asset", opt.asset);
-        ExtractInt(json, "amount", opt.amount);
-        ExtractString(json, "recipient", opt.recipient);
-        ExtractInt(json, "timeout", opt.timeout);
-        out.accepts.push_back(opt);
+    if (!doc.contains("accepts")) {
+        error = "Missing accepts";
+        return false;
     }
+    const nlohmann::json& accepts = doc["accepts"];
+    if (!accepts.is_array() || accepts.empty() || !accepts[0].is_object()) {
+        error = "Missing amount in accepts[0]";
+        return false;
+    }
+    const nlohmann::json& entry = accepts[0];
+    auto text = [&](const char* key, std::string& dst) {
+        if (entry.contains(key) && entry[key].is_string()) {
+            dst = entry[key].get<std::string>();
+            return true;
+        }
+        return false;
+    };
+    PaymentOption opt;
+    if (!text("scheme", opt.scheme)) {
+        error = "Missing scheme in accepts[0]";
+        return false;
+    }
+    if (!text("network", opt.network)) {
+        error = "Missing network in accepts[0]";
+        return false;
+    }
+    text("asset", opt.asset);
+    opt.amount = 0;
+    opt.timeout = 0;
+    if (!entry.contains("amount")) {
+        error = "Missing amount in accepts[0]";
+        return false;
+    }
+    try {
+        opt.amount = RPCUtil::IonsFromJson(entry["amount"], "amount");
+    } catch (const std::runtime_error& e) {
+        error = e.what();
+        return false;
+    }
+    text("recipient", opt.recipient);
+    if (entry.contains("timeout") && entry["timeout"].is_number_integer()) {
+        opt.timeout = entry["timeout"].get<int64_t>();
+    }
+    out.accepts.push_back(opt);
 
     return true;
 }

@@ -8,6 +8,36 @@
 // Base58 alphabet (Bitcoin-style, no confusing characters: 0, O, I, l)
 static const char* pszBase58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 
+// Decode table: byte value -> digit, or -1 for a byte outside the alphabet.
+// Ported from Bitcoin Core v28.0 src/base58.cpp (mapBase58, commit 11018374).
+//
+// This replaces a strchr(pszBase58, c) lookup. strchr also matches the
+// string's terminating NUL, so an embedded '\0' decoded as "digit 58" -- a
+// value no alphabet character has, which the arithmetic accepted anyway: digit
+// 58 at one position equals digit 0 there plus a carry into the position above,
+// so "..X\0.." decoded to the payload of the canonical "..Y1.." (Y the
+// character after X), checksum included. A 256-entry table has no terminator
+// to match; NUL is -1 here like every other non-alphabet byte.
+static const int8_t mapBase58[256] = {
+    -1,-1,-1,-1,-1,-1,-1,-1, -1,-1,-1,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1, -1,-1,-1,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1, -1,-1,-1,-1,-1,-1,-1,-1,
+    -1, 0, 1, 2, 3, 4, 5, 6,  7, 8,-1,-1,-1,-1,-1,-1,
+    -1, 9,10,11,12,13,14,15, 16,-1,17,18,19,20,21,-1,
+    22,23,24,25,26,27,28,29, 30,31,32,-1,-1,-1,-1,-1,
+    -1,33,34,35,36,37,38,39, 40,41,42,43,-1,44,45,46,
+    47,48,49,50,51,52,53,54, 55,56,57,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1, -1,-1,-1,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1, -1,-1,-1,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1, -1,-1,-1,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1, -1,-1,-1,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1, -1,-1,-1,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1, -1,-1,-1,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1, -1,-1,-1,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1, -1,-1,-1,-1,-1,-1,-1,-1,
+};
+static_assert(sizeof(mapBase58) == 256, "mapBase58 must cover every byte value");
+
 // VULN-006 FIX: Prevent DoS via excessively long Base58 strings
 static const size_t MAX_BASE58_LEN = 1024;  // Reasonable limit for addresses
 
@@ -63,6 +93,12 @@ bool DecodeBase58(const std::string& str, std::vector<uint8_t>& data) {
     std::vector<uint8_t> vch;
     vch.reserve(str.size() * 138 / 100 + 1);
 
+    // A NUL is never part of an encoding (Bitcoin Core's ContainsNoNUL check,
+    // ported with the table below; the table alone also rejects it).
+    if (str.find('\0') != std::string::npos) {
+        return false;
+    }
+
     // Skip leading '1's
     size_t zeroes = 0;
     while (zeroes < str.size() && str[zeroes] == pszBase58[0]) {
@@ -71,11 +107,10 @@ bool DecodeBase58(const std::string& str, std::vector<uint8_t>& data) {
 
     // Decode base58
     for (size_t i = zeroes; i < str.size(); ++i) {
-        const char* p = strchr(pszBase58, str[i]);
-        if (p == nullptr) {
+        int carry = mapBase58[static_cast<uint8_t>(str[i])];
+        if (carry < 0) {
             return false;  // Invalid character
         }
-        int carry = p - pszBase58;
         for (size_t j = 0; j < vch.size(); ++j) {
             carry += 58 * vch[j];
             vch[j] = carry % 256;

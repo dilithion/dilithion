@@ -1,5 +1,6 @@
 #include "latency_fingerprint.h"
 #include <net/sock.h>
+#include <util/fdset_guard.h>
 
 #include <algorithm>
 #include <cmath>
@@ -68,13 +69,34 @@ double LatencyFingerprintCollector::measure_rtt(const std::string& ip, uint16_t 
         // Wait for connection with timeout
         fd_set write_fds;
         FD_ZERO(&write_fds);
-        FD_SET(sock, &write_fds);
+        // Never hand FD_SET a socket it cannot hold.
+        if (!FdSetAdd(sock, &write_fds)) {
+            closesocket(sock);
+            return -1.0;
+        }
 
-        struct timeval tv;
-        tv.tv_sec = timeout_ms_ / 1000;
-        tv.tv_usec = (timeout_ms_ % 1000) * 1000;
-
-        result = select(0, NULL, &write_fds, NULL, &tv);
+        // Same total timeout, waited in short slices so a shutdown request
+        // (cancel_) is honoured within ~100 ms instead of after timeout_ms_.
+        // Steady-clock deadline (not a sum of slices, which drifts from the
+        // elapsed time) and at least one probe, so timeout_ms_ == 0 keeps the
+        // old single zero-time check.
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms_);
+        result = 0;
+        do {
+            if (cancel_.load()) {
+                closesocket(sock);
+                return -1.0;  // cancel returns the same -1 as a timeout; the collector discards the result
+            }
+            // Microseconds, so the last fraction of a millisecond is waited, not spun.
+            const auto left_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                deadline - std::chrono::steady_clock::now()).count();
+            const long slice_us = left_us <= 0 ? 0 : (left_us < 100000 ? static_cast<long>(left_us) : 100000);
+            struct timeval tv;
+            tv.tv_sec = 0;
+            tv.tv_usec = slice_us;
+            fd_set slice_fds = write_fds;
+            result = select(0, NULL, &slice_fds, NULL, &tv);
+        } while (result == 0 && std::chrono::steady_clock::now() < deadline);
         if (result <= 0) {
             closesocket(sock);
             return -1.0;  // Timeout or error
@@ -95,7 +117,21 @@ double LatencyFingerprintCollector::measure_rtt(const std::string& ip, uint16_t 
         pfd.fd = sock;
         pfd.events = POLLOUT;
 
-        result = poll(&pfd, 1, timeout_ms_);
+        // Same total timeout, polled in short slices so cancel_ is honoured promptly.
+        // Steady-clock deadline, at least one probe (see the Windows branch).
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms_);
+        result = 0;
+        do {
+            if (cancel_.load()) {
+                close(sock);
+                return -1.0;  // cancel returns the same -1 as a timeout; the collector discards the result
+            }
+            // Round up to whole milliseconds, so the last fraction is waited, not spun.
+            const auto left_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                deadline - std::chrono::steady_clock::now()).count();
+            const long slice_ms = left_us <= 0 ? 0 : (left_us < 100000 ? static_cast<long>((left_us + 999) / 1000) : 100);
+            result = poll(&pfd, 1, static_cast<int>(slice_ms));
+        } while (result == 0 && std::chrono::steady_clock::now() < deadline);
         if (result <= 0) {
             close(sock);
             return -1.0;
@@ -134,6 +170,7 @@ LatencyStats LatencyFingerprintCollector::measure_seed(const SeedNode& seed) {
 
     // Collect samples
     for (uint32_t i = 0; i < samples_per_seed_; i++) {
+        if (cancel_.load()) break;
         double rtt = measure_rtt(seed.ip, seed.port);
         if (rtt > 0) {
             stats.measurements.push_back(rtt);

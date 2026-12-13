@@ -1,0 +1,10 @@
+# expect: not pinned
+name: fixture
+on: [push]
+permissions:
+  contents: read
+jobs:
+  b:
+    runs-on: ubuntu-24.04
+    steps:
+    - uses: actions/setup-python@v5

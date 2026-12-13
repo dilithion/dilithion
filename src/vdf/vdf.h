@@ -14,6 +14,7 @@
 #define DILITHION_VDF_H
 
 #include <array>
+#include <atomic>
 #include <vector>
 #include <cstdint>
 #include <string>
@@ -70,6 +71,21 @@ VDFResult compute(
     const VDFConfig& config = VDFConfig(),
     ProgressCallback progress = nullptr
 );
+
+/**
+ * compute() for callers that must be able to stop it (the Digital DNA timing
+ * phase). Polls *cancel (may be null) every few tens of milliseconds and returns
+ * a result with an EMPTY proof as soon as it is set. `phase` (may be null)
+ * receives PHASE_SQUARING / PHASE_PROOF on entry to each phase. For an uncancelled run the
+ * result is identical to compute()'s. compute() itself is unchanged and remains
+ * the only prover on the block production / validation paths.
+ */
+VDFResult compute_cancellable(const std::array<uint8_t, 32>& challenge, uint64_t iterations,
+    const VDFConfig& config, const std::atomic<bool>* cancel, std::atomic<int>* phase = nullptr);
+
+// compute_cancellable() phase markers (a test seam, see chiavdf_cancel.h).
+constexpr int PHASE_SQUARING = 2;
+constexpr int PHASE_PROOF = 3;
 
 /**
  * Verify a VDF proof.

@@ -9,6 +9,24 @@ namespace Dilithion {
 // Global chain parameters pointer
 ChainParams* g_chainParams = nullptr;
 
+// Chain-derived window-cap lookbacks for DilV and regtest
+// (consensus/vdf_window_rules.h, D-DIL-2026-09-24-4).
+//
+// An old node judges the first block of a depth-d reorg over 200 - d heights
+// and a direct extension over 200. The consensus lookback is the loosest view
+// an old node uses inside the in-band reorg bound, so every block such a node
+// accepts is accepted here. This guarantee holds only against the in-band
+// reorgs of v4.5.1+ and the seed build, which refuse reorgs deeper than
+// MAX_REORG_DEPTH; v4.3.4..v4.5.0 follow reorgs to depth 100.
+static constexpr int kOldDirectView = 200;
+static constexpr int kDilVWindowCapLookback = 140;
+static_assert(kDilVWindowCapLookback == kOldDirectView - Consensus::MAX_REORG_DEPTH,
+              "the consensus window-cap lookback must equal 200 - MAX_REORG_DEPTH "
+              "(scoped to the in-band reorgs of v4.5.1+ and the seed build)");
+// Production policy (not consensus): today's direct-extension view.
+static constexpr int kDilVProductionCapLookback = kOldDirectView;
+static constexpr int kDilVProductionActiveLookback = kOldDirectView - 1;
+
 ChainParams ChainParams::Mainnet() {
     ChainParams params;
     params.network = MAINNET;
@@ -70,6 +88,60 @@ ChainParams ChainParams::Mainnet() {
     // NOTE: Chain built with MIK bypassed - cannot be removed, only raised
     params.dfmpAssumeValidHeight = 44000;  // v4.0.17: match new checkpoint at 44000 — skip cooldown/ban validation for checkpointed blocks during IBD
 
+    // nBits connect-invariant. Enabled from the
+    // ASERT-v2 re-anchor fork (timestampValidationHeight = 24,500).
+    //
+    // CHAIN-SPLIT GATE — measured, not assumed. Round-2c re-walked EVERY
+    // canonical DIL mainnet header (0..85,450) from the NYC seed over read-only
+    // RPC and replayed the shipped GetNextWorkRequired against each:
+    //   * 25 mismatches, all below the re-anchor — 7,034..7,040 (7 blocks, all
+    //     frozen at 0x1d7fff80) and 24,458..24,475 (18 blocks, all frozen at
+    //     0x1e0dbb87).
+    //   * heights 24,476..85,450 — 60,975 blocks, ZERO mismatches.
+    // So the invariant is correct and split-free from 24,500 upward, which is
+    // ~61,000 blocks below the live tip: every block the network will ever
+    // connect from here on, and every fork block, is
+    // covered. Enforcing it below the re-anchor would reject canonical history.
+    //
+    // v4.6.0 activation discipline (D-DIL-2026-09-24-7): on DIL the connect-
+    // time equality is a TIGHTENING against v4.5.2, which checks nBits only at
+    // arrival and only when the parent is on the active chain. It therefore
+    // becomes consensus at the DIL v4.6.0 activation height, not at 24,500:
+    // below it a synced v4.6.0 node judges nBits exactly as v4.5.2 does. The
+    // measurement above still bounds the value from below (the rule must never
+    // apply under 24,500). Coupled to v460ActivationHeight (startup check).
+    params.nBitsConnectInvariantHeight = 145000;  // == v460ActivationHeight (D-DIL-2026-12-04-1)
+
+    // v4.6.0 activation height (see chainparams.h). Set by D-DIL-2026-12-04-1 (was a PROPOSED placeholder),
+    // was 114,000 (the DFMP C-3 re-pin height); now 145,000: >= 28 days of runway
+    // at max(7-day, 14-day) rate for a cut from 2026-12-07 22:00Z even at 563/day, measured on
+    // 2026-12-03 22:09Z (SGP tip 125,787); raised from a proposed (never shipped) 143,000 after outside panel round 2.
+    // check_activation_runway.py re-measures at tag time
+    // and fails the tag if the runway is short.
+    params.v460ActivationHeight = 145000;  // D-DIL-2026-12-04-1
+
+    // Script Assume-Valid Height — decoupled from the DFMP knob above.
+    // Gates ONLY the ML-DSA signature skip on the connect path. Default
+    // 0 => DIL mainnet verifies spend signatures for EVERY block from height 1
+    // (raising dfmpAssumeValidHeight can never silently disable signatures). Set
+    // > 0 only alongside a hash-anchored checkpoint at that exact height.
+    // PHASE-1 STOPGAP DEPLOY (2026-08-14): raised from 0 to the live tip so a
+    // fixed node GRANDFATHERS the existing chain (incl. the h84,229-84,391 drain
+    // blocks, which are invalid-sig and would be REJECTED under =0, forking the
+    // node off mainnet) and enforces spend-signature validity for every block
+    // ABOVE 84,931. Paired with the hash-anchored checkpoint at 84,931 below
+    // (required by ValidateAssumeValidCheckpoints). The fresh-genesis relaunch
+    // (phase-3) uses =0; this value is ONLY for the in-place deploy onto the
+    // existing chain. Re-pin to the actual cutover tip at deploy time.
+    params.scriptAssumeValidHeight = 84931;
+
+    // VDF Assume-Valid Height — dedicated knob, independent of both assume-valid
+    // heights above. Default 0 => verify every v4 block's VDF proof from height 1.
+    // (DIL mainnet is RandomX/PoW, not VDF, so this is a no-op here; set to match
+    // scriptAssumeValidHeight for uniformity in the phase-1 stopgap build.)
+    params.vdfAssumeValidHeight = 84931;
+    params.vdfMIKSigEnforcementHeight = 999999999;  // LP-10 MIK-sig gate: OFF pending a history replay
+
     // DFMP v3.0 activation - payout heat tracking, reduced free tier, dormancy decay
     params.dfmpV3ActivationHeight = 7000;
     params.registrationPowBits = 28;  // DIL mainnet: original production value (unchanged)
@@ -94,7 +166,7 @@ ChainParams ChainParams::Mainnet() {
 
     // DFMP v3.4: verification-aware free tier (verified=12, unverified=3)
     params.dfmpV34ActivationHeight = 999999999;  // Disabled until DNA verification matures
-    params.dfmpOverflowFixActivationHeight = 93000;  // C-3 saturating heat math ACTIVATES at 93,000 (v4.6.0, Will 2026-08-15: live tip 85,143 + ~3wk adoption window @240s blocks). RE-PIN to actual-tip+window at release cut. Above the height the wrapped-overflow penalty inversion (heaviest miner gets the easiest target) is closed; below, byte-identical legacy math (consensus-frozen history).
+    params.dfmpOverflowFixActivationHeight = 145000;  // C-3 saturating heat math. RE-PINNED 2026-09-24 100,000 -> 114,000; RE-PINNED 2026-12-04 114,000 -> 145,000 (D-DIL-2026-12-04-1). History: 93,000 (2026-08-15) -> 100,000 (2026-08-31, a BACKSTOP behind a fresh-genesis relaunch that has not landed). At the measured tip 99,742 (2026-09-23 21:50Z; LDN/SGP/SYD agree) 100,000 was ~16 h out, so any v4.6.0 cut would have shipped it BEHIND the tip. 114,000 = that tip + ~37 days at the measured 7-day rate of 384.9 blocks/day: a cut allowance plus the 4-week adoption runway of the 2026-08-31 decision. RE-PIN again if fewer than 28 days of runway remain at the cut. Measured on every canonical DFMP v3.3 block (13,500..99,742): max effective heat 43; legacy and saturating math first differ at heat 55, so no historical verdict changes. Above the height the heat math saturates instead of wrapping; below, byte-identical legacy math (consensus-frozen history).
 
     // Compact encoding fix: fixes BigToCompact sign bit bug that caused
     // difficulty to be ~5x harder than intended due to EDA + sign bit compounding.
@@ -110,9 +182,9 @@ ChainParams ChainParams::Mainnet() {
     // caught here by review rather than by a reader trusting it.]
     //
     // LP-10 — APPROVED, decision row D-DIL-2026-09-07-2
-    // (dilithion-strategy 00-context/DECISION_REGISTER.md). That row records the
+    // (the decision register). That row records the
     // approving words verbatim, the route by which they were given, the scope
-    // (the wiring sub-contract at strategy 3a97237), and this value's
+    // (the wiring sub-contract), and this value's
     // provenance. Cite the ROW, never a person: the row is what a future reader
     // can check, and it says these are DoS-gate thresholds, not a consensus
     // rule — a re-measure at a higher checkpoint is a NEW row, not an edit.
@@ -136,14 +208,17 @@ ChainParams ChainParams::Mainnet() {
     // the same nBits -- a Core constant would be wrong by a factor of ~10^12.
     // Ordering and ratios are unaffected, so consensus comparisons are fine.
     //
-    // ⚠️ INERT UNTIL THE GATE IS WIRED. Precisely (round 3, all three external
-    // seats): CHeadersManager's DEFAULT constructor DOES read this value in
-    // production and store it in a member -- so "nothing reads it" is false.
-    // What is true is that NO NODE DECISION is made from it: not RPC, not IBD,
-    // not chain selection, not logging. Earlier revisions of this comment said
-    // "assigned and never read" and then "never read IN PRODUCTION"; both were
-    // wrong in the same direction, which is why the distinction is now spelled
-    // out rather than compressed.
+    // ⚠️ ONE NODE DECISION READS THIS (corrected 2026-09-27, v4.6.0 activation
+    // discipline, proposal section 3.4; this said "INERT UNTIL THE GATE IS
+    // WIRED" and "NO NODE DECISION is made from it", which stopped being true
+    // when the single-header bound was wired). CHeadersManager's DEFAULT
+    // constructor copies this value into a member in production, and the
+    // header path's single-header work bound reads it:
+    // SingleHeaderWorkIsWithinBound in CHeadersManager::ValidateHeader and
+    // CHeadersManager::QuickValidateHeader refuses a header whose OWN work
+    // alone reaches this threshold (tier U5, active from release). No other
+    // node decision reads it: not RPC, not IBD, not chain selection. The
+    // cumulative-work gate below is still unwired.
     // The only PRODUCTION path that would carry it
     // into HeadersSyncState -- InitializeDoSProtectedSync /
     // ProcessHeadersWithDoSProtection -- has zero PRODUCTION call sites (the
@@ -210,7 +285,6 @@ ChainParams ChainParams::Mainnet() {
     params.vdfActivationHeight = 999999999;   // Disabled until fork is scheduled
     params.vdfExclusiveHeight  = 999999999;
     params.vdfIterations       = 5'000'000;   // ~44s fast, ~110s slow (fairness via minBlockTime)
-    params.vdfProofEnforcementHeight = 999999999;  // LP-10: DIL is RandomX (no VDF) — OFF
 
     // VDF Distribution: "lowest output wins" (disabled until fork is scheduled)
     params.vdfLotteryActivationHeight = 999999999;
@@ -306,6 +380,13 @@ ChainParams ChainParams::Mainnet() {
     // seeds (NYC/LDN/SGP/SYD) via getblockhash{height:54000} on 2026-05-19;
     // fleet was in full consensus at tip 54793.
     params.checkpoints.emplace_back(54000, uint256S("0000000bb44c964b4e3c6fec8c15941738cd74b434bafbfe4aadce898140b993"));
+    // PHASE-1 STOPGAP checkpoint at the live tip (2026-08-14, height 84,931).
+    // Verified unanimous across all 4 DIL mainnet seeds (NYC/LDN/SGP/SYD) at
+    // bestblockhash 0000007b8388…81d29 on 2026-08-14. Anchors scriptAssumeValidHeight
+    // =84931 above: the fixed node accepts the existing (theft-containing) history
+    // to here and enforces signature validity from 84,932 forward. Re-pin to the
+    // actual cutover tip at deploy time.
+    params.checkpoints.emplace_back(84931, uint256S("0000007b838884c41a6821918ec0cb5a1237ddd7af21cf9be2209db867a81d29"));
 
     // ASSUME-VALID: Skip DFMP penalty validation below this block
     // Empty = validate everything (populate after mainnet has established blocks)
@@ -371,7 +452,50 @@ ChainParams ChainParams::Testnet() {
     // Skip MIK and penalty validation for historical blocks during IBD.
     // Early testnet blocks were mined before MIK was added to coinbase.
     // Must cover all pre-MIK blocks to allow fresh nodes to sync.
-    params.dfmpAssumeValidHeight = 86850;
+    // Was 86,850 while the highest testnet checkpoint
+    // is 86,000 — an 850-block band where IsCheckpointAnchored could NEVER
+    // return true (no checkpoint at height >= the block's height), so a synced
+    // testnet node had a permanent assume-valid dead zone: the skip could only
+    // ever fire via the IBD arm, and any non-IBD (re)connect of blocks
+    // 86,001..86,850 ran identity-DB/tracker-dependent checks the network never
+    // enforced on them. Lowered to the hash-anchored checkpoint at 86,000 —
+    // this only SHRINKS the assume-valid window (strictly more validation,
+    // never less), so it cannot admit anything, and it restores the invariant
+    // now enforced by ValidateAssumeValidCheckpoints. Safe for the stated
+    // purpose of the knob (covering pre-MIK EARLY testnet blocks): 86,001+ are
+    // late-chain blocks that already carry MIK, and testnet's own
+    // dfmpV3ActivationHeight (87,000) expects full DFMP rules right above this
+    // band. Alternative (adding a checkpoint >= 86,850) was rejected: it needs
+    // a canonical testnet block hash from a live source, which is not
+    // verifiable in-repo.
+    params.dfmpAssumeValidHeight = 86000;
+
+    // nBits connect-invariant: DISABLED on testnet.
+    // Two independent reasons, either of which is sufficient:
+    //   1. No live DIL-testnet source was available to re-walk, and the gate
+    //      rule for this knob is "measured or off" — never "assumed".
+    //   2. Testnet sets fPowAllowMinDifficultyBlocks = true, so a strict
+    //      nBits == GetNextWorkRequired equality is not the network's rule in
+    //      the first place.
+    // Set > 0 only after a full canonical re-walk of DIL testnet.
+    params.nBitsConnectInvariantHeight = 0;
+
+    // v4.6.0 activation height: 0 = the v4.6.0 rules apply from genesis. No
+    // testnet mesh is running (see dfmpOverflowFixActivationHeight below), so
+    // there is no not-yet-upgraded network to stay compatible with. If a mesh
+    // is running at the cut, set tip-at-cut + 2 weeks instead.
+    params.v460ActivationHeight = 0;
+
+    // Script Assume-Valid Height — decoupled from the DFMP knob above.
+    // Gates ONLY the ML-DSA signature skip on the connect path. Default
+    // 0 => testnet verifies spend signatures for EVERY block from height 1. Set
+    // > 0 only alongside a hash-anchored checkpoint at that exact height.
+    params.scriptAssumeValidHeight = 0;
+
+    // VDF Assume-Valid Height — dedicated knob, independent of both assume-valid
+    // heights above. Default 0 => verify every v4 block's VDF proof from height 1.
+    params.vdfAssumeValidHeight = 0;
+    params.vdfMIKSigEnforcementHeight = 999999999;  // LP-10 MIK-sig gate: OFF pending a history replay
 
     // DFMP v3.0 activation - set above existing testnet chain height
     // Testnet tip was ~86,829 when v3.0 was implemented
@@ -393,7 +517,7 @@ ChainParams ChainParams::Testnet() {
 
     // DFMP v3.4 - disabled on testnet until DNA verification matures
     params.dfmpV34ActivationHeight = 999999999;
-    params.dfmpOverflowFixActivationHeight = 0;  // C-3 saturating math from genesis on testnet: no live testnet mesh exists (readiness test 2026-08-14 found the old incarnation dead with a stale genesis), so there is no history to retro-validate and the next testnet incarnation exercises the new math from block 1, weeks ahead of mainnet's 93,000 activation.
+    params.dfmpOverflowFixActivationHeight = 0;  // C-3 saturating math from genesis on testnet: no live testnet mesh exists (readiness test 2026-08-14 found the old incarnation dead with a stale genesis), so there is no history to retro-validate and the next testnet incarnation exercises the new math from block 1, ahead of mainnet's activation (Mainnet() above).
 
     // Compact encoding fix: always active on testnet (no legacy blocks to worry about)
     params.compactEncodingFixHeight = 0;
@@ -428,7 +552,6 @@ ChainParams ChainParams::Testnet() {
     params.vdfActivationHeight = 0;
     params.vdfExclusiveHeight  = 0;            // VDF-only from genesis (like DilV)
     params.vdfIterations       = 500000;       // 500K iterations (~4-8s, matches DilV)
-    params.vdfProofEnforcementHeight = 999999999;  // LP-10: PLACEHOLDER sentinel — OFF until Will sets activation height
 
     // VDF Distribution: "lowest output wins" — reset MVP testing
     params.vdfLotteryActivationHeight = 0;     // Active from genesis for MVP testing
@@ -445,8 +568,12 @@ ChainParams ChainParams::Testnet() {
     params.cooldownTimeDecaySeconds = 60;                    // v4.2.0: 60s decay rate (1 cooldown-block per minute)
     params.vdfCooldownShortWindow = 0;         // Disabled — avoids MIN_COOLDOWN bypass
     params.stabilizationForkHeight = 0;        // Dual-window + time expiry from genesis
-    params.mikWindowCapWindow = 480;           // 480 blocks = ~6h at 45s/block (MVP)
-    params.mikWindowCapFloor = 24;             // Max 24 blocks per MIK per window (5%)
+    // Legacy tracker path (vdfWindowCapLookback stays 0 here). The query names
+    // mikWindowCapWindow but the tracker holds only vdfCooldownActiveWindow
+    // heights, so it counts at most those. Unchanged in v4.6.0: no testnet
+    // history replay exists (tracked row).
+    params.mikWindowCapWindow = 480;
+    params.mikWindowCapFloor = 24;
     params.livenessTimeoutSec = 300;           // 300s liveness escape (MVP)
     params.minBlockTimestampGap = 45;          // Consensus-enforced 45s min gap (MVP)
     params.minBlockTimestampGapHeight = 0;     // Active from genesis on testnet
@@ -549,6 +676,61 @@ ChainParams ChainParams::DilV() {
     params.dfmpActivationHeight = 0;
     params.dfmpAssumeValidHeight = 44233;  // v4.1 (was 44469): aligned with the new mandatory rollback checkpoint at 44233. Skips strict consensus checks (cooldown, MIK, DNA, attestation) only for blocks AT OR BELOW the canonical 44233 anchor. Above 44233, Patches A/C/E activate AND consensus checks are enforced — no bypass window. (v4.0.22 had this at 44469 with Patches at 44470, leaving 44234-44469 unprotected; that re-creates the v4.0.22 stop-gap failure mode. See cross-component audit finding HIGH-1.)
 
+    // nBits connect-invariant: ON from height 1.
+    //
+    // DilV is a fixed-nBits VDF chain — GetNextWorkRequired returns
+    // genesisNBits (0x1d00ffff) for EVERY height by construction (pow.cpp, the
+    // IsDilV()/IsRegtest() clause), so the invariant reduces to the flat rule
+    // "every block carries nBits == genesisNBits". DilV is also the chain the
+    // finding is actually about: a VDF block's nBits is never hash-checked, the
+    // arrival seams short-circuit CheckProofOfWork for it, and every header/fork
+    // path returns early — yet nBits still feeds GetBlockProof and fork choice.
+    //
+    // CHAIN-SPLIT GATE — measured, not assumed: round-2c re-walked EVERY
+    // canonical DilV header, heights 0..220,900, harvested over read-only RPC
+    // and SHARDED ACROSS FOUR SEEDS (NYC/SGP/SYD/LDN) — the overlapping ranges
+    // agreed byte-for-byte, so the data itself is cross-node corroborated.
+    // Replaying the shipped GetNextWorkRequired against all 220,900 blocks
+    // (h >= 1) produced ZERO mismatches, and every single header carries
+    // nBits == 0x1d00ffff == genesisNBits, so the invariant is safe from
+    // height 1 with no historical exemption.
+    params.nBitsConnectInvariantHeight = 1;
+
+    // v4.6.0 activation height (see chainparams.h). Set by D-DIL-2026-12-04-1 (was a PROPOSED placeholder),
+    // was 277,000; now 297,000: the rule needs 294,000 for a cut from 2026-12-07 22:00Z (tip 284,974 and
+    // max(7-day, 14-day) rate 270/day, measured 2026-12-03 22:09Z on SGP); 297,000 leaves ~3,400 blocks,
+    // holding to a cut around 2026-12-20. check_activation_runway.py re-measures at tag time.
+    // nBitsConnectInvariantHeight stays 1 above: the fixed-nBits rule is a
+    // proof-of-work-validity rule, active from release (startup check).
+    params.v460ActivationHeight = 297000;  // D-DIL-2026-12-04-1
+
+    // Script Assume-Valid Height — decoupled from the DFMP knob above.
+    // Gates ONLY the ML-DSA signature skip on the connect path, NOT the
+    // DFMP/MIK/cooldown/DNA skip. The 44233 DFMP anchor above (which can only be
+    // raised, never zeroed) can NEVER disable signature verification.
+    // v4.5.2 (2026-08-15): raised from 0 to 218,800 alongside the hash-anchored
+    // checkpoint at that exact height (below) — see that checkpoint's comment for
+    // the full rationale (fresh-IBD halt at 53,870 under v4.5.1's live connect-path
+    // verification). Buried history ≤218,800 is grandfathered; spend signatures
+    // are enforced for every block above.
+    params.scriptAssumeValidHeight = 218800;
+
+    // VDF Assume-Valid Height — DilV is a VDF chain from genesis. Wesolowski VDF
+    // proofs are live-verified on the connect path (the VDF proof is required on
+    // every connect path). This knob is INDEPENDENT of the 44233 DFMP anchor
+    // and the script-assumevalid above: raising either can never silently disable
+    // VDF verification.
+    // v4.5.2 (2026-08-15): raised from 0 to 218,800 alongside the hash-anchored
+    // checkpoint at that exact height (below). Canonical block 53,870 carries a
+    // proof that FAILS live verification (accepted ~March under the pre-fix
+    // non-verifying path, ~165k blocks deep), so =0 makes every fresh v4.5.1 DilV
+    // sync halt there — reproduced end-to-end on the released Linux asset (LDN
+    // assurance node, 2026-08-14/15). History ≤218,800 is grandfathered behind the
+    // checkpoint; VDF proofs are live-verified for every block above. The forgery
+    // hole stays closed tip-forward, which is where it matters.
+    params.vdfAssumeValidHeight = 218800;
+    params.vdfMIKSigEnforcementHeight = 999999999;  // LP-10 MIK-sig gate: OFF pending a history replay
+
     // All DFMP versions active from genesis — use modern rules from day one
     params.dfmpV3ActivationHeight = 0;
     params.registrationPowBits = 28;  // DilV mainnet: ~27 min on consumer hardware (DNA+attestation are primary Sybil defense)
@@ -557,7 +739,43 @@ ChainParams ChainParams::DilV() {
     params.dfmpV32ActivationHeight = 0;
     params.dfmpV33ActivationHeight = 0;
     params.dfmpV34ActivationHeight = 999999999;  // Disabled until DNA verification matures
-    params.dfmpOverflowFixActivationHeight = 255000;  // C-3 saturating heat math ACTIVATES at 255,000 (v4.6.0, Will 2026-08-15: live tip 219,546 + ~3wk adoption window @~50s blocks). RE-PIN to actual-tip+window at release cut.
+    // C-3 saturating heat math. INERT ON DilV — this height gates arithmetic that
+    // no DilV block ever reaches, and it must not be read as a live activation.
+    //
+    // WHY IT IS INERT (verify before changing this, both legs):
+    //   1. DilV sets vdfActivationHeight = 0 and vdfExclusiveHeight = 0 ("No RandomX
+    //      blocks ever accepted", below), so EVERY DilV block is a VDF block.
+    //   2. CheckProofOfWorkDFMP (consensus/pow.cpp:201) short-circuits
+    //      `if (block.IsVDFBlock()) ... return true;` BEFORE any DFMP heat or target
+    //      math. The miner side is independently guarded by `!isDilV`
+    //      (node/dilv-node.cpp:1775).
+    // DFMP heat penalises a RandomX difficulty target. DilV has no such target: its
+    // fairness comes from the VDF plus the cooldown/MIK machinery. DFMP heat is a DIL
+    // mechanism.
+    //
+    // THE COMMENT THAT USED TO SIT HERE WAS WRONG, and wrong in the expensive
+    // direction. It read: "Unlike DIL, DilV is NOT being reset ... so this is a REAL
+    // activation on a chain that has to live with the outcome ... a rule firing at low
+    // adoption splits the chain." On 2026-09-01 that sentence led a reviewer, measuring
+    // 35.5% live DilV adoption against a tip of 247,857, to conclude DilV was ~5.8 days
+    // from a chain split and to recommend re-pinning a consensus height on a live chain.
+    // It isn't, and the re-pin would have been a needless consensus change made on the
+    // authority of a comment nobody had checked against pow.cpp. Its arithmetic was also
+    // wrong: it said 259,000 - 246,163 left "8,837 blocks"; that is 12,837 (its "~6.7
+    // days" figure was derived from the correct number).
+    //
+    // Kept at a finite height rather than 999999999 purely for parity with the other
+    // chains. If DilV ever accepts a non-VDF block, leg 1 above stops holding and this
+    // becomes live — re-derive the risk then, from pow.cpp, not from this comment.
+    //
+    // Panel LF-12 (2026-10-07; PR_OPEN_OBLIGATIONS §10): coupled to
+    // v460ActivationHeight as on DIL, and refused at startup when they differ
+    // (ValidateActivationHeights). 259,000 was BEHIND the DilV tip (269,509 on
+    // 2026-10-07) while deployed v4.5.3 / v4.5.4 carry 999999999, so a v4.6.0 node
+    // would have applied C-3 retroactively on paper. Inert as argued above or not,
+    // a consensus height that sits behind the tip of a chain whose deployed
+    // binaries have it OFF is not shipped. History: 255,000 -> 259,000 -> coupled.
+    params.dfmpOverflowFixActivationHeight = 297000;  // == v460ActivationHeight (D-DIL-2026-12-04-1)
 
     // Compact encoding fix: active from genesis
     params.compactEncodingFixHeight = 0;
@@ -576,9 +794,9 @@ ChainParams ChainParams::DilV() {
     // defect this mission exists to close.]
     //
     // LP-10 — APPROVED, decision row D-DIL-2026-09-07-2
-    // (dilithion-strategy 00-context/DECISION_REGISTER.md). That row records the
+    // (the decision register). That row records the
     // approving words verbatim, the route by which they were given, the scope
-    // (the wiring sub-contract at strategy 3a97237), and this value's
+    // (the wiring sub-contract), and this value's
     // provenance. Cite the ROW, never a person: the row is what a future reader
     // can check, and it says these are DoS-gate thresholds, not a consensus
     // rule — a re-measure at a higher checkpoint is a NEW row, not an edit.
@@ -603,11 +821,12 @@ ChainParams ChainParams::DilV() {
     // ⚠️ UNITS: see the Mainnet() note -- our work unit is 2^40 times Bitcoin
     // Core's for the same nBits. Never copy a Core constant into this field.
     //
-    // ⚠️ INERT UNTIL THE GATE IS WIRED -- see the Mainnet() note for the precise
-    // statement: the value IS read into a member in production and is never used
-    // for any node decision. ("Nothing reads this value" was wrong here too --
-    // the Mainnet note was corrected in round 3 and this sibling was not, which
-    // is the fix-one-site-leave-the-siblings shape this mission keeps hitting.)
+    // ⚠️ ONE NODE DECISION READS THIS -- see the Mainnet() note for the precise
+    // statement: the value is read into a member in production, and the
+    // single-header work bound (SingleHeaderWorkIsWithinBound, tier U5) refuses
+    // a header whose own work alone reaches it. The cumulative-work gate is
+    // still unwired. (Corrected 2026-09-27 together with the Mainnet() note:
+    // "never used for any node decision" was stale on both.)
     params.nMinimumChainWork = uint256S(
         "00000000000000000000000000000000000000000105ba05ba05ba05b9000000");
 
@@ -640,6 +859,14 @@ ChainParams ChainParams::DilV() {
     // and the pinned set is the real floor. "500K caps that surface at ~210 MB"
     // was the old wording and it overstated a soft target as a ceiling.
     //
+    // Scope of the figure: the cap and any size quoted for it bound ONLY the
+    // consensus mapBlockIndex. CHeadersManager::mapHeaders is NOT bounded by this cap
+    // (it is unbounded; tracked as P2P-2 / lane NETH-3), so the total header-memory
+    // footprint under a sustained stream of headers is larger than the mapBlockIndex
+    // number alone. That is a memory-availability surface, not a consensus rule.
+    // The cap stays at 5,000,000: a lower value without an index-eviction design
+    // would become a hard limit at that height.
+    //
     // WHEN THE SIBLING PR LOWERS IT, these are the grounds that must be re-argued
     // on their own merits rather than inherited: attack headroom, the
     // eviction-scan cost per over-cap insert, and the honest-path saturation
@@ -665,11 +892,6 @@ ChainParams ChainParams::DilV() {
     params.vdfActivationHeight = 0;
     params.vdfExclusiveHeight  = 0;            // No RandomX blocks ever accepted
     params.vdfIterations       = 500000;       // 500K iterations (~4-8s compute time)
-    // LP-10 (CRITICAL/incident): Wesolowski-proof + MIK-signature enforcement on
-    // the connect path. PLACEHOLDER sentinel = OFF. Will sets the real activation
-    // height at deploy — MUST be strictly above the current live DilV tip so the
-    // existing chain is grandfathered and activation cannot reject it.
-    params.vdfProofEnforcementHeight = 999999999;  // TODO(deploy): set above live tip
 
     // VDF Distribution: active from genesis
     params.vdfLotteryActivationHeight = 0;
@@ -697,8 +919,8 @@ ChainParams ChainParams::DilV() {
     params.timeBasedCooldownExpiryRetiredHeight = 44233;
     // v4.2.0 — Time-decay cooldown activation, height 44255 on DilV mainnet.
     // The brittle stall-exemption-tier system in chain.cpp is REPLACED by the
-    // self-correcting time-decay rule at and above this height. See spec
-    // .claude/contracts/v4_2_time_decay_cooldown_spec.md.
+    // self-correcting time-decay rule at and above this height. See the
+    // v4.2 time-decay cooldown spec (internal).
     //
     // Chosen as tip+6 from the 2026-05-03 stall-recovery cutover (London tip
     // was 44249 at decision time; NYC/SYD/SGP recovering). Forward-activation
@@ -710,16 +932,35 @@ ChainParams ChainParams::DilV() {
     params.vdfCooldownShortWindow = 0;         // Disabled at genesis — avoids short-window MIN_COOLDOWN bypass
     params.stabilizationForkHeight = 0;        // Dual-window cooldown + time-based expiry from genesis
 
-    // Per-MIK window cap + liveness escape
-    params.mikWindowCapWindow = 480;           // 480 blocks = ~6 hours at 45s/block
-    params.mikWindowCapFloor = 24;             // Max 24 blocks per MIK per 480-block window (5%)
-    params.livenessTimeoutSec = 300;           // 300s = ~6.7× target; suspends cap during stalls
+    // Per-MIK window cap, cooldown and consecutive rules, computed from the
+    // block and its own hash-verified ancestry (consensus/vdf_window_rules.h,
+    // D-DIL-2026-09-24-4). The rule: a non-escape block is rejected when its
+    // MIK already has 24 of its 140 ancestors — at most 24 of the 141 blocks
+    // [H-140, H] — and the active-miner count uses the same 140 ancestors. 140
+    // is the loosest view an old node uses inside the reorg bound, so nothing
+    // an in-bound old node accepts is rejected here (see the static_assert
+    // below for its scope). Enforced from dfmpAssumeValidHeight + 1 exactly as
+    // before; no activation height.
+    //
+    // The local miner produces only blocks today's network accepts
+    // (production policy, not consensus): cap over 200 ancestors, active
+    // count over 199.
+    //
+    // The cap keys on the claimed coinbase MIK, which the connect path does
+    // not authenticate (CON-17, CON-24): it is not a Sybil defence.
+    params.vdfWindowCapLookback = kDilVWindowCapLookback;
+    params.vdfProductionCapLookback = kDilVProductionCapLookback;
+    params.vdfProductionActiveLookback = kDilVProductionActiveLookback;
+    params.mikWindowCapWindow = 0;             // legacy tracker field; not read on DilV
+    params.mikWindowCapFloor = 24;
+    params.livenessTimeoutSec = 300;           // escape: the cap does not apply when gap >= 300 s
 
     // Minimum block timestamp gap (consensus-enforced block pacing)
     params.minBlockTimestampGap = 45;          // block.nTime >= prevBlock.nTime + 45
     params.minBlockTimestampGapHeight = 37000; // Activate after existing chain (pre-deploy blocks had <45s gaps)
 
-    params.coinbaseMaturity = 6;               // VDF is sequential/deterministic — reorgs near-impossible
+    params.coinbaseMaturity = 6;               // coins created below v460ActivationHeight only (legacy)
+    params.coinbaseMaturityV460 = 100;         // coins created at or above v460ActivationHeight: deeper than MAX_REORG_DEPTH
 
     // Script V2 (HTLC, multisig, etc.): active from genesis on DilV
     params.scriptV2ActivationHeight = 0;
@@ -807,8 +1048,21 @@ ChainParams ChainParams::DilV() {
 
     // v4.4 chainstate-integrity anchor: lower bound of the rolling integrity-check
     // window (highest_checkpoint+1 .. tip). Verified unanimous across all 4 DilV
-    // mainnet seeds 2026-05-06. See v4_4_chainstate_integrity_contract.md decision (a).
+    // mainnet seeds 2026-05-06. See the v4.4 chainstate-integrity contract, decision (a).
     params.checkpoints.emplace_back(47500, uint256S("1094f7ca0197845a120a5440ce01c88e65b72f84f42a456f29e43c81b0cddbce"));
+
+    // v4.5.2 VDF/script assume-valid anchor (2026-08-15). v4.5.1 turned on LIVE
+    // Wesolowski verification on the DilV connect path with vdfAssumeValidHeight=0;
+    // a fresh IBD then re-verifies every historical proof — and canonical block
+    // 53,870 (accepted ~March under the pre-fix non-verifying path, ~165k deep)
+    // FAILS live verification, so every fresh v4.5.1 DilV sync halts there
+    // (reproduced end-to-end on the released Linux asset, LDN assurance node,
+    // 2026-08-14/15). Same medicine as DIL's phase-1 84,931 anchor: grandfather
+    // buried history below this hash-anchored height, enforce live VDF + script
+    // validity for every block above it. Verified against the live DilV chain at
+    // height 218,892 on 2026-08-15; anchor is 92 blocks below that tip (past
+    // MAX_REORG_DEPTH finality).
+    params.checkpoints.emplace_back(218800, uint256S("2bc897c2fed6f920b8ea6312717a9645c6578e2bb5da1fc7fe59e98c9fbe7ee5"));
 
     // v4.4 release-time anchor (resolved decision (j) — two checkpoints per v4.x
     // release for rolling-checkpoint discipline). Verified unanimous across all
@@ -889,6 +1143,64 @@ ChainParams ChainParams::Regtest() {
     params.checkpoints.clear();
     params.defaultAssumeValid = "";
 
+    // Script Assume-Valid Height — 0: with no checkpoints, regtest must verify
+    // every ML-DSA spend signature from height 1 (decoupling; kept
+    // explicit even though the Testnet() baseline already sets 0).
+    params.scriptAssumeValidHeight = 0;
+
+    // VDF Assume-Valid Height — 0: regtest (a VDF chain, see below) has no
+    // checkpoints, so it verifies every VDF proof from height 1. Kept explicit
+    // even though the Testnet() baseline already sets 0.
+    params.vdfAssumeValidHeight = 0;
+    params.vdfMIKSigEnforcementHeight = 999999999;  // LP-10 MIK-sig gate: OFF pending a history replay
+
+    // DFMP Assume-Valid Height — 0. Regtest inherits
+    // the testnet baseline and then CLEARS every checkpoint, so the inherited
+    // non-zero AVH left an assume-valid band that no checkpoint could ever
+    // anchor: on a regtest node that is not in IBD the skip could never fire,
+    // and (worse) the knob advertised a skip the network has no anchor for.
+    // 0 = enforce every DFMP/MIK/cooldown rule from height 1, matching the two
+    // sibling knobs above and regtest's purpose (deterministic full validation
+    // of reorgs). Also restores the AVH<=highest-checkpoint invariant enforced
+    // by ValidateAssumeValidCheckpoints.
+    params.dfmpAssumeValidHeight = 0;
+
+    // DFMP v3.0 activation - 0 on regtest. Regtest copies Testnet(), whose
+    // 87000 was placed above the old live testnet tip. 08e4fe32 set
+    // dfmpAssumeValidHeight=0 ("enforce every DFMP/MIK rule from height 1") but
+    // left this inherited 87000, so below it EnsureMIKRegistered() returned
+    // early (no MIK identity / registration manager) while the template builder
+    // still demanded MIK data: every template was rejected with "no MIK data for
+    // height 1" and a regtest node could not mine block 1. DilV() sets 0 too.
+    // Invariant (pinned by chainparams_regtest_selfconsistent_tests):
+    // dfmpAssumeValidHeight = 0 removes the assume-valid SHORTCUT; it does not by
+    // itself switch any rule on. The rules Regtest selects as enabled (the test's
+    // REQUIRED-ACTIVE list) must therefore be active from height 1, i.e. <=
+    // dfmpAssumeValidHeight + 1, or the miner and the validator disagree about
+    // whether a rule applies. Rules Regtest deliberately leaves off (set to
+    // kActivationDisabledHeight) are the test's DISABLED-EXCEPTIONS list, each with
+    // a stated reason; a new activation member must be added to one of the two.
+    //
+    // v4.6.0 coupled-field startup check on regtest: ValidateActivationHeights
+    // (chainparams.h) applies to Regtest only the generic checks (v460 >= 0, exactly
+    // one network identity) and `IsRegtest() && nBitsConnectInvariantHeight != 1`;
+    // all three hold (v460ActivationHeight = 1, nBitsConnectInvariantHeight = 1
+    // below). The Testnet-only coupling (dfmpOverflowFix == v460) is guarded by
+    // IsTestnet(), which is false for REGTEST, so it does not apply here.
+    params.dfmpV3ActivationHeight = 0;
+
+    // nBits connect-invariant: ON from height 1.
+    // Regtest IS a VDF chain (see below) and takes the same fixed-nBits branch
+    // of GetNextWorkRequired as DilV, so the invariant is the flat
+    // "nBits == genesisNBits" rule here too. Enabling it gives the regtest
+    // byte-equivalence harness real coverage of the rule that protects DilV.
+    params.nBitsConnectInvariantHeight = 1;
+
+    // v4.6.0 activation height: 1 = the v4.6.0 rules apply from the first
+    // block, so every regtest harness exercises the full rule set. Boundary
+    // tests override it on their own params copy.
+    params.v460ActivationHeight = 1;
+
     // Identifying coinbase message for regtest blocks.
     params.genesisCoinbaseMsg = "Dilithion Regtest";
     params.genesisHash = "";  // computed at startup
@@ -914,7 +1226,6 @@ ChainParams ChainParams::Regtest() {
     params.vdfIterations = 50000;
     params.vdfLotteryGracePeriod = 3;  // 3s grace
     params.blockTime = 3;              // 3s target
-    params.vdfProofEnforcementHeight = 999999999;  // LP-10: OFF by default; tests set explicitly
 
     // Phase 6 PR6.1: mapBlockIndex cap — regtest uses a SMALL cap (1000)
     // so cap-saturation tests can exercise eviction without flooding 500K+
@@ -969,6 +1280,13 @@ ChainParams ChainParams::Regtest() {
     // silently inherit it while having activation disabled — confusing.
     // Make the asymmetry explicit instead.
     params.cooldownTimeDecaySeconds = 60;
+
+    // Chain-derived window-cap rules: same lookbacks as DilV, so the regtest
+    // harnesses exercise the rule DilV runs (the legacy window field retires).
+    params.vdfWindowCapLookback = kDilVWindowCapLookback;
+    params.vdfProductionCapLookback = kDilVProductionCapLookback;
+    params.vdfProductionActiveLookback = kDilVProductionActiveLookback;
+    params.mikWindowCapWindow = 0;
 
     return params;
 }

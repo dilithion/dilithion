@@ -5,6 +5,7 @@
 #include <consensus/params.h>      // Consensus::MAX_FUTURE_BLOCK_TIME, MAX_FUTURE_BLOCK_TIME_V2
 #include <consensus/vdf_validation.h>
 #include <consensus/validation.h>  // DFMP: For DeserializeBlockTransactions
+#include <consensus/connect_checks.h> // ConnectPathMaySkipDFMPChecks (shared assume-valid predicate)
 #include <node/block_index.h>
 #include <core/chainparams.h>
 #include <core/node_context.h>  // For g_node_context.fork_detected
@@ -128,15 +129,12 @@ uint32_t FixCompactEncoding(uint32_t nCompact) {
     return (nSize << 24) | nMantissa;
 }
 
-bool CheckProofOfWork(uint256 hash, uint32_t nBits) {
-    // Bug #47 Fix: Match Bitcoin Core approach
-    // Don't reject based on arbitrary MIN/MAX_DIFFICULTY_BITS
-    // Instead, validate target expansion and check against powLimit
+bool IsValidPoWTarget(uint32_t nBits, uint256& target) {
+    // Expand the compact target. CompactToBig already folds Bitcoin Core's
+    // SetCompact edge cases into a ZERO target: nCompact == 0, mantissa == 0,
+    // size == 0, and size > 32 (overflow). A zero target is rejected below.
+    target = CompactToBig(nBits);
 
-    // Convert compact difficulty to full target
-    uint256 target = CompactToBig(nBits);
-
-    // Check for zero target (invalid)
     bool isZero = true;
     for (int i = 0; i < 32; i++) {
         if (target.data[i] != 0) {
@@ -148,47 +146,147 @@ bool CheckProofOfWork(uint256 hash, uint32_t nBits) {
         return false;
     }
 
+    // powLimit: a compact nBits that expands
+    // to a target EASIER than the network's easiest allowed target must be
+    // rejected — Bitcoin Core's `bnTarget > UintToArith256(params.powLimit)`
+    // term. Without it, a header carrying an over-easy nBits (e.g. 0x2000ffff,
+    // or 0x20ffffff whose 32-byte mantissa expands to a near-all-ones target)
+    // passes hash < target trivially. This is the same bound the retarget code
+    // clamps to (MAX_DIFFICULTY_BITS, pow.h), so a rule-conformant chain can
+    // never produce a target above it; nBits == GetNextWorkRequired is enforced
+    // separately at arrival/fork-staging, this closes the header/orphan/basic-
+    // PoW seams that only ran hash < target.
+    //
+    // NOT ported: Core's fNegative rejection. Dilithion's CompactToBig masks
+    // the mantissa with 0x007fffff (bit 23 stripped) instead of flagging it, and
+    // 1,667 canonical DIL mainnet blocks (heights ~18,4xx, pre-
+    // compactEncodingFixHeight=18500) carry nBits with bit 23 set. Rejecting
+    // "negative" nBits would reject history => chain split. The masked
+    // interpretation is deterministic and STRICTER (smaller target), so it is
+    // kept as-is. Verified against the local DIL block DB (heights 0..55,819:
+    // 0 blocks with target > powLimit, 1,667 with bit 23 set) and by
+    // construction above (ASERT/EDA/retarget all clamp to MAX_DIFFICULTY_BITS).
+    static const uint256 powLimit = CompactToBig(MAX_DIFFICULTY_BITS);
+    if (HashLessThan(powLimit, target)) {   // target > powLimit
+        return false;
+    }
+    return true;
+}
+
+bool CheckProofOfWork(uint256 hash, uint32_t nBits) {
+    // Bug #47 Fix: Match Bitcoin Core approach
+    // Don't reject based on arbitrary MIN/MAX_DIFFICULTY_BITS
+    // Instead, validate target expansion and check against powLimit
+
+    // Convert compact difficulty to full target; reject zero / overflow /
+    // over-easy (target > powLimit) encodings — see IsValidPoWTarget.
+    uint256 target;
+    if (!IsValidPoWTarget(nBits, target)) {
+        return false;
+    }
+
     // Check if hash is less than target
     return HashLessThan(hash, target);
 }
+
+bool IsBlockVersionValidAtHeight(const CBlockHeader& header, int height)
+{
+    if (header.IsVDFBlock()) {
+        // VDF block before activation height is invalid.
+        return !Dilithion::g_chainParams || height >= Dilithion::g_chainParams->vdfActivationHeight;
+    }
+    // After VDF exclusive height, only VDF blocks are accepted.
+    return !Dilithion::g_chainParams || height < Dilithion::g_chainParams->vdfExclusiveHeight;
+}
+
+// One implementation for both verdicts: `identityOnly` stops right after the
+// identity prefix (CheckDFMPIdentity); false is CheckProofOfWorkDFMP itself.
+static bool CheckProofOfWorkDFMPImpl(
+    const CBlock& block,
+    const uint256& hash,
+    uint32_t nBits,
+    int height,
+    int activationHeight,
+    bool fInitialBlockDownload,
+    bool fCheckpointAnchored,
+    bool* pfStateUnavailable,
+    bool identityOnly);
 
 bool CheckProofOfWorkDFMP(
     const CBlock& block,
     const uint256& hash,
     uint32_t nBits,
     int height,
-    int activationHeight)
+    int activationHeight,
+    bool fInitialBlockDownload,
+    bool fCheckpointAnchored,
+    bool* pfStateUnavailable)
 {
+    return CheckProofOfWorkDFMPImpl(block, hash, nBits, height, activationHeight, fInitialBlockDownload,
+                                    fCheckpointAnchored, pfStateUnavailable, /*identityOnly=*/false);
+}
+
+DFMPIdentityVerdict CheckDFMPIdentity(
+    const CBlock& block,
+    const uint256& hash,
+    uint32_t nBits,
+    int height,
+    int activationHeight,
+    bool fInitialBlockDownload,
+    bool fCheckpointAnchored)
+{
+    bool stateUnavailable = false;
+    if (CheckProofOfWorkDFMPImpl(block, hash, nBits, height, activationHeight, fInitialBlockDownload,
+                                 fCheckpointAnchored, &stateUnavailable, /*identityOnly=*/true)) {
+        return DFMPIdentityVerdict::PASS;
+    }
+    return stateUnavailable ? DFMPIdentityVerdict::STATE_UNAVAILABLE : DFMPIdentityVerdict::FAIL;
+}
+
+static bool CheckProofOfWorkDFMPImpl(
+    const CBlock& block,
+    const uint256& hash,
+    uint32_t nBits,
+    int height,
+    int activationHeight,
+    bool fInitialBlockDownload,
+    bool fCheckpointAnchored,
+    bool* pfStateUnavailable,
+    bool identityOnly)
+{
+    // Default to "this IS a verdict about the block".
+    // Only the identity-DB-missing arm below flips it.
+    if (pfStateUnavailable) {
+        *pfStateUnavailable = false;
+    }
+
+    // Stateless version/height rules first (one definition, shared with the
+    // arrival-time advisory sites — see IsBlockVersionValidAtHeight).
+    if (!IsBlockVersionValidAtHeight(block, height)) {
+        return false;
+    }
+
+    // Convert compact difficulty to full target; reject zero / overflow /
+    // over-easy (target > powLimit) encodings — same predicate as the legacy
+    // CheckProofOfWork path so both seams agree (see IsValidPoWTarget).
+    //
+    // This runs BEFORE the VDF dispatch below. A VDF
+    // header's nBits is not hash-checked, but it still feeds chainwork /
+    // fork-choice, so a zero / overflow / over-easy encoding must be rejected
+    // on VDF headers too. History-safe: every canonical DilV header (genesis
+    // to live tip, verified via seed RPC) carries nBits == 0x1d00ffff, which
+    // passes this predicate — see the round-2b fold record.
+    uint256 baseTarget;
+    if (!IsValidPoWTarget(nBits, baseTarget)) {
+        return false;
+    }
+
     // VDF dispatch: version >= 4 blocks use VDF consensus, not RandomX PoW.
     // The actual VDF proof verification is done by CheckVDFProof() in the
     // block validation pipeline. Here we simply skip the hash-under-target
     // check for VDF blocks (their "PoW" is the VDF proof, not RandomX).
     if (block.IsVDFBlock()) {
-        if (Dilithion::g_chainParams && height >= Dilithion::g_chainParams->vdfActivationHeight) {
-            return true;  // VDF proof checked separately by CheckVDFProof() in the block validation pipeline
-        }
-        // VDF block before activation height is invalid.
-        return false;
-    }
-
-    // After VDF exclusive height, only VDF blocks are accepted.
-    if (Dilithion::g_chainParams && height >= Dilithion::g_chainParams->vdfExclusiveHeight) {
-        return false;  // Legacy RandomX blocks rejected after exclusive height
-    }
-
-    // Convert compact difficulty to full target
-    uint256 baseTarget = CompactToBig(nBits);
-
-    // Check for zero target (invalid)
-    bool isZero = true;
-    for (int i = 0; i < 32; i++) {
-        if (baseTarget.data[i] != 0) {
-            isZero = false;
-            break;
-        }
-    }
-    if (isZero) {
-        return false;
+        return true;  // VDF proof checked separately by CheckVDFProof() in the block validation pipeline
     }
 
     // Pre-activation: standard PoW check (no DFMP penalty)
@@ -204,7 +302,15 @@ bool CheckProofOfWorkDFMP(
     int dfmpAssumeValidHeight = Dilithion::g_chainParams ?
         Dilithion::g_chainParams->dfmpAssumeValidHeight : 0;
 
-    bool skipDFMPPenalty = (dfmpAssumeValidHeight > 0 && height <= dfmpAssumeValidHeight);
+    // SAME predicate as ConnectTip's DFMP-family skip.
+    // Height alone is not enough — a synced node handed an unanchored block
+    // at/below the assume-valid height must run the full check. Skip only
+    // when (positive AVH) && (height <= AVH) && (in IBD || checkpoint-
+    // anchored). Callers that cannot know IBD state leave both flags false
+    // (never skip). Base PoW (hash < baseTarget) runs on every path.
+    bool skipDFMPPenalty = ConnectPathMaySkipDFMPChecks(height, dfmpAssumeValidHeight,
+                                                        fInitialBlockDownload,
+                                                        fCheckpointAnchored);
 
     // DFMP v3.0 activation height (used for registration PoW and multi-layer penalty)
     int dfmpV3ActivationHeight = Dilithion::g_chainParams ?
@@ -232,6 +338,17 @@ bool CheckProofOfWorkDFMP(
 
     // Get coinbase transaction (first transaction in block)
     const CTransaction& coinbaseTx = *transactions[0];
+
+    // coinbaseTx.vin[0] is indexed below, so vin must be proven non-empty
+    // first. Require coinbase FORM (exactly one
+    // input, null prevout) here; a first tx that is not coinbase-form is
+    // invalid regardless, and ConnectBlockChecks/ApplyBlock reject it too.
+    if (!coinbaseTx.IsCoinBase()) {
+        std::cerr << "[DFMP] Block " << height
+                  << ": first transaction is not coinbase-form (vin.size()="
+                  << coinbaseTx.vin.size() << ")" << std::endl;
+        return false;
+    }
 
     // ========================================================================
     // DFMP v2.0: Mining Identity Key (MIK) Validation
@@ -289,6 +406,27 @@ bool CheckProofOfWorkDFMP(
             // DFMP Assume-Valid: Skip MIK lookup for historical blocks during IBD
             if (skipDFMPPenalty) {
                 return HashLessThan(hash, baseTarget);
+            }
+            // This is a statement
+            // about THIS NODE, not about the block. Branding it
+            // BLOCK_FAILED_VALID permanently exiles a rule-conformant block
+            // (and every descendant) because our own identity DB failed to
+            // open. Report state-unavailable so ConnectTip refuses the
+            // connect without persisting a verdict; the block stays
+            // retryable once the DB is back.
+            // The flag is gated on the block's OWN proof-of-work.
+            //
+            // This arm sits BEFORE the `HashLessThan(hash, baseTarget)` check
+            // at the end of the function, so state-unavailable must not
+            // launder a block that carries no work.
+            //
+            // A block that cannot even satisfy base PoW is a VERDICT about the
+            // block, not a statement about our node — it stays brandable and
+            // bannable regardless of the DB outage. Only a block that did the
+            // work, and which we merely cannot finish evaluating, is treated
+            // as state-unavailable.
+            if (pfStateUnavailable && HashLessThan(hash, baseTarget)) {
+                *pfStateUnavailable = true;
             }
             std::cerr << "[DFMP v2.0] Block " << height << ": Identity database not initialized" << std::endl;
             return false;
@@ -357,6 +495,12 @@ bool CheckProofOfWorkDFMP(
         }
     }
 
+    // End of the IDENTITY prefix (CheckDFMPIdentity). Everything below reads
+    // tip-relative heat / maturity state.
+    if (identityOnly) {
+        return true;
+    }
+
     // DFMP Assume-Valid: Skip penalty calculation for historical blocks during IBD
     // MIK signature was verified above - only skip the penalty multiplier
     if (skipDFMPPenalty) {
@@ -415,8 +559,9 @@ bool CheckProofOfWorkDFMP(
     // The gate predicate is single-sourced in DFMP::DfmpSaturatingMathActive
     // (src/dfmp/dfmp.cpp) so miner and validator cannot drift at the activation boundary.
     //
-    // BELOW the gate (the LIVE rule today — dfmpOverflowFixActivationHeight is 999999999 on
-    // all three chains) the legacy math is NOT merely "byte-identical"; it is byte-identical
+    // BELOW the gate (the live rule on each chain below its activation height — the heights
+    // live in core/chainparams.cpp, deliberately not restated here) the legacy math is NOT
+    // merely "byte-identical"; it is byte-identical
     // ONLY BECAUSE THE BUILD PASSES -fwrapv. The legacy heat exponential deliberately runs
     // int64 signed overflow past heat == effectiveFreeThreshold + 60, and relies on the
     // wrapped-negative product being caught by the floor in CalculateEffectiveTarget().
@@ -1118,7 +1263,8 @@ uint32_t GetNextWorkRequiredASERT(
     return nBitsNew;
 }
 
-uint32_t GetNextWorkRequired(const CBlockIndex* pindexLast, int64_t nBlockTime) {
+uint32_t GetNextWorkRequired(const CBlockIndex* pindexLast, int64_t nBlockTime, bool* pfAnchorMissing) {
+    if (pfAnchorMissing) *pfAnchorMissing = false;
     // Genesis block (or no previous block)
     if (pindexLast == nullptr) {
         return Dilithion::g_chainParams->genesisNBits;
@@ -1174,6 +1320,7 @@ uint32_t GetNextWorkRequired(const CBlockIndex* pindexLast, int64_t nBlockTime) 
         if (pindexAnchor == nullptr) {
             std::cerr << "[ASERT-v2] CRITICAL: Cannot find anchor block at height "
                       << anchorHeight << " — using previous difficulty" << std::endl;
+            if (pfAnchorMissing) *pfAnchorMissing = true;   // state unavailable, NOT a rule answer
             return pindexLast->header.nBits;
         }
         return GetNextWorkRequiredASERT(pindexLast, nBlockTime, pindexAnchor);
@@ -1184,6 +1331,7 @@ uint32_t GetNextWorkRequired(const CBlockIndex* pindexLast, int64_t nBlockTime) 
         if (pindexAnchor == nullptr) {
             std::cerr << "[ASERT] CRITICAL: Cannot find anchor block at height "
                       << anchorHeight << " — using previous difficulty" << std::endl;
+            if (pfAnchorMissing) *pfAnchorMissing = true;   // state unavailable, NOT a rule answer
             return pindexLast->header.nBits;
         }
         return GetNextWorkRequiredASERT(pindexLast, nBlockTime, pindexAnchor);
@@ -1438,22 +1586,38 @@ bool CheckBlockTimestamp(const CBlockHeader& block, const CBlockIndex* pindexPre
     // After activation, block.nTime must be >= prevBlock.nTime + minBlockTimestampGap.
     // This enforces minimum block spacing at the consensus level regardless of
     // miner behavior, preventing fast miners from outrunning the grace period.
+    //
+    // The predicate itself is
+    // CheckMinTimestampGap, shared with the CONNECT site (ConnectTip via
+    // ConnectPathCheckTimestampGap). This arrival-time call is defense-in-depth:
+    // it can only run when the parent is already indexed (pindexPrev != nullptr),
+    // so a block whose parent was unknown at arrival passes THROUGH here unjudged
+    // and is judged at connect, where pprev is always known. A null pindexPrev
+    // here is therefore "not judged yet", not "passed".
     if (pindexPrev != nullptr && Dilithion::g_chainParams) {
-        int minGap = Dilithion::g_chainParams->minBlockTimestampGap;
-        int gapActivation = Dilithion::g_chainParams->minBlockTimestampGapHeight;
-        if (minGap > 0 && blockHeight >= gapActivation) {
-            int64_t prevTime = static_cast<int64_t>(pindexPrev->nTime);
-            int64_t blockTime = static_cast<int64_t>(block.nTime);
-            if (blockTime < prevTime + minGap) {
-                std::cerr << "CheckBlockTimestamp(): block timestamp gap too small"
-                          << " (block time: " << block.nTime
-                          << ", prev time: " << pindexPrev->nTime
-                          << ", gap: " << (blockTime - prevTime)
-                          << "s, required: " << minGap << "s)" << std::endl;
-                return false;
-            }
+        const int minGap = Dilithion::g_chainParams->minBlockTimestampGap;
+        const int gapActivation = Dilithion::g_chainParams->minBlockTimestampGapHeight;
+        const int64_t prevTime = static_cast<int64_t>(pindexPrev->nTime);
+        const int64_t blockTime = static_cast<int64_t>(block.nTime);
+        if (!CheckMinTimestampGap(blockTime, prevTime, blockHeight, minGap, gapActivation)) {
+            std::cerr << "CheckBlockTimestamp(): block timestamp gap too small"
+                      << " (block time: " << block.nTime
+                      << ", prev time: " << pindexPrev->nTime
+                      << ", gap: " << (blockTime - prevTime)
+                      << "s, required: " << minGap << "s)" << std::endl;
+            return false;
         }
     }
 
     return true;
+}
+
+bool CheckMinTimestampGap(int64_t nTime, int64_t prevTime, int height,
+                          int minGap, int gapActivationHeight)
+{
+    // Rule not in force at this height: nothing to judge.
+    if (minGap <= 0 || height < gapActivationHeight) {
+        return true;
+    }
+    return nTime >= prevTime + static_cast<int64_t>(minGap);
 }

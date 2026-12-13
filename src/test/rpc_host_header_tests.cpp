@@ -11,6 +11,7 @@
 // REST-bypass rejection cases from the contract acceptance criteria.
 
 #include <rpc/host_validator.h>
+#include <rpc/csrf_header.h>
 
 #include <cassert>
 #include <iostream>
@@ -19,6 +20,7 @@
 
 using rpc::HostValidator;
 using rpc::SessionTokenStore;
+using rpc::HasCSRFHeader;
 
 static int g_checks = 0;
 #define CHECK(cond) do { \
@@ -43,6 +45,133 @@ static std::string MakeRequest(const std::string& method,
     r += "\r\n";
     r += body;
     return r;
+}
+
+// ---------------------------------------------------------------------------
+// CSRF header-block-only parsing, case-insensitive
+// name match. Exercises rpc::HasCSRFHeader directly (the SAME function
+// server.cpp calls), not a re-implementation.
+// ---------------------------------------------------------------------------
+static void TestCSRFHeaderParsing() {
+    std::cout << "CSRF header: header-block-only, case-insensitive name..." << std::endl;
+
+    // (1) Spoofing: no real header, but the body contains the
+    // literal header text as a JSON key -> must be REJECTED (the whole-
+    // request find() the old code used would have matched this).
+    {
+        std::string req =
+            "POST / HTTP/1.1\r\n"
+            "Content-Type: application/json\r\n"
+            "\r\n"
+            "{\"X-Dilithion-RPC:\":1,\"method\":\"getblockchaininfo\"}";
+        CHECK(!HasCSRFHeader(req));
+    }
+
+    // (2) RPC-9 case-insensitivity: both a fully-lowercase header name and
+    // Python urllib's title-cased spelling must be ACCEPTED.
+    {
+        std::string reqLower =
+            "POST / HTTP/1.1\r\n"
+            "x-dilithion-rpc: 1\r\n"
+            "\r\n";
+        CHECK(HasCSRFHeader(reqLower));
+
+        std::string reqTitleCase =
+            "POST / HTTP/1.1\r\n"
+            "X-Dilithion-Rpc: 1\r\n"
+            "\r\n";
+        CHECK(HasCSRFHeader(reqTitleCase));
+
+        // Mixed/odd casing beyond urllib's specific spelling.
+        std::string reqMixed =
+            "POST / HTTP/1.1\r\n"
+            "x-DILITHION-rpc: 1\r\n"
+            "\r\n";
+        CHECK(HasCSRFHeader(reqMixed));
+    }
+
+    // (3) Header text present ONLY after the blank line (i.e. in the body,
+    // with correct casing this time) -> must still be REJECTED; the body is
+    // never inspected regardless of how header-like it looks.
+    {
+        std::string req =
+            "POST / HTTP/1.1\r\n"
+            "Content-Type: application/json\r\n"
+            "\r\n"
+            "X-Dilithion-RPC: 1\r\n";
+        CHECK(!HasCSRFHeader(req));
+    }
+
+    // (4) Existing/canonical cases still pass: the exact original spelling
+    // used throughout this file's MakeRequest() helper, and the documented
+    // client contract value "1".
+    {
+        std::string req =
+            "POST / HTTP/1.1\r\n"
+            "X-Dilithion-RPC: 1\r\n"
+            "Content-Type: application/json\r\n"
+            "\r\n";
+        CHECK(HasCSRFHeader(req));
+    }
+
+    // No header at all -> rejected.
+    {
+        std::string req =
+            "POST / HTTP/1.1\r\n"
+            "Content-Type: application/json\r\n"
+            "\r\n"
+            "{\"method\":\"getblockchaininfo\"}";
+        CHECK(!HasCSRFHeader(req));
+    }
+
+    // A header whose NAME is a superstring/substring of the target name
+    // must not match (exact name length required, not a substring search).
+    {
+        std::string reqSuper =
+            "POST / HTTP/1.1\r\n"
+            "X-Dilithion-RPC-Extra: 1\r\n"
+            "\r\n";
+        CHECK(!HasCSRFHeader(reqSuper));
+
+        std::string reqSub =
+            "POST / HTTP/1.1\r\n"
+            "X-Dilithion-RP: 1\r\n"
+            "\r\n";
+        CHECK(!HasCSRFHeader(reqSub));
+    }
+
+    // Value is not validated -- an empty value after the colon still counts
+    // as "header present", matching the pre-existing contract (presence is
+    // sufficient).
+    {
+        std::string req =
+            "POST / HTTP/1.1\r\n"
+            "X-Dilithion-RPC:\r\n"
+            "\r\n";
+        CHECK(HasCSRFHeader(req));
+    }
+
+    // Header is the very first line in the block (no request line) and the
+    // request line itself (which has no colon) must not desync line
+    // boundaries for the header search that follows it.
+    {
+        std::string req =
+            "GET /wallet HTTP/1.1\r\n"
+            "Host: 127.0.0.1:8332\r\n"
+            "X-Dilithion-RPC: 1\r\n"
+            "\r\n";
+        CHECK(HasCSRFHeader(req));
+    }
+
+    // No blank-line terminator at all (truncated/pipelined read) -- the
+    // header, if present before EOF, must still be found; whole buffer is
+    // then treated as the header block.
+    {
+        std::string req = "POST / HTTP/1.1\r\nX-Dilithion-RPC: 1\r\n";
+        CHECK(HasCSRFHeader(req));
+    }
+
+    std::cout << "  ok" << std::endl;
 }
 
 // ---------------------------------------------------------------------------
@@ -276,6 +405,8 @@ enum class Dispatched {
     HostRejected,       // first gate rejected (403) — nothing else ran
     WalletHtmlServed,   // GET / or /wallet served WITH a minted token
     WalletHtmlRejected, // GET / or /wallet hit but non-loopback Host -> 403 (C-01)
+    MinerHtmlServed,    // GET /miner served WITH a minted token
+    MinerHtmlRejected,  // GET /miner refused (public API, non-loopback peer or Host) -> 403
     RestHandled,        // REST /api/v1/* path handled (Host gate passed)
     RpcAuthPath,        // fell through to the JSON-RPC auth path
 };
@@ -308,7 +439,28 @@ static Dispatched SimulateDispatch(const HostValidator& hv,
         return Dispatched::HostRejected;
     }
 
-    // --- GET /miner (skipped: irrelevant to token surface) ---
+    // NOTE: the miner arm of this model, and the miner assertions further down, run
+    // against SimulateDispatch (a copy of the dispatcher written in this file), not
+    // against production code. They document the intended rule; they are not evidence
+    // that CRPCServer::HandleClient follows it. The production page is exercised over
+    // a real socket in rpc_miner_page_tests, and the gate itself in
+    // rpc_token_page_gate_tests.
+    // --- GET /miner: carries a session token, so it follows the wallet page's
+    // rule exactly: public API refuses, then a loopback socket peer, then a
+    // loopback Host. A token is minted only when all three pass. ---
+    if (request.find("GET /miner") == 0) {
+        if (publicAPI || !HostValidator::IsLoopbackIP(peerIP) ||
+            !hostValidatorReady || !hv.IsRequestLoopbackHost(request)) {
+            return Dispatched::MinerHtmlRejected;
+        }
+        if (authConfigured) {
+            std::vector<uint8_t> rnd(32, 0x5B);
+            rnd[0] = static_cast<uint8_t>(now & 0xFF);
+            rnd[1] = static_cast<uint8_t>((now >> 8) & 0xFF);
+            servedTokenOut = tokens.Mint(rnd, now);
+        }
+        return Dispatched::MinerHtmlServed;
+    }
 
     // --- GET / or GET /wallet (server.cpp:1150): token-minting wallet HTML. ---
     if (request.find("GET /wallet") == 0 || request.find("GET / HTTP") == 0) {
@@ -470,14 +622,14 @@ static void TestHandleClientIntegration() {
     {
         HostValidator hv;
         // Default desktop allowlist (loopback names always allowed) — the
-        // attacker's spoofed `Host: localhost` PASSES both the general Host gate
+        // spoofed `Host: localhost` PASSES both the general Host gate
         // and the secondary loopback-Host gate, exactly as on a real node. The
-        // ONLY thing that stops the attack is the socket-peer check.
+        // ONLY thing that rejects the request is the socket-peer check.
         hv.Configure(8332, {});
         SessionTokenStore tokens(/*ttl=*/3600);
         std::string tok;
 
-        // (a) THE C-01b ATTACK: a NON-LOOPBACK socket peer (a remote attacker)
+        // (a) A NON-LOOPBACK socket peer
         //     sends `Host: localhost`. Host gates pass; socket-peer gate REJECTS.
         //     No wallet page, no token minted.
         Dispatched d = SimulateDispatch(hv, true, tokens, true,
@@ -571,6 +723,28 @@ static void TestHandleClientIntegration() {
         CHECK(d == Dispatched::HostRejected);
     }
 
+    // ---- GET /miner follows the wallet page's rule for session tokens. ----
+    // These assertions run against the in-file model (SimulateDispatch above), not
+    // production code; see the note at the model's miner arm.
+    {
+        HostValidator hv;
+        hv.Configure(8332, {});
+        SessionTokenStore tokens;
+        std::string tok;
+        const std::string req = MakeRequest("GET", "/miner", "127.0.0.1:8332");
+        CHECK(SimulateDispatch(hv, true, tokens, true, req, 1000, tok, "127.0.0.1", false) ==
+              Dispatched::MinerHtmlServed);
+        CHECK(!tok.empty());
+        // Public API: refused, even for a loopback peer with a loopback Host.
+        CHECK(SimulateDispatch(hv, true, tokens, true, req, 1001, tok, "127.0.0.1", true) ==
+              Dispatched::MinerHtmlRejected);
+        CHECK(tok.empty());
+        // Non-loopback peer with a loopback Host: refused.
+        CHECK(SimulateDispatch(hv, true, tokens, true, req, 1002, tok, "203.0.113.7", false) ==
+              Dispatched::MinerHtmlRejected);
+        CHECK(tok.empty());
+    }
+
     // ---- IsRequestLoopbackHost direct coverage: independent of allowlist. ----
     {
         HostValidator hv;
@@ -597,6 +771,7 @@ static void TestHandleClientIntegration() {
 
 int main() {
     std::cout << "=== rpc_host_header_tests ===" << std::endl;
+    TestCSRFHeaderParsing();
     TestHostBypassMatrix();
     TestAppliesToAllPaths();
     TestPublicApiAllowlist();

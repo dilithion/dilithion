@@ -287,6 +287,50 @@ BOOST_AUTO_TEST_CASE(corrupt_bad_version_cold_start) {
 
 // ---- C7: corrupted footer -> cold start ----------------------------
 
+// Read the file's final byte.
+static uint8_t ReadLastByte(const std::filesystem::path& fp) {
+    const auto size = std::filesystem::file_size(fp);
+    std::ifstream f(fp.string(), std::ios::binary);
+    f.seekg(static_cast<std::streamoff>(size) - 1);
+    char c = 0;
+    f.read(&c, 1);
+    return static_cast<uint8_t>(c);
+}
+
+// Corrupt the file's final byte by writing the complement of what is there
+// (orig ^ 0xFF), so the byte is guaranteed to change. Returns the new value.
+static uint8_t CorruptLastByte(const std::filesystem::path& fp) {
+    const auto size = std::filesystem::file_size(fp);
+    const uint8_t original = ReadLastByte(fp);
+    const uint8_t flipped = static_cast<uint8_t>(original ^ 0xFF);
+    std::fstream f(fp.string(), std::ios::binary | std::ios::in | std::ios::out);
+    f.seekp(static_cast<std::streamoff>(size) - 1);
+    f.write(reinterpret_cast<const char*>(&flipped), 1);
+    return flipped;
+}
+
+// Deterministic proof of the flake fix: for EVERY possible original byte
+// value (including the old fixed constant 0xCC), the corruption changes the
+// file. The old code (write 0xCC) leaves the file unchanged when the byte is
+// 0xCC, which is exactly the ~1/256 CI failure.
+BOOST_AUTO_TEST_CASE(corrupt_last_byte_always_changes_file) {
+    TempDir scope("corrupt_always_changes");
+    const auto fp = scope.path() / "probe.bin";
+    for (int v = 0; v < 256; ++v) {
+        {
+            std::ofstream o(fp.string(), std::ios::binary | std::ios::trunc);
+            const char buf[3] = {0x11, 0x22, static_cast<char>(v)};
+            o.write(buf, 3);
+        }
+        const uint8_t after = CorruptLastByte(fp);
+        BOOST_REQUIRE_MESSAGE(after != static_cast<uint8_t>(v),
+                              "byte " << v << " not changed");
+        BOOST_REQUIRE_EQUAL(ReadLastByte(fp), after);
+        BOOST_REQUIRE_EQUAL(std::filesystem::file_size(fp), 3u);
+    }
+}
+
+
 BOOST_AUTO_TEST_CASE(corrupt_footer_cold_start) {
     TempDir scope("corrupt_footer");
 

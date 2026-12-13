@@ -31,7 +31,7 @@
 
 ```bash
 # Navigate to project directory
-cd C:\Users\will\dilithion
+cd <repo>
 
 # Ensure we're on the right branch
 git checkout standalone-implementation
@@ -431,7 +431,7 @@ sudo journalctl -u dilithion -f
 
 ```bash
 # On local machine
-cd C:\Users\will\dilithion
+cd <repo>
 ```
 
 **Check if seed nodes are hardcoded in net/dns.cpp or similar:**
@@ -713,7 +713,7 @@ nohup ./monitor.sh > monitor.log 2>&1 &
 
 **Create a testing log:**
 
-**C:\Users\will\dilithion\TESTNET-RESULTS.md**
+**<repo>\TESTNET-RESULTS.md**
 
 Document:
 - Start time
@@ -753,7 +753,7 @@ Document:
 ### Step 5.1: Merge to Main Branch
 
 ```bash
-cd C:\Users\will\dilithion
+cd <repo>
 
 # Ensure standalone-implementation is clean
 git status

@@ -10,7 +10,7 @@ All code and documentation is complete. Follow these steps to make the testnet p
 
 Run in PowerShell:
 ```powershell
-cd C:\Users\will\dilithion
+cd <repo>
 git push origin main
 ```
 
@@ -30,7 +30,7 @@ git push origin main
 
 In WSL/Bash:
 ```bash
-cd /mnt/c/Users/will/dilithion
+cd <repo>
 bash create-github-release.sh
 ```
 

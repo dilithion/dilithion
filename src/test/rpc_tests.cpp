@@ -9,6 +9,7 @@
 #include <consensus/chain.h>
 #include <net/sock.h>
 
+#include <atomic>
 #include <iostream>
 #include <sstream>
 #include <thread>
@@ -464,6 +465,108 @@ bool TestGeneralRPCs() {
     return true;
 }
 
+// v4.6.0 lane E, item E5 (the RPC-lifecycle Stop() re-entrancy row). A SECOND
+// Stop() must not return while the FIRST caller is still joining the workers.
+//
+// Before the fix, Stop() began with an unlocked `if (!m_running) return;`.
+// SignalHandler called Stop() on its own thread; if it cleared m_running first,
+// main's Stop() returned at that check at once and main walked on into
+// ReleaseNodeIndexes / database close with a request still executing.
+//
+// Deterministic, no timing assumption in the passing direction: a client
+// connects and sends NOTHING, so the only worker is parked in recv() inside
+// HandleClient until THIS test closes the socket (the server's own receive
+// timeout is 10 s; the test releases it well inside that). Caller A's Stop()
+// is therefore stuck joining that worker; caller B's Stop() can only return
+// after the release. The mutant (the pre-fix early return) returns B at once,
+// which is observed as "B returned before the release".
+bool TestConcurrentStopWaitsForFirstCallersJoins() {
+    cout << "\nTesting a second Stop() waits for the first caller's joins (E5)..." << endl;
+
+    const uint16_t port = 18437;
+    CRPCServer server(port);
+    server.SetThreadPoolSize(1);
+    if (!PrepareServer(server, "stopwait")) return false;
+    if (!server.Start()) { ReportStartFailure(); return false; }
+
+    struct sockaddr_storage ss;
+    socklen_t ss_len;
+    if (!CSock::FillSockAddr("127.0.0.1", port, ss, ss_len)) {
+        cout << "  ✗ could not build the client address" << endl;
+        server.Stop();
+        return false;
+    }
+    int client = socket(ss.ss_family, SOCK_STREAM, 0);
+    if (client < 0 || connect(client, (struct sockaddr*)&ss, ss_len) < 0) {
+        cout << "  ✗ client could not connect" << endl;
+        if (client >= 0) closesocket(client);
+        server.Stop();
+        return false;
+    }
+
+    // PRECONDITION 1: the worker is inside HandleClient with our socket.
+    bool in_flight = false;
+    for (int i = 0; i < 500 && !in_flight; ++i) {
+        in_flight = (server.GetRequestsInFlight() == 1);
+        if (!in_flight) this_thread::sleep_for(chrono::milliseconds(10));
+    }
+    if (!in_flight) {
+        cout << "  ✗ PRECONDITION: no worker picked up the idle client within 5 s --"
+             << " the arm cannot discriminate" << endl;
+        closesocket(client);
+        server.Stop();
+        return false;
+    }
+
+    std::atomic<bool> released{false};
+    std::atomic<bool> a_done{false};
+    std::atomic<bool> b_done{false};
+    std::atomic<bool> b_saw_release{false};
+
+    std::thread a([&] { server.Stop(); a_done.store(true); });
+    // A is inside Stop() once it has cleared m_running.
+    for (int i = 0; i < 500 && server.IsRunning(); ++i) {
+        this_thread::sleep_for(chrono::milliseconds(10));
+    }
+    // PRECONDITION 2: A is blocked in the joins, i.e. a worker is in flight.
+    this_thread::sleep_for(chrono::milliseconds(200));
+    const bool a_blocked = !a_done.load();
+
+    std::thread b([&] {
+        server.Stop();
+        b_saw_release.store(released.load());
+        b_done.store(true);
+    });
+    this_thread::sleep_for(chrono::milliseconds(300));
+    const bool b_returned_early = b_done.load();
+
+    released.store(true);
+    closesocket(client);   // the worker's recv() returns; its join can complete
+    a.join();
+    b.join();
+
+    bool ok = true;
+    if (!a_blocked) {
+        cout << "  ✗ PRECONDITION: the first Stop() returned while a worker was"
+             << " parked in recv() -- the arm cannot discriminate" << endl;
+        ok = false;
+    }
+    if (b_returned_early || !b_saw_release.load()) {
+        cout << "  ✗ a SECOND Stop() returned while the first caller was still"
+             << " joining a worker in flight (lane E, item E5)" << endl;
+        ok = false;
+    }
+    if (server.GetRequestsInFlight() != 0 || server.IsRunning()) {
+        cout << "  ✗ after both Stop() calls returned, a request is still in"
+             << " flight or the server still reports running" << endl;
+        ok = false;
+    }
+    if (ok) {
+        cout << "  ✓ the second Stop() waited for the first caller's joins" << endl;
+    }
+    return ok;
+}
+
 int main() {
 #ifdef _WIN32
     WSADATA wsaData;
@@ -483,6 +586,7 @@ int main() {
     allPassed &= TestMiningRPCs();
     allPassed &= TestGeneralRPCs();
     allPassed &= TestSecurityGatesReject();
+    allPassed &= TestConcurrentStopWaitsForFirstCallersJoins();
 
     cout << endl;
     cout << "======================================" << endl;

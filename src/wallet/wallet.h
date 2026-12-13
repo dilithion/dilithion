@@ -25,6 +25,23 @@
 class CWalletWAL;
 class CWalletRecovery;  // CID 1675307 FIX: Forward declaration for friend class
 
+// A transaction whose id falls in the reserved range (tier G11) is signed again;
+// signing is randomised, so the id changes. `inRange(tx)` says whether the
+// current id is in the range; `signAgain(tx)` signs the transaction again in
+// place and returns false on failure. At most 3 extra signings are made.
+template <typename InRange, typename SignAgain>
+bool ResignWhileIdReserved(CTransaction& tx, InRange inRange, SignAgain signAgain, std::string& error)
+{
+    for (int extra = 0; inRange(tx); ++extra) {
+        if (extra == 3) {
+            error = "Could not sign a transaction whose id is outside the reserved range";
+            return false;
+        }
+        if (!signAgain(tx)) return false;
+    }
+    return true;
+}
+
 // Dilithium3 parameters (balanced security/performance)
 static const size_t DILITHIUM_PUBLICKEY_SIZE = 1952;
 static const size_t DILITHIUM_SECRETKEY_SIZE = 4032;
@@ -515,6 +532,18 @@ private:
 
     // HD wallet private helpers - assume caller already holds cs_wallet lock
     bool DeriveAndCacheHDAddress(const CHDKeyPath& path);
+    /**
+     * WAL-1 / look-ahead top-up (the idiom of Bitcoin Core's
+     * AddToWalletIfInvolvingMe -> MarkUnusedAddresses -> TopUp): a transaction output
+     * that pays to an HD address marks it used. The chain's next index moves past it
+     * and HD_GAP_LIMIT further addresses are derived, so later transactions of the same
+     * rescan that pay to them are recognised. `walletPubKeyHashes` is the caller's
+     * lookup set, extended with every address derived here. A locked wallet cannot
+     * derive: it records m_hdTopUpSkippedLocked instead. Caller holds cs_wallet.
+     */
+    void MarkHDAddressUsedAndTopUpUnlocked(const CDilithiumAddress& used,
+                                           std::set<std::vector<uint8_t>>& walletPubKeyHashes);
+    bool m_hdTopUpSkippedLocked = false;
     bool EncryptHDMasterKey();
     bool DecryptHDMasterKey(CHDExtendedKey& decrypted) const;
     bool EncryptMnemonic(const std::string& mnemonic);
@@ -1116,6 +1145,12 @@ public:
      */
     size_t ScanHDChains(class CUTXOSet& utxo_set);
 
+    /** True when a rescan met a payment to an HD address it could not top up behind
+     *  because the wallet was locked (addresses past the pre-derived window may be
+     *  missed until it is unlocked and rescanned). Cleared by ClearHDTopUpSkipped(). */
+    bool HDTopUpSkippedLocked() const { std::lock_guard<std::mutex> lock(cs_wallet); return m_hdTopUpSkippedLocked; }
+    void ClearHDTopUpSkipped() { std::lock_guard<std::mutex> lock(cs_wallet); m_hdTopUpSkippedLocked = false; }
+
     /**
      * Check if this is an HD wallet
      * CID 1675320 FIX: Thread-safe accessor - acquires lock before reading member variable
@@ -1387,7 +1422,7 @@ public:
     /**
      * Get wallet's immature coinbase balance
      *
-     * Calculates total balance from immature coinbase outputs (not yet 100 confirmations).
+     * Calculates total balance from immature coinbase outputs (not yet at the maturity of the coin: 100 confirmations, or 6 for DilV coins created below v460ActivationHeight).
      * Thread-safe.
      *
      * @param utxo_set UTXO set to query
@@ -1461,6 +1496,19 @@ public:
      * Thread-safe: Acquires cs_wallet lock
      */
     bool GetSentTransaction(const uint256& txid, CSentTx& out) const;
+
+    /**
+     * Confirmation height the wallet itself recorded for a transaction it
+     * owns: a sent transaction (mapSentTx) or any received output of the
+     * txid (mapWalletTx). Read-only; RPC gettransaction uses it to name the
+     * one block to read, so a wallet transaction resolves without a txindex.
+     *
+     * @param txid Transaction ID
+     * @param heightOut On success, the recorded block height (always > 0)
+     * @return true if the wallet records the txid as confirmed
+     * Thread-safe: Acquires cs_wallet lock
+     */
+    bool GetWalletTxHeight(const uint256& txid, uint32_t& heightOut) const;
 
     /**
      * Check if a specific tx output belongs to this wallet (and, if so,

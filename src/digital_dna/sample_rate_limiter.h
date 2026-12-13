@@ -171,6 +171,42 @@ private:
     std::set<std::array<uint8_t, 32>> replay_set_;
 };
 
+/**
+ * Throttle for the "first-seen registration dropped" log line: at most one line per
+ * peer per 60 s. The map has a hard bound: once it is full, expired entries are
+ * purged, and if it is still full a new peer is neither tracked nor logged.
+ */
+class DropLogThrottle {
+public:
+    static constexpr size_t MAX_ENTRIES = 1024;
+    static constexpr uint64_t INTERVAL_SEC = 60;
+
+    // True if the caller should emit a log line for this peer now.
+    bool should_log(int peer_id, uint64_t now_sec) {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = last_.find(peer_id);
+        if (it != last_.end() && now_sec - it->second < INTERVAL_SEC) return false;
+        if (it == last_.end() && last_.size() >= MAX_ENTRIES) {
+            for (auto e = last_.begin(); e != last_.end();) {
+                if (now_sec - e->second >= INTERVAL_SEC) e = last_.erase(e);
+                else ++e;
+            }
+            if (last_.size() >= MAX_ENTRIES) return false;
+        }
+        last_[peer_id] = now_sec;
+        return true;
+    }
+
+    size_t size() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return last_.size();
+    }
+
+private:
+    mutable std::mutex mu_;
+    std::map<int, uint64_t> last_;
+};
+
 } // namespace digital_dna
 
 #endif // DILITHION_DIGITAL_DNA_SAMPLE_RATE_LIMITER_H

@@ -56,7 +56,15 @@ void CSignatureBatchVerifier::Stop() {
         return;  // Already stopped
     }
 
-    m_running.store(false);
+    // v4.6.0 lane E (lost wakeup): the flag is written under m_queue_mutex,
+    // which each worker holds while it checks its wait predicate before an
+    // UNTIMED wait; the notify follows the release. An unlocked store + notify
+    // could land between the check and the wait and be lost, and the join
+    // below never returned.
+    {
+        std::lock_guard<std::mutex> lock(m_queue_mutex);
+        m_running.store(false);
+    }
 
     // Wake all workers
     m_queue_cv.notify_all();

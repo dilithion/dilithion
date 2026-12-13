@@ -36,8 +36,14 @@ cp /mingw64/bin/libwinpthread-1.dll "${RELEASE_DIR}/"   || { echo "ERROR: libwin
 cp /mingw64/bin/libgcc_s_seh-1.dll  "${RELEASE_DIR}/"   || { echo "ERROR: libgcc_s_seh-1.dll"; exit 1; }
 cp /mingw64/bin/libstdc++-6.dll     "${RELEASE_DIR}/"   || { echo "ERROR: libstdc++-6.dll"; exit 1; }
 cp /mingw64/bin/libleveldb.dll      "${RELEASE_DIR}/"   || { echo "ERROR: libleveldb.dll"; exit 1; }
-cp /mingw64/bin/libcrypto-3-x64.dll "${RELEASE_DIR}/"   || { echo "ERROR: libcrypto-3-x64.dll"; exit 1; }
-cp /mingw64/bin/libssl-3-x64.dll    "${RELEASE_DIR}/"   || { echo "ERROR: libssl-3-x64.dll"; exit 1; }
+# OpenSSL: copy the libssl/libcrypto DLLs the node actually imports. Their names
+# carry the OpenSSL major (libssl-3-x64.dll, libssl-4-x64.dll), so read them from
+# the exe instead of naming one version.
+OPENSSL_DLLS=$(objdump -p dilv-node.exe | awk '/DLL Name/ {print $3}' | grep -i -E '^lib(ssl|crypto)-[0-9]+(-x64)?\.dll$')
+[ "$(echo ${OPENSSL_DLLS} | wc -w)" -eq 2 ] || { echo "ERROR: expected dilv-node.exe to import one libssl and one libcrypto DLL, found: ${OPENSSL_DLLS:-none}"; exit 1; }
+for dll in ${OPENSSL_DLLS}; do
+    cp "/mingw64/bin/${dll}" "${RELEASE_DIR}/" || { echo "ERROR: Failed to copy ${dll}"; exit 1; }
+done
 cp /mingw64/bin/libminiupnpc.dll    "${RELEASE_DIR}/"   || { echo "ERROR: libminiupnpc.dll"; exit 1; }
 cp /mingw64/bin/libgmp-10.dll       "${RELEASE_DIR}/"   || { echo "ERROR: libgmp-10.dll"; exit 1; }
 echo "   [SUCCESS] All 8 DLLs copied successfully"

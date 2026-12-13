@@ -1,0 +1,550 @@
+{
+  "_meta": {
+    "generated": "2026-08-20",
+    "purpose": "Machine-checkable inventory of every known consumer of the Dilithion JSON-RPC API, the credential identity each authenticates with, and the exact methods each calls. Consumed by scripts/check_rpc_consumer_coverage.py so CI fails when a permission-map change makes a method unreachable by the credential its real consumer uses.",
+    "incident": "Purpose: the known-default credential maps to ROLE_PUBLIC_SERVICE (0x000D = READ_BLOCKCHAIN|READ_MEMPOOL|READ_MINING). Any method not in m_methodPermissions fails closed to admin-only, so a permission change must be validated against the node's dependants (the consumers listed here), not only against the node.",
+    "credential_values": {
+      "published-default": "rpc:rpc -- the compiled-in / documented default. CRPCPermissions::IsKnownDefaultCredential demotes it to ROLE_PUBLIC_SERVICE unconditionally (src/rpc/permissions.cpp:476-484). There is NO loopback exemption: the mask is the same for every caller.",
+      "rotated-admin": "an operator-set unique rpcpassword; authenticates as ROLE_ADMIN.",
+      "session-token": "the node-minted, server-validated same-origin token used as `__token__:<tok>`; loopback-only, ROLE_ADMIN.",
+      "none": "no Authorization header is sent at all.",
+      "configurable": "credential is supplied by the operator/user at run time (env var, CLI flag, localStorage, or a form field); the default may or may not be a published default -- see notes."
+    },
+    "how_to_regenerate": "By grep, not by memory. Explorer: `grep -rn 'dilithionRPC(' explorer/api/*.php` plus the per-file curl handles in nodes.php / metrics_helpers.php. Bridge: `grep -n '_call(\"' bridge/relayer/*.py`. Bundled UI: `grep -n \"rpcCall('\" src/api/*_html.h website/*.html`. Everything else: `grep -rln 'rpc:rpc\\|cnBjOnJwYw\\|jsonrpc' --include=*.sh --include=*.bat --include=*.py --include=*.php --include=*.js --include=*.html .`",
+    "intentionally_admin_only": {
+      "_comment": "Methods that are DELIBERATELY unreachable by the published default and must NEVER be widened. Where a published-default consumer actually calls one, it also appears in accepted_breakages against that consumer. Listed here as policy, so the decision survives even if the calling consumer changes.",
+      "getwalletinfo": "Unmapped -> fail-closed to ROLE_ADMIN. Wallet state is not public. Called by node-miner-ui and scripts-consolidate-wallet.",
+      "getminingaddress": "Unmapped -> fail-closed. Reveals the operator's mining payout address. Called by node-miner-ui.",
+      "estimatesendfee": "Unmapped -> fail-closed. Wallet-scoped fee estimation over the operator's own UTXO set. Called by node-miner-ui.",
+      "setminingthreads": "Unmapped -> fail-closed. State-changing mining control. Called by node-miner-ui.",
+      "consolidateutxos": "Unmapped -> fail-closed. Spends from the operator's wallet. Called by scripts-consolidate-wallet (published-default) and by node-wallet-ui (session-token, out of scope for this gate). NOT called by node-miner-ui.",
+      "getdfmpinfo": "Unmapped -> fail-closed. Called ONLY by node-wallet-ui, which authenticates with a node-minted admin session token, so no published-default consumer reaches it today and it has no accepted_breakages entry."
+    },
+    "not_rpc_consumers": [
+      "explorer/api/address.php -- reads the node REST API on port 8334, not JSON-RPC.",
+      "explorer/api/financial.php -- fetches dexscreener over HTTPS; requires rpc.php only for getChainConfig()/sendJSON().",
+      "explorer/api/_v0_shapes.php -- shape helpers, require_once'd; makes no RPC call of its own.",
+      "website/api/stats.php -- polls each seed's REST /api/stats on port 8334, no JSON-RPC and no auth header.",
+      "bridge/relayer/arb_bot.py -- web3/Base only, no Dilithion RPC.",
+      "start-mining.sh / START-MINING.bat / start-dilv-mining.sh / START-DILV-MINING.bat -- headless miner launchers; they check that curl exists but make no RPC call."
+    ]
+  },
+
+  "consumers": [
+    {
+      "id": "explorer-blocks",
+      "label": "Block Explorer -- block list & single block",
+      "paths": ["explorer/api/blocks.php", "explorer/api/rpc.php"],
+      "credential": "published-default",
+      "target": "local",
+      "dynamic_methods": false,
+      "methods": ["getblock", "getblockhash", "getblockcount"],
+      "notes": "Goes through dilithionRPC() in explorer/api/rpc.php, which builds `Authorization: Basic base64('rpc:' . dil_rpc_pw($port))`. dil_rpc_pw reads /etc/dilithion/explorer-rpc-creds and FALLS BACK to the literal password 'rpc' when that file is absent or has no entry for the port -- so the deployed default identity is rpc:rpc. No fallback path: an auth failure blanks the page."
+    },
+    {
+      "id": "explorer-charts",
+      "label": "Block Explorer -- charts (sampled block series)",
+      "paths": ["explorer/api/charts.php"],
+      "credential": "published-default",
+      "target": "local",
+      "dynamic_methods": false,
+      "methods": ["getblockcount", "getblockhash", "getblock"],
+      "notes": "Samples blocks across the chain. No fallback -- hard break if any of the three is unreachable."
+    },
+    {
+      "id": "explorer-holders",
+      "label": "Block Explorer -- rich list / top holders page",
+      "paths": ["explorer/api/holders.php"],
+      "credential": "published-default",
+      "target": "local",
+      "dynamic_methods": false,
+      "methods": ["gettopholders", "getblockchaininfo"],
+      "notes": "gettopholders is one of the four explorer methods tracked by this inventory. No fallback -- hard break."
+    },
+    {
+      "id": "explorer-mempool",
+      "label": "Block Explorer -- mempool page",
+      "paths": ["explorer/api/mempool.php"],
+      "credential": "published-default",
+      "target": "local",
+      "dynamic_methods": false,
+      "methods": ["getmempoolinfo", "getrawmempool"],
+      "notes": "Both are READ_MEMPOOL, inside ROLE_PUBLIC_SERVICE."
+    },
+    {
+      "id": "explorer-metrics-helpers",
+      "label": "Block Explorer -- shared metrics helpers (incl. remote peer topology)",
+      "paths": ["explorer/api/metrics_helpers.php"],
+      "credential": "published-default",
+      "target": "both",
+      "dynamic_methods": false,
+      "methods": ["getblockhash", "getblock", "getpeerinfo"],
+      "notes": "getblockhash/getblock go to the local node via dilithionRPC(). getpeerinfo is a separate curl batch to the four seeds at metrics_helpers.php:183, using the explorer's configured credential for every non-127.0.0.1 host (metrics_helpers.php:190)."
+    },
+    {
+      "id": "explorer-miners",
+      "label": "Block Explorer -- miner distribution page",
+      "paths": ["explorer/api/miners.php"],
+      "credential": "published-default",
+      "target": "local",
+      "dynamic_methods": false,
+      "methods": ["getblockcount", "getblockhash", "getblock"],
+      "notes": "Walks back from the tip with verbosity 2. No fallback."
+    },
+    {
+      "id": "explorer-nodes",
+      "label": "Block Explorer -- live seed-node status strip",
+      "paths": ["explorer/api/nodes.php"],
+      "credential": "published-default",
+      "target": "remote-seeds",
+      "dynamic_methods": false,
+      "methods": ["getblockchaininfo", "getconnectioncount", "getnetworkinfo"],
+      "notes": "Explorer node strip. Sends one JSON-RPC BATCH of all three methods to each of the four mainnet seeds. Auth is `base64('rpc:' . ($host === '127.0.0.1' ? dil_rpc_pw($port) : 'rpc'))` (nodes.php:96) -- the credential used for non-local hosts is the explorer's configured one. getconnectioncount must be mapped, or the whole strip reports every node offline. No fallback -- hard break."
+    },
+    {
+      "id": "explorer-search",
+      "label": "Block Explorer -- search box (height / hash / txid / address prefix)",
+      "paths": ["explorer/api/search.php"],
+      "credential": "published-default",
+      "target": "local",
+      "dynamic_methods": false,
+      "methods": ["getblockhash", "getblock", "gettransaction", "gettopholders"],
+      "notes": "NO FALLBACK for gettransaction (search.php:52) -- unlike tx.php there is no getrawtransaction retry, so a txid search returns 'not found' rather than degrading. gettopholders is used for address-prefix search (search.php:79)."
+    },
+    {
+      "id": "explorer-stats",
+      "label": "Block Explorer -- headline network stats",
+      "paths": ["explorer/api/stats.php"],
+      "credential": "published-default",
+      "target": "local",
+      "dynamic_methods": false,
+      "methods": ["getblockchaininfo", "getconnectioncount", "getchaintips", "getmikdistribution", "getblockhash", "getblock", "getholdercount", "getnetworkinfo"],
+      "notes": "Three of the four tracked explorer methods (getconnectioncount, getmikdistribution, getholdercount) are on this one page. No fallback."
+    },
+    {
+      "id": "explorer-stream",
+      "label": "Block Explorer -- SSE live stream (new blocks + new mempool txs)",
+      "paths": ["explorer/api/stream.php"],
+      "credential": "published-default",
+      "target": "local",
+      "dynamic_methods": false,
+      "methods": ["getblockcount", "getblockhash", "getrawmempool", "getblock", "getrawtransaction", "gettransaction"],
+      "notes": "Long-lived SSE loop. gettransaction (stream.php:158) is the SECOND leg of a fallback: getrawtransaction is tried first (stream.php:156), so losing gettransaction degrades new-tx detail rather than killing the stream."
+    },
+    {
+      "id": "explorer-supply",
+      "label": "Block Explorer -- supply / emission page",
+      "paths": ["explorer/api/supply.php"],
+      "credential": "published-default",
+      "target": "local",
+      "dynamic_methods": false,
+      "methods": ["getblockchaininfo", "getmikdistribution"],
+      "notes": "getmikdistribution has no fallback."
+    },
+    {
+      "id": "explorer-transactions",
+      "label": "Block Explorer -- recent transactions list",
+      "paths": ["explorer/api/transactions.php"],
+      "credential": "published-default",
+      "target": "local",
+      "dynamic_methods": false,
+      "methods": ["getblockcount", "getblockhash", "getblock"],
+      "notes": "Walks recent blocks at verbosity 2 to build the tx list. No fallback."
+    },
+    {
+      "id": "explorer-tx",
+      "label": "Block Explorer -- single transaction page",
+      "paths": ["explorer/api/tx.php"],
+      "credential": "published-default",
+      "target": "local",
+      "dynamic_methods": false,
+      "methods": ["gettransaction", "getrawtransaction"],
+      "notes": "HAS A getrawtransaction FALLBACK: tx.php:44 tries gettransaction, tx.php:47 falls back to getrawtransaction (which IS public-service-reachable). So losing gettransaction degrades this page rather than breaking it -- unlike explorer-search."
+    },
+    {
+      "id": "explorer-warmup-total-tx",
+      "label": "Block Explorer -- total-tx cache warmer (cron)",
+      "paths": ["explorer/api/warmup_total_tx.php"],
+      "credential": "published-default",
+      "target": "local",
+      "dynamic_methods": false,
+      "methods": ["getblockchaininfo", "getblockhash", "getblock"],
+      "notes": "Background full-chain scan at verbosity 0 that populates the cache the public pages read. Failure is silent -- stale counters, no error page."
+    },
+
+    {
+      "id": "bridge-relayer",
+      "label": "Bridge relayer daemon (DIL + DilV legs)",
+      "paths": ["bridge/relayer/relayer.py", "bridge/relayer/dilithion_rpc.py", "bridge/relayer/config.py"],
+      "credential": "published-default",
+      "target": "local",
+      "dynamic_methods": false,
+      "methods": ["getblockcount", "getblockhash", "getblock", "getblockchaininfo", "getrawtransaction", "getbalance", "listtransactions", "gettransaction", "sendtoaddress", "validateaddress"],
+      "notes": "config.py:16-17 defaults RPC_USER/RPC_PASSWORD to \"rpc\"/\"rpc\", so an operator who does not set the env vars runs the relayer as the published default. The relayer is a WALLET consumer (it holds and spends bridge funds), so it fundamentally needs a rotated admin credential -- the published default cannot work for it and must not be made to. Listed here so a permission change is measured against it rather than discovered by a stuck bridge."
+    },
+    {
+      "id": "bridge-rpc-client-unused-wrappers",
+      "label": "Bridge RPC client library -- wrappers defined but not called by the relayer loop",
+      "paths": ["bridge/relayer/dilithion_rpc.py"],
+      "credential": "published-default",
+      "target": "local",
+      "dynamic_methods": false,
+      "methods": ["gettxout", "rescanblockchain"],
+      "notes": "DilithionRPC.get_tx_out (line 121) and DilithionRPC.rescan_wallet (line 167) exist on the client but no call site in relayer.py reaches them today. Tracked separately so they do not inflate the relayer's real surface, and because rescan_wallet calls a method the node does not register at all."
+    },
+    {
+      "id": "bridge-send-deposit",
+      "label": "Bridge deposit sender (operator CLI)",
+      "paths": ["bridge/relayer/send_bridge_deposit.py"],
+      "credential": "published-default",
+      "target": "local",
+      "dynamic_methods": false,
+      "methods": ["listunspent", "signrawtransaction", "sendrawtransaction"],
+      "notes": "HARDCODES the credential: `DilithionRPC(f\"http://127.0.0.1:{port}\", \"rpc\", \"rpc\", chain)` at send_bridge_deposit.py:177 -- it does not read config.py's env vars, so it cannot be pointed at a rotated admin credential without a code edit. It builds, signs and broadcasts a real spend, so it needs wallet+mempool write; the published default can never grant that. The hardcoding is the latent bug, not the permission mask."
+    },
+
+    {
+      "id": "seed-attestation",
+      "label": "Node-internal MIK seed attestation client",
+      "paths": ["src/attestation/seed_attestation.cpp"],
+      "credential": "published-default",
+      "target": "remote-seeds",
+      "dynamic_methods": false,
+      "methods": ["getmikattestation"],
+      "notes": "Hardcodes `Authorization: Basic cnBjOnJwYw==` (base64 of rpc:rpc) at seed_attestation.cpp:1265 and issues getmikattestation at :1344 against the seeds. This is the exact reason IsKnownDefaultCredential demotes rather than rejects: the credential is compiled into shipped miner binaries and the attestation quorum is 3-of-4, so revoking it would break MIK registration network-wide with no config fix available. getmikattestation is mapped to READ_MINING, which IS inside ROLE_PUBLIC_SERVICE -- this is the one published-default consumer the demotion was explicitly designed to keep working."
+    },
+
+    {
+      "id": "node-miner-ui",
+      "label": "Bundled miner dashboard served by the node at /miner",
+      "paths": ["src/api/miner_html.h", "website/miner.html"],
+      "credential": "published-default",
+      "target": "local",
+      "dynamic_methods": false,
+      "methods": ["gethdwalletinfo", "createhdwallet", "restorehdwallet", "getaddresses", "encryptwallet", "estimatesendfee", "getwalletinfo", "sendtoaddress", "walletpassphrase", "walletlock", "startmining", "getnewaddress", "listtransactions", "getmininginfo", "getbalance", "getblockchaininfo", "getconnectioncount", "getminingaddress", "setminingthreads", "stopmining", "stop"],
+      "notes": "The page reads the session token the node injects into the `dilithion-rpc-token` meta slot (getMinerSessionToken(), src/api/miner_html.h:1555 / website/miner.html:1543) and sends `Basic btoa('__token__:' + token)`; only when the slot is empty (page opened from disk, no auth configured, or no token could be minted) does minerAuthHeader() (src/api/miner_html.h:1565-1569 / website/miner.html:1553-1557) fall back to the published default `btoa('rpc:rpc')`. The credential field stays `published-default` on purpose: the fallback path is that credential, so this check still gates the methods the page calls against the public-service mask. The node serves the page to loopback origins only (same gate as the wallet UI, D-DIL-2026-11-18-7). website/miner.html is the source of truth; src/api/miner_html.h is generated from it by scripts/gen-embedded-html.sh:48. Almost every wallet and mining-control call on this page is admin-only by design after the demotion, so on the fallback path (default credential) the dashboard is read-only in practice; with a minted token it carries the node's configured credential. A permission change is a reason to re-read this row, NOT a reason to widen the permission map."
+    },
+    {
+      "id": "node-wallet-ui",
+      "label": "Bundled wallet dashboard served by the node at /wallet",
+      "paths": ["src/api/wallet_html.h", "website/wallet.html"],
+      "credential": "session-token",
+      "target": "local",
+      "dynamic_methods": false,
+      "methods": ["getblockchaininfo", "getminingaddress", "setminingaddress", "getmikdistribution", "getdfmpinfo", "getbalance", "getpeerinfo", "getmininginfo", "stopmining", "startmining", "clearwallettxs", "rescanwallet", "listunspent", "consolidateutxos", "listtransactions", "getaddresses", "getnewaddress", "gethdwalletinfo", "getwalletinfo", "walletpassphrase", "exportmnemonic", "walletlock", "restorehdwallet", "estimatesendfee", "sendtoaddress", "encryptwallet", "walletpassphrasechange", "signrawtransaction", "sendrawtransaction"],
+      "notes": "NOT gated by this check. The node injects a freshly-minted, server-validated ROLE_ADMIN session token into the page and the JS sends `Basic btoa('__token__:' + token)` (src/api/wallet_html.h:2669). The page is served to loopback origins only. It falls back to user-entered manual creds when loaded from disk (wallet_html.h:2671), which is the `configurable` path -- if a user types rpc/rpc there they get exactly the public-service mask. Listed in full so a permission change can be diffed against the richest consumer in the tree."
+    },
+
+    {
+      "id": "launcher-miner-gui",
+      "label": "Shipped miner-GUI launchers (Windows .bat + Linux/macOS .sh, DIL + DilV)",
+      "paths": ["start-miner-gui.sh", "start-dilv-miner-gui.sh", "START-MINER-GUI.bat", "START-DILV-MINER-GUI.bat"],
+      "credential": "published-default",
+      "target": "local",
+      "dynamic_methods": false,
+      "methods": ["getblockchaininfo", "stop"],
+      "notes": "Ship to end users. `curl --user rpc:rpc ... method getblockchaininfo` is the readiness poll (start-miner-gui.sh:49,69 / START-MINER-GUI.bat:30,51) and `method stop` is the graceful-shutdown path fired from the Ctrl+C trap and the 'press any key to stop' branch (start-miner-gui.sh:97 / START-MINER-GUI.bat:87). Output is discarded (>/dev/null 2>&1), so a permission failure on `stop` is COMPLETELY SILENT -- the launcher prints 'Done.' either way and the node keeps running. Found by grep during this inventory; not part of the originally-reported four-method incident."
+    },
+    {
+      "id": "package-bootstrap",
+      "label": "Bootstrap snapshot packager (release tooling)",
+      "paths": ["package-bootstrap.sh"],
+      "credential": "published-default",
+      "target": "local",
+      "dynamic_methods": false,
+      "methods": ["getblockcount", "stop"],
+      "notes": "getblockcount is executed at package-bootstrap.sh:76 to stamp the snapshot height. `stop` is not executed by the script -- it is PRINTED at package-bootstrap.sh:110-111 as the copy-paste instruction the operator is told to run, complete with `--user rpc:rpc`. Inventoried because a human following the script's own instructions hits the same wall."
+    },
+
+    {
+      "id": "scripts-four-node-local",
+      "label": "Local 4-node mesh harness",
+      "paths": ["scripts/four_node_local.sh"],
+      "credential": "published-default",
+      "target": "local",
+      "dynamic_methods": true,
+      "methods": ["getblockchaininfo", "getconnectioncount", "getchaintips", "getfullmikdistribution"],
+      "notes": "rpc_call() takes the method as $2 and sends `--user rpc:rpc` (four_node_local.sh:227-233). Literal values passed: getblockchaininfo (:236,:240), getconnectioncount (:246), getchaintips (:411), getfullmikdistribution (:456). The script's own comment at :104 already flags that the static rpc:rpc creds constrain which methods work."
+    },
+    {
+      "id": "scripts-chain-forensics",
+      "label": "Chain forensics / mining-distribution analyser",
+      "paths": ["scripts/chain_forensics.py"],
+      "credential": "published-default",
+      "target": "local",
+      "dynamic_methods": true,
+      "methods": ["getblockchaininfo", "getblockhash", "getblock", "getfullmikdistribution", "gettopholders", "getpeerinfo"],
+      "notes": "RPC.call() takes the method as an argument; the argparse defaults are --rpc-user rpc / --rpc-pass rpc (chain_forensics.py:1032-1033) and the class default is user='rpc', password='rpc' (:34), so the published default is what runs unless flags are passed. Literal methods: :90, :94, :98, :101, :104, :918."
+    },
+    {
+      "id": "scripts-consolidate-wallet",
+      "label": "UTXO consolidation helper",
+      "paths": ["scripts/consolidate-wallet.py"],
+      "credential": "published-default",
+      "target": "local",
+      "dynamic_methods": true,
+      "methods": ["listunspent", "getwalletinfo", "consolidateutxos"],
+      "notes": "rpc_call(url, user, password, method, params) is generic; argparse defaults --rpc-user rpc / --rpc-pass rpc (:127-128). Literal methods: listunspent (:93), getwalletinfo (:106,:237), consolidateutxos (:250). A wallet-management tool -- it needs a rotated admin credential; the defaults are wrong for it."
+    },
+    {
+      "id": "tools-phase5-byte-equivalence",
+      "label": "Phase-5 v2 byte-equivalence harness",
+      "paths": ["tools/run_phase5_v2_byte_equivalence.sh"],
+      "credential": "published-default",
+      "target": "local",
+      "dynamic_methods": false,
+      "methods": ["getblockchaininfo"],
+      "notes": "`curl --user rpc:rpc` readiness probe at tools/run_phase5_v2_byte_equivalence.sh:130-132."
+    },
+
+    {
+      "id": "website-bridge-html",
+      "label": "Public bridge web UI -- 'connect your own node' panel",
+      "paths": ["website/bridge.html"],
+      "credential": "none",
+      "target": "configurable",
+      "dynamic_methods": false,
+      "methods": ["getblockchaininfo", "listunspent", "signrawtransaction", "sendrawtransaction"],
+      "notes": "nodeRPC() (bridge.html:824) sends Content-Type and X-Dilithion-RPC but NO Authorization header at all, against a user-entered RPC URL. Not gated by this check because it never presents the published default; it will fail auth outright against any authenticated node. Recorded so the gap is visible."
+    },
+    {
+      "id": "website-connection-manager",
+      "label": "Website wallet connection manager (browser)",
+      "paths": ["website/js/connection-manager.js"],
+      "credential": "configurable",
+      "target": "configurable",
+      "dynamic_methods": false,
+      "methods": ["getblockchaininfo", "listunspent", "gettransaction", "estimatefee", "sendrawtransaction", "getnewaddress", "sendtoaddress"],
+      "notes": "rpcConfig defaults to user:'' / pass:'' (connection-manager.js:49-53) and is overwritten from localStorage or setConfig(); the Authorization header is only sent when both are non-empty (:430-431). Every RPC path has a REST fallback to https://explorer.dilithion.org/api/v1/* (:256,:314,:329,:342,:354,:373,:387), so RPC permission changes degrade rather than break it. NOTE: `estimatefee` (:366) is not a registered handler on the node at all."
+    },
+
+    {
+      "id": "scripts-health-check",
+      "label": "Seed-node health check (ops)",
+      "paths": ["scripts/health-check-2025-11-07.sh"],
+      "credential": "none",
+      "target": "local",
+      "dynamic_methods": true,
+      "methods": ["getblockchaininfo", "getblockcount", "getbestblockhash", "getblock", "getnetworkinfo", "getpeerinfo", "getmempoolinfo", "getmininginfo", "getbalance"],
+      "notes": "rpc_call() (health-check-2025-11-07.sh:86-94) sends NO Authorization header and no X-Dilithion-RPC header. Pre-dates RPC auth; it cannot work against a current node regardless of the permission map. Not gated -- the fix is to give it a credential, not to widen permissions."
+    },
+    {
+      "id": "scripts-test-network-sync",
+      "label": "Multi-host network sync test",
+      "paths": ["scripts/test_network_sync.sh"],
+      "credential": "none",
+      "target": "remote-seeds",
+      "dynamic_methods": true,
+      "methods": ["getblockcount", "getblockhash"],
+      "notes": "rpc_call() (test_network_sync.sh:52-66) sends no Authorization header. Same class as scripts-health-check."
+    },
+    {
+      "id": "scripts-test-rpc-integration",
+      "label": "RPC auth integration smoke test",
+      "paths": ["scripts/test_rpc_integration.sh"],
+      "credential": "configurable",
+      "target": "local",
+      "dynamic_methods": false,
+      "methods": ["help", "getblockcount"],
+      "notes": "RPC_USER/RPC_PASS default to admin/password (test_rpc_integration.sh:13-14) -- an operator-supplied credential, not the published default. Exercises single and batch requests (:45,:63,:81-82,:100)."
+    },
+    {
+      "id": "scripts-test-rpc-permissions-integration",
+      "label": "RPC permissions integration test",
+      "paths": ["scripts/test_rpc_permissions_integration.sh"],
+      "credential": "rotated-admin",
+      "target": "local",
+      "dynamic_methods": true,
+      "methods": [],
+      "notes": "Writes its own dilithion.conf with rpcuser=admin / rpcpassword=adminpass123 (:361-362) and drives the node from there. Method list intentionally empty: it exercises permission behaviour rather than a fixed consumer surface."
+    }
+  ],
+
+  "accepted_breakages": [
+    {
+      "consumer": "explorer-search",
+      "method": "gettransaction",
+      "reason": "REAL AND CURRENTLY BROKEN. gettransaction is mapped to READ_WALLET, which ROLE_PUBLIC_SERVICE deliberately excludes (a published identity has no business enumerating balances). search.php:52 has NO fallback, so a txid typed into the explorer search box returns 'not found'. Accepted, not fixed, because the correct fix is on the consumer side -- route the search box through getrawtransaction like tx.php does -- NOT widening READ_WALLET to the public credential."
+    },
+    {
+      "consumer": "explorer-tx",
+      "method": "gettransaction",
+      "reason": "REAL. Same READ_WALLET wall as explorer-search, but tx.php:47 falls back to getrawtransaction (READ_BLOCKCHAIN, reachable), so the transaction page degrades instead of breaking. Accepted; the fallback is the mitigation."
+    },
+    {
+      "consumer": "explorer-stream",
+      "method": "gettransaction",
+      "reason": "REAL. Second leg of the SSE fallback chain (stream.php:156 tries getrawtransaction first, :158 falls back to gettransaction). Losing it costs detail on new mempool txs, not the stream. Accepted."
+    },
+    {
+      "consumer": "bridge-relayer",
+      "method": "gettransaction",
+      "reason": "REAL for a relayer running on config.py's rpc/rpc defaults. gettransaction is READ_WALLET and the relayer is a wallet consumer by nature. Accepted because the relayer MUST be given a rotated admin credential -- that is an operations requirement, not a permission-map defect. Do not widen READ_WALLET."
+    },
+    {
+      "consumer": "bridge-relayer",
+      "method": "getbalance",
+      "reason": "Same as above: READ_WALLET, required for the bridge backing invariant, must come from a rotated admin credential."
+    },
+    {
+      "consumer": "bridge-relayer",
+      "method": "listtransactions",
+      "reason": "Same as above: READ_WALLET, required for refund/withdrawal reconciliation, must come from a rotated admin credential."
+    },
+    {
+      "consumer": "bridge-relayer",
+      "method": "sendtoaddress",
+      "reason": "WRITE_WALLET -- the relayer spends real bridge funds. Correctly unreachable by a published credential; requires rotated admin. Never widen."
+    },
+    {
+      "consumer": "bridge-relayer",
+      "method": "validateaddress",
+      "reason": "Not a registered handler on the node at all (no m_handlers[\"validateaddress\"] in src/rpc/server.cpp), so it is unmapped and fails closed regardless of credential. DilithionRPC.validate_address swallows the exception and returns False, meaning every address currently 'fails validation' silently. A consumer-side defect, tracked here; not a permission question."
+    },
+    {
+      "consumer": "bridge-rpc-client-unused-wrappers",
+      "method": "rescanblockchain",
+      "reason": "Not a registered handler (the node registers rescanwallet, not rescanblockchain). Dead wrapper -- no call site in relayer.py reaches it. Tracked so it is fixed or deleted rather than discovered during an incident."
+    },
+    {
+      "consumer": "bridge-send-deposit",
+      "method": "listunspent",
+      "reason": "READ_WALLET. Operator CLI that builds a real spend; needs a rotated admin credential. The defect is the hardcoded rpc:rpc at send_bridge_deposit.py:177, not the mask."
+    },
+    {
+      "consumer": "bridge-send-deposit",
+      "method": "signrawtransaction",
+      "reason": "WRITE_WALLET. Signing must never be reachable by a published credential. Fix the hardcoded credential, not the permission."
+    },
+    {
+      "consumer": "bridge-send-deposit",
+      "method": "sendrawtransaction",
+      "reason": "WRITE_MEMPOOL. Broadcasting must never be reachable by a published credential. Fix the hardcoded credential, not the permission."
+    },
+    {
+      "consumer": "node-miner-ui",
+      "method": "getwalletinfo",
+      "reason": "DELIBERATELY admin-only: unmapped in m_methodPermissions and therefore fail-closed to ROLE_ADMIN, as recorded in the permissions.cpp comment block. Wallet state is not public. The miner UI should be given a session token like the wallet UI, not the method made public."
+    },
+    {
+      "consumer": "node-miner-ui",
+      "method": "getminingaddress",
+      "reason": "DELIBERATELY admin-only (unmapped, fail-closed). Reveals which address the operator mines to. Fix the UI's credential, not the mask."
+    },
+    {
+      "consumer": "node-miner-ui",
+      "method": "estimatesendfee",
+      "reason": "DELIBERATELY admin-only (unmapped, fail-closed). Wallet-scoped fee estimation over the operator's own UTXO set. Fix the UI's credential, not the mask."
+    },
+    {
+      "consumer": "node-miner-ui",
+      "method": "setminingthreads",
+      "reason": "DELIBERATELY admin-only (unmapped, fail-closed). State-changing mining control. Must never be reachable by a published credential."
+    },
+    {
+      "consumer": "node-miner-ui",
+      "method": "gethdwalletinfo",
+      "reason": "READ_WALLET, correctly excluded from ROLE_PUBLIC_SERVICE. Same class as getwalletinfo: fix the UI's credential."
+    },
+    {
+      "consumer": "node-miner-ui",
+      "method": "createhdwallet",
+      "reason": "WRITE_WALLET. Creating a wallet must never be reachable by a published credential."
+    },
+    {
+      "consumer": "node-miner-ui",
+      "method": "restorehdwallet",
+      "reason": "WRITE_WALLET. Restoring from a mnemonic must never be reachable by a published credential."
+    },
+    {
+      "consumer": "node-miner-ui",
+      "method": "getaddresses",
+      "reason": "READ_WALLET. Enumerating the operator's addresses is exactly what the demotion was designed to prevent."
+    },
+    {
+      "consumer": "node-miner-ui",
+      "method": "encryptwallet",
+      "reason": "ADMIN_WALLET. Never public."
+    },
+    {
+      "consumer": "node-miner-ui",
+      "method": "sendtoaddress",
+      "reason": "WRITE_WALLET. Never public."
+    },
+    {
+      "consumer": "node-miner-ui",
+      "method": "walletpassphrase",
+      "reason": "ADMIN_WALLET. Unlocking the wallet must never be reachable by a published credential."
+    },
+    {
+      "consumer": "node-miner-ui",
+      "method": "walletlock",
+      "reason": "ADMIN_WALLET. Never public."
+    },
+    {
+      "consumer": "node-miner-ui",
+      "method": "startmining",
+      "reason": "CONTROL_MINING. State-changing; never public."
+    },
+    {
+      "consumer": "node-miner-ui",
+      "method": "stopmining",
+      "reason": "CONTROL_MINING. State-changing; never public."
+    },
+    {
+      "consumer": "node-miner-ui",
+      "method": "getnewaddress",
+      "reason": "WRITE_WALLET (it mutates the keypool). Never public."
+    },
+    {
+      "consumer": "node-miner-ui",
+      "method": "listtransactions",
+      "reason": "READ_WALLET. Never public."
+    },
+    {
+      "consumer": "node-miner-ui",
+      "method": "getbalance",
+      "reason": "READ_WALLET. Never public -- this is the headline case the demotion exists for."
+    },
+    {
+      "consumer": "node-miner-ui",
+      "method": "stop",
+      "reason": "ADMIN_SERVER. The dashboard's 'Shutdown Node' button. Shutting down a node must never be reachable by a published credential; the UI needs a real credential instead."
+    },
+    {
+      "consumer": "launcher-miner-gui",
+      "method": "stop",
+      "reason": "REAL AND CURRENTLY BROKEN, FOUND BY THIS INVENTORY. The shipped launchers' graceful-shutdown path sends `stop` as rpc:rpc; `stop` is ADMIN_SERVER, so on a node running the default credential the shutdown silently no-ops (output is discarded and the script prints 'Done.' regardless). Accepted rather than fixed here because `stop` must stay admin-only -- the launcher needs a different shutdown mechanism (signal the child PID it already tracks), which is a change outside this artifact's scope."
+    },
+    {
+      "consumer": "package-bootstrap",
+      "method": "stop",
+      "reason": "REAL. package-bootstrap.sh:110-111 prints a copy-paste `curl --user rpc:rpc ... \"method\":\"stop\"` instruction for the operator. `stop` is ADMIN_SERVER and correctly stays that way; the printed instruction is stale documentation that should tell the operator to use their own rpcpassword."
+    },
+    {
+      "consumer": "scripts-four-node-local",
+      "method": "getfullmikdistribution",
+      "reason": "REAL. getfullmikdistribution IS a registered handler (src/rpc/server.cpp:289) but has NO entry in m_methodPermissions, so it fails closed to ROLE_ADMIN. The local mesh harness calls it as rpc:rpc at four_node_local.sh:456. Accepted rather than mapped because -- unlike getmikdistribution -- the FULL distribution is not something the explorer publishes, so whether it is public data is a judgement call for the maintainer, not a mechanical fix."
+    },
+    {
+      "consumer": "scripts-chain-forensics",
+      "method": "getfullmikdistribution",
+      "reason": "REAL. Same unmapped-handler wall as scripts-four-node-local, reached from chain_forensics.py:101 with the argparse default rpc/rpc credential. Accepted; the forensics tool should be run with a rotated admin credential."
+    },
+    {
+      "consumer": "scripts-consolidate-wallet",
+      "method": "listunspent",
+      "reason": "READ_WALLET. A wallet-management tool run with published-default flags. Needs a rotated admin credential; do not widen."
+    },
+    {
+      "consumer": "scripts-consolidate-wallet",
+      "method": "getwalletinfo",
+      "reason": "DELIBERATELY admin-only (unmapped, fail-closed). Needs a rotated admin credential."
+    },
+    {
+      "consumer": "scripts-consolidate-wallet",
+      "method": "consolidateutxos",
+      "reason": "DELIBERATELY admin-only (unmapped, fail-closed). It spends from the wallet. Needs a rotated admin credential; never widen."
+    }
+  ]
+}

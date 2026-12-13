@@ -1,0 +1,6 @@
+# expect: not pinned
+name: composite fixture
+runs:
+  using: composite
+  steps:
+  - uses: actions/checkout@v7

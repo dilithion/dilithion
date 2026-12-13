@@ -120,12 +120,18 @@ enum class SeedIdentityDecision {
     // file). Do NOT abort and do NOT register: a non-seed's attestations are
     // rejected by consensus anyway, so skipping is the correct, available
     // behavior (zero security loss). Caller logs a clear WARN and continues.
+    // Also the result for a v4.4-era key on a non-seed relay: UNDECLARED intent, the
+    // key is v1 plaintext, --externalip matches no slot, and the key's pubkey equals
+    // NO configured seed pubkey (SeedIdentityResult::legacyKeyNotSeed is set; the
+    // caller prints one WARNING and runs on). D-DIL-2026-10-27-2.
     SKIP_NOT_A_SEED,
     // Genuine misconfiguration: a configured seed set is present AND externalip
     // resolved to a real seed slot, but the loaded/minted key's pubkey does NOT
     // match seedAttestationPubkeys[seedId] (or the index is out of range). This
     // key cannot produce consensus-accepted attestations for this seed_id —
-    // fail loud (caller returns 1).
+    // fail loud (caller returns 1). The one bypass: an explicit
+    // --attestation-seed=0 (DECLARED_NOT_SEED) returns SKIP_NOT_A_SEED even when
+    // the key does not match the resolved slot (operator's explicit decision).
     FATAL_MISMATCH,
     // H-3 (consolidated): this node WOULD register (identity is valid — either a
     // mainnet seed whose key matches its slot, or a testnet seed), but the ASN
@@ -163,12 +169,30 @@ enum class SeedIdentityDecision {
     // datacenter list is not a consensus input, so a missing list never demotes a
     // would-be REGISTER.
     DEGRADED_NO_DATACENTER_LIST,
+    // RPCH L288: this node IS a seed (it holds an attestation key on a chain with
+    // a configured seed set, or the operator declared --attestation-seed=1) but
+    // its identity cannot be established: --externalip matches no configured seed
+    // slot, or --attestation-seed=1 was given with no usable key. Running on would
+    // silently drop a real seed out of the attestation quorum, so the caller fails
+    // loud (returns 1). --attestation-seed=0 is the explicit opt-out and routes to
+    // SKIP_NOT_A_SEED. Folded in BEFORE the SKIP_NOT_A_SEED arm; FATAL_MISMATCH,
+    // DEGRADED_* and the datacenter gate are unchanged.
+    FATAL_DECLARED_UNRESOLVED,
+};
+
+/** Operator declaration of whether this node is an attestation seed
+ *  (--attestation-seed=<0|1>, or the config-file key attestation_seed). */
+enum class SeedIntent {
+    UNDECLARED,         // flag absent: infer from key presence (default)
+    DECLARED_SEED,      // --attestation-seed=1
+    DECLARED_NOT_SEED,  // --attestation-seed=0 (explicit opt-out)
 };
 
 struct SeedIdentityResult {
     SeedIdentityDecision decision;
     int seedId = -1;            // resolved index (REGISTER), or -1 (SKIP)
     bool usedTestnetDefault = false;  // testnet, unresolved -> defaulted to 0
+    bool legacyKeyNotSeed = false;    // SKIP for an old v1 plaintext key on a non-seed relay
 };
 
 /**
@@ -191,7 +215,8 @@ std::string NormalizeExternalIpForSeedMatch(const std::string& externalIp);
  * whole decision — including the ASN-DB-failure degradation — is unit-testable
  * in one place. asnLoaded folds in last: it can only turn a would-be REGISTER
  * into DEGRADED_NO_ASN; it never overrides FATAL_MISMATCH (a trust failure
- * stays fatal regardless of ASN state) or SKIP_NOT_A_SEED (a non-seed has
+ * stays fatal regardless of ASN state; only the operator's explicit
+ * --attestation-seed=0 bypasses FATAL_MISMATCH) or SKIP_NOT_A_SEED (a non-seed has
  * nothing to register, ASN-loaded or not).
  *
  * @param seedIPs       chainparams seedAttestationIPs (index-aligned w/ pubkeys)
@@ -203,6 +228,18 @@ std::string NormalizeExternalIpForSeedMatch(const std::string& externalIp);
  *        (g_chainParams->attestationDatacenterBan; DilV true, DIL false)
  * @param datacenterListLoaded the datacenter-ASN set is non-empty
  *        (asnDatabase.DatacenterASNCount() > 0)
+ * @param intent  operator declaration (--attestation-seed); see SeedIntent.
+ *        DECLARED_NOT_SEED yields SKIP_NOT_A_SEED in every cell (it wins even
+ *        when externalIp resolves to a configured slot; seedId then carries
+ *        the resolved slot, or -1, for logging).
+ * @param keyPresent whether a usable attestation key is loaded. false is the
+ *        absent-key path (loadedPubkey ignored): the result is
+ *        FATAL_DECLARED_UNRESOLVED only for DECLARED_SEED, else SKIP_NOT_A_SEED.
+ * @param keyIsV1Plaintext the loaded key is a v1 plaintext file (CSeedAttestationKey::
+ *        LoadedPlaintext()). Mainnet, UNDECLARED intent, externalip matching no slot:
+ *        the result is SKIP_NOT_A_SEED with legacyKeyNotSeed set ONLY when this is true
+ *        AND the loaded pubkey equals none of seedPubkeys; every other unresolved case
+ *        (v2 key, DECLARED_SEED, a pubkey that IS a seed's) stays FATAL_DECLARED_UNRESOLVED.
  * @return decision + resolved seedId; see SeedIdentityDecision.
  *
  * Fold order for a would-be REGISTER (each can only SOFTEN, never override a
@@ -219,7 +256,10 @@ SeedIdentityResult ResolveSeedIdentity(
     const std::vector<uint8_t>& loadedPubkey,
     bool asnLoaded,
     bool datacenterBanChain,
-    bool datacenterListLoaded);
+    bool datacenterListLoaded,
+    SeedIntent intent = SeedIntent::UNDECLARED,
+    bool keyPresent = true,
+    bool keyIsV1Plaintext = false);
 
 /** LP-13 H-2 (atomic-save) TEST SEAM. When set to a non-null function, Save()
  *  invokes it immediately after the temp file has been fully written + fsynced
@@ -508,6 +548,62 @@ bool ParseAttestationScriptData(
 // ============================================================================
 // RPC HELPERS
 // ============================================================================
+
+/**
+ * Parse a digits-only unsigned integer without std::stoi's /
+ * std::stoul's throwing behavior. A `seed_id`/`timestamp` field may be
+ * empty, non-numeric, or an out-of-range digit run; std::stoi/std::stoul
+ * throw std::invalid_argument or std::out_of_range on those inputs, so a
+ * non-throwing parse is required here.
+ *
+ * Rejects (returns false, never throws): an empty string; any non-digit
+ * character anywhere in the string (a leading '+'/'-', a decimal point, an
+ * exponent letter, interior or leading/trailing whitespace all reject —
+ * this is NOT a tolerant parse); a string longer than 10 characters (10
+ * digits covers any uint32_t with room to spare, while bounding the
+ * accumulation loop); and a syntactically valid unsigned integer that
+ * exceeds `maxValue`.
+ *
+ * @param str input string (untrusted; may be any byte sequence)
+ * @param maxValue inclusive upper bound accepted
+ * @param[out] out parsed value on success; untouched on failure
+ * @return true iff str is exactly one or more ASCII digits, at most 10 of
+ *         them, encoding a value <= maxValue
+ *
+ * Declared here (rather than kept file-static) so the test suite can drive
+ * it directly with adversarial byte strings; not intended for general use
+ * outside seed_attestation.cpp.
+ */
+bool ParseUint(const std::string& str, uint64_t maxValue, uint64_t& out);
+
+/**
+ * Parse the JSON body of a getmikattestation response (with
+ * HTTP headers already stripped) into a CAttestation. Pure string
+ * processing — no socket I/O — so the test suite can drive it with
+ * hostile/malformed response bodies directly, without a live seed.
+ *
+ * Uses ParseUint (never throws) for `seed_id` (bounded to NUM_SEEDS-1) and
+ * `timestamp` (bounded to UINT32_MAX) instead of the std::stoi/std::stoul
+ * this replaces, which could throw on a malformed response.
+ *
+ * Invariant: never throws for any byte string in `response`. On any
+ * malformed, missing, or out-of-range field it sets `error` and returns
+ * false instead.
+ *
+ * @param seedIP the seed's IP, used only to attribute the error message
+ * @param response the JSON response body (headers already stripped)
+ * @param[out] attestation parsed attestation on success
+ * @param[out] error human-readable failure reason
+ * @return true on success
+ *
+ * Declared here for the test suite; not intended for general use outside
+ * seed_attestation.cpp.
+ */
+bool ParseAttestationResponse(
+    const std::string& seedIP,
+    const std::string& response,
+    CAttestation& attestation,
+    std::string& error);
 
 /**
  * Request attestation from a single seed node via HTTP RPC.

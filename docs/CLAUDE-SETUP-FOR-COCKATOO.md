@@ -232,7 +232,7 @@ If you want to see the actual implementations:
 - [`.claude/state_refresh.sh`](../.claude/state_refresh.sh) — live state injector
 - [`.claude/skills/build/SKILL.md`](../.claude/skills/build/SKILL.md) — example skill
 
-The global `~/.claude/CLAUDE.md` and the `~/.claude/projects/c--Users-will-dilithion/memory/` folder aren't in this repo (they're in my home dir), but happy to share them directly if you want a reference.
+The global `~/.claude/CLAUDE.md` and the `~/.claude/projects/<project-slug>/memory/` folder aren't in this repo (they're in my home dir), but happy to share them directly if you want a reference.
 
 ---
 

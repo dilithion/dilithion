@@ -144,7 +144,7 @@ While `uint64_t` cannot be negative by definition, this explicit check:
 
 ### Test Suite Execution
 ```bash
-cd /mnt/c/Users/will/dilithion
+cd <repo>
 ./test_dilithion
 ```
 

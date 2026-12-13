@@ -59,7 +59,8 @@ enum class WalletFileState {
     Empty,       // exists, but too small to hold even the magic — no keys possible
     Unopenable,  // exists and is non-empty, but could not be opened/read (lock, EACCES)
     Invalid,     // opened and read, and the magic is not a Dilithion wallet magic
-    Present      // opened, magic recognised — hand it to CWallet::Load()
+    Present,     // opened, magic recognised — hand it to CWallet::Load()
+    NewerFormat  // opened, magic is a NEWER wallet format this binary cannot read
 };
 
 inline bool IsKnownWalletMagic(const char magic[8]) {
@@ -72,6 +73,27 @@ inline bool IsKnownWalletMagic(const char magic[8]) {
     }
     return false;
 }
+
+// A wallet format NEWER than this binary can load. DILWLT08 is the v4.6.1
+// format. Such a file is not corrupt and must not be offered --force-new-wallet
+// or --restore-mnemonic, both of which replace it: the user is told to install
+// the newer release, and nothing is changed or created (K-WF v14, Q5).
+// Any magic in the DILWLT family whose two-digit version is 08 or later (08..99)
+// is newer than this binary can read: a bounded prefix check, not a list of
+// single values, so a later format (09, 10, ...) is not offered the flags that
+// replace the file. DILWLT01..07 are known (IsKnownWalletMagic); anything else,
+// such as DILWLT00, DILWLTAB or another prefix, stays Invalid.
+inline bool IsNewerWalletMagic(const char magic[8]) {
+    if (std::memcmp(magic, "DILWLT", 6) != 0) return false;
+    if (magic[6] < '0' || magic[6] > '9' || magic[7] < '0' || magic[7] > '9') return false;
+    const int version = (magic[6] - '0') * 10 + (magic[7] - '0');
+    return version >= 8;
+}
+
+// The one message printed for a NewerFormat file, by both node binaries.
+inline constexpr const char* kNewerWalletMessage =
+    "This wallet was made by a newer Dilithion. Nothing was changed. "
+    "Install 4.6.1 or later.";
 
 // Single-shot classification. `detail` (optional) receives a human-readable
 // reason for Unopenable, which is the only state where the user needs to be
@@ -130,6 +152,7 @@ inline WalletFileState ClassifyWalletFileOnce(const std::string& wallet_path,
         return WalletFileState::Unopenable;
     }
 
+    if (IsNewerWalletMagic(magic)) return WalletFileState::NewerFormat;
     if (!IsKnownWalletMagic(magic)) return WalletFileState::Invalid;
     return WalletFileState::Present;
 }

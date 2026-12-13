@@ -10,11 +10,11 @@ pkill -9 dilithion-node 2>/dev/null || true
 sleep 2
 
 # Start nodes in background
-nohup ./dilithion-node --datadir=/tmp/dil_1 --port=8444 --rpcport=8445 --mine --threads=2 >/tmp/log1.txt 2>&1 &
+nohup ./dilithion-node --datadir=/tmp/dil_1 --port=8444 --rpcport=8445 --mine --no-upnp --threads=2 >/tmp/log1.txt 2>&1 &
 sleep 10
-nohup ./dilithion-node --datadir=/tmp/dil_2 --port=9444 --rpcport=9445 --mine --threads=2 --addnode=127.0.0.1:8444 >/tmp/log2.txt 2>&1 &
+nohup ./dilithion-node --datadir=/tmp/dil_2 --port=9444 --rpcport=9445 --mine --no-upnp --threads=2 --addnode=127.0.0.1:8444 >/tmp/log2.txt 2>&1 &
 sleep 10  
-nohup ./dilithion-node --datadir=/tmp/dil_3 --port=10444 --rpcport=10445 --mine --threads=2 --addnode=127.0.0.1:8444 >/tmp/log3.txt 2>&1 &
+nohup ./dilithion-node --datadir=/tmp/dil_3 --port=10444 --rpcport=10445 --mine --no-upnp --threads=2 --addnode=127.0.0.1:8444 >/tmp/log3.txt 2>&1 &
 sleep 10
 
 echo "Nodes started. Monitoring for 15 minutes..."

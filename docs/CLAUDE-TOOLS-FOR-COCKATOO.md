@@ -23,12 +23,12 @@ These are the live-state and project-history files. Read in this order:
 
 | File | What it tells you |
 |------|------|
-| `~/.claude/projects/c--Users-will-dilithion/memory/CURRENT_STATE.md` | Live chain heights, active versions, open incidents. **Auto-injected at session start.** Refresh if older than 7 days. |
-| `~/.claude/projects/c--Users-will-dilithion/memory/MEMORY.md` | Master index of all memory files (~150 of them). One line per topic. |
-| `~/.claude/projects/c--Users-will-dilithion/memory/recent_sessions.md` | Auto-generated digest of the last several work sessions. |
-| `~/.claude/projects/c--Users-will-dilithion/memory/bitcoin_core_port_overview.md` | The big in-progress refactor — porting Bitcoin Core's peer/IBD/AddrMan/CompactBlocks code into Dilithion. Phases 0-5 done, Phase 6 active. |
-| `~/.claude/projects/c--Users-will-dilithion/memory/lessons_learned.md` | Failure → fix patterns. Read this before debugging anything. |
-| `~/.claude/projects/c--Users-will-dilithion/memory/snippets.md` | Pre-baked RPC, build, and deploy commands. Don't write these from scratch. |
+| `~/.claude/projects/<project-slug>/memory/CURRENT_STATE.md` | Live chain heights, active versions, open incidents. **Auto-injected at session start.** Refresh if older than 7 days. |
+| `~/.claude/projects/<project-slug>/memory/MEMORY.md` | Master index of all memory files (~150 of them). One line per topic. |
+| `~/.claude/projects/<project-slug>/memory/recent_sessions.md` | Auto-generated digest of the last several work sessions. |
+| `~/.claude/projects/<project-slug>/memory/bitcoin_core_port_overview.md` | The big in-progress refactor — porting Bitcoin Core's peer/IBD/AddrMan/CompactBlocks code into Dilithion. Phases 0-5 done, Phase 6 active. |
+| `~/.claude/projects/<project-slug>/memory/lessons_learned.md` | Failure → fix patterns. Read this before debugging anything. |
+| `~/.claude/projects/<project-slug>/memory/snippets.md` | Pre-baked RPC, build, and deploy commands. Don't write these from scratch. |
 | `[CLAUDE.md](../CLAUDE.md)` (repo root) | Project-facing summary. |
 | `[~/.claude/CLAUDE.md](~/.claude/CLAUDE.md)` (Will's machine) | Will's global Claude rules — protocols, RPC syntax, seed-node IPs. |
 
@@ -104,7 +104,7 @@ These ship with Claude Code itself, not custom:
 
 ## 3. Python utilities
 
-### In the memory folder (`~/.claude/projects/c--Users-will-dilithion/memory/`)
+### In the memory folder (`~/.claude/projects/<project-slug>/memory/`)
 
 | Script | Purpose | Usage |
 |------|------|------|
@@ -223,8 +223,8 @@ If you want to **X**, do **Y**:
 | Cut a release | `/release vX.X.X` |
 | Check bridge state | `/bridge-status` |
 | Check mining concentration | `/mining-report` |
-| Look up something we did weeks ago | `python ~/.claude/projects/c--Users-will-dilithion/memory/search_conversations.py "term"` |
-| Refresh the session digest | `python ~/.claude/projects/c--Users-will-dilithion/memory/digest_conversations.py --rebuild` |
+| Look up something we did weeks ago | `python ~/.claude/projects/<project-slug>/memory/search_conversations.py "term"` |
+| Refresh the session digest | `python ~/.claude/projects/<project-slug>/memory/digest_conversations.py --rebuild` |
 | Set acceptance criteria before coding | `/contract <task>` |
 | Adversarial review before committing | `/evaluate staged` |
 | Hand off a phase to the next session | `/handoff <phase>` |

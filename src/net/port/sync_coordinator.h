@@ -10,11 +10,11 @@
 // the alternate port::CPeerManager-backed implementation; Block 8
 // retired the --usenewpeerman flag that selected between the two).
 // The interface is preserved as a stable abstraction for future
-// architectural work (cf. v5_architecture_decision_prep.md).
+// architectural work (cf. the v5 architecture decision prep).
 //
-// See `.claude/contracts/port_phase_6_call_site_compatibility_table.md`
+// See the port's Phase 6 call-site compatibility table (internal)
 // for the full call-site map and parity test naming, and
-// `.claude/contracts/option_c_architectural_cut_contract.md` for the
+// the Option C architectural-cut contract (internal) for the
 // v4.3.4 retirement of the CPeerManager-backed alternative.
 
 #ifndef DILITHION_NET_PORT_SYNC_COORDINATOR_H

@@ -9,18 +9,161 @@
 #include <script/interpreter.h>
 #include <crypto/sha3.h>
 #include <core/chainparams.h>
+#include <consensus/activation.h>  // CoinbaseMaturityForCoin
 #include <util/time.h>  // P3-C1: For GetTime() in locktime validation
 #include <set>
 #include <algorithm>
 #include <cstdio>
+#include <cstdint>
 #include <cstring>
 #include <iostream>
+#include <functional>
+
+// Panel R2-2 (LF-3 concurrent view) interleaving seam. TEST-ONLY: defined only
+// in the DILITHION_TEST_HOOKS recompile linked into test_dilithion
+// (tx_validation_testhooks.o); the production object has no symbol
+// (`make check-no-test-hooks`). The arms remove a coin at a named point, as a
+// ConnectTip on another thread would, between the HaveUTXO loop and a later
+// lookup of the same coin.
+#ifdef DILITHION_TEST_HOOKS
+static std::function<void(const char*)> g_test_tx_inputs_pause;
+void SetTestTxInputsPause(std::function<void(const char* point)> pause)
+{
+    g_test_tx_inputs_pause = std::move(pause);
+}
+#define TX_INPUTS_TEST_PAUSE(point)                                  \
+    do {                                                             \
+        if (g_test_tx_inputs_pause) g_test_tx_inputs_pause(point);   \
+    } while (0)
+#else
+#define TX_INPUTS_TEST_PAUSE(point) do {} while (0)
+#endif
+
+// ============================================================================
+// Malleability closure (finding #4): the ONE canonical P2PKH scriptSig layout.
+// ============================================================================
+//
+// Exported (declared in tx_validation.h) so BOTH the mempool/relay path
+// (CheckTransactionInputs, below) AND the block-connect path (ConnectBlockChecks
+// in consensus/connect_checks.cpp) enforce THIS one predicate. A second, drifting
+// copy on the connect path would be a latent consensus split; single-sourcing it
+// makes the mempool and connect surfaces reject the identical byte-string set.
+//
+// Pre-scriptV2 the only spend type is P2PKH, and the signature commits to NO
+// scriptSig bytes (GetSigningHash replaces every scriptSig with empty) while the
+// txid commits to ALL of them. So any scriptSig re-encoding that still verifies
+// mutates the txid without invalidating the signature (classic pre-segwit
+// malleability). We close it by accepting EXACTLY one byte-string per (sig, pk):
+//
+//     [sig_len == 3309 (2 LE)] [sig (3309)] [pk_len == 1952 (2 LE)] [pk (1952)]  = 5265 bytes
+//
+// This is precisely what WalletCrypto::CreateScriptSig already emits and what the
+// whole chain already uses (zero wallet/genesis change — the lowest-divergence
+// option). It kills all four sub-vectors for P2PKH inputs:
+//   B1 legacy<->push-opcode  (only this one format accepted; no push opcodes)
+//   B2 PUSHDATA2<->PUSHDATA4  (no push opcodes at all)
+//   B3 prepend junk / stack residue (exact length -> no room for extra pushes)
+//   B4 format mixing          (no push encodings)
+//
+// It is STRICTER than IsLegacyScriptSig(), which only checks size + sig_len and
+// leaves the inner pk_len field unvalidated: the sequential verify path ignores
+// that field (uses the constant) while the batch path (PrepareSignatureData)
+// requires pk_len == 1952 — so a bare IsLegacyScriptSig gate would still admit a
+// malleated pk_len byte-pair on the sequential path AND split the two paths.
+// Nailing pk_len == 1952 here removes both.
+//
+// NOTE: coinbase inputs are exempt (arbitrary MIK/DFMP data, no signature,
+// committed via merkle->header->PoW). This gate lives on the non-coinbase input
+// path only (CheckTransactionInputs returns early for coinbase).
+bool IsCanonicalP2PKHScriptSig(const std::vector<uint8_t>& s) {
+    const size_t SIG = DILITHIUM3_SIG_SIZE;   // 3309
+    const size_t PK  = DILITHIUM3_PK_SIZE;    // 1952
+    if (s.size() != 2 + SIG + 2 + PK) return false;                 // exactly 5265
+    uint16_t sig_len = static_cast<uint16_t>(s[0]) |
+                       (static_cast<uint16_t>(s[1]) << 8);
+    if (sig_len != SIG) return false;
+    uint16_t pk_len = static_cast<uint16_t>(s[2 + SIG]) |
+                      (static_cast<uint16_t>(s[2 + SIG + 1]) << 8);
+    if (pk_len != PK) return false;
+    return true;
+}
+
+// ============================================================================
+// P2 (D-DIL-2026-09-24-7): the three v4.6.0 policy-only parts, each as a v4.5.x
+// mempool evaluated it (tx_validation.cpp @6c88b31c):
+//   G1   :85-92 refused only version 0 and > 255, so a negative version passed;
+//   G2   :345-349, the time-type arm, was an empty no-op;
+//   X13  :171-173 range-checked no OP_RETURN output, and :378-381 summed every
+//        output as CAmount += uint64_t (modulo 2^64), so whether it admitted
+//        OP_RETURN values turned on that wrapped sum and the fee bounds alone.
+// Everything else (version 0 / > 255, a fee outside its bounds after the
+// wrapped sum) v4.5.x refused too, so it stays CONSENSUS.
+// ============================================================================
+namespace {
+
+bool IsOpReturnOutput(const CTxOut& txout) {
+    return !txout.scriptPubKey.empty() && txout.scriptPubKey[0] == 0x6a;
+}
+
+bool IsPolicyOnlyTxVersion(int32_t nVersion) {
+    return nVersion < 0;
+}
+
+// X13: true when the OP_RETURN values exceed MAX_MONEY, singly or in total.
+// Only then can the strict per-output or running-total check refuse a tx whose
+// wrapped v4.5.x sum is admissible: below it the true total is at most
+// 2 * MAX_MONEY, never wraps, and v4.5.x refused it as a negative fee.
+bool OpReturnValuesExceedMoneyRange(const CTransaction& tx) {
+    const uint64_t maxMoney = static_cast<uint64_t>(TxValidation::MAX_MONEY);
+    uint64_t sum = 0;
+    for (const auto& txout : tx.vout) {
+        if (!IsOpReturnOutput(txout)) continue;
+        if (txout.nValue > maxMoney) return true;
+        sum += txout.nValue;   // both terms <= MAX_MONEY: cannot overflow
+        if (sum > maxMoney) return true;
+    }
+    return false;
+}
+
+// True when a waived evaluation could differ from the strict one. Every waiver
+// below keys on one of these predicates, so a tx carrying none of them is
+// never evaluated twice.
+bool CarriesPolicyOnlyPart(const CTransaction& tx) {
+    if (IsPolicyOnlyTxVersion(tx.nVersion)) return true;
+    if (OpReturnValuesExceedMoneyRange(tx)) return true;
+    // Tier G11 policy tests (reserved transaction-id range): v4.5.x admits
+    // such a transaction, so a relayer of one is not scored. ComputeHash, not
+    // the memoised id: see CheckTransactionBasicImpl.
+    if (IsUndoRangeTxid(tx.ComputeHash())) return true;
+    for (const auto& txin : tx.vin) {
+        if (TxRules::IsTimeBasedRelativeLock(tx.nVersion, txin.nSequence)) return true;
+        if (IsUndoRangeOutpoint(txin.prevout)) return true;
+    }
+    return false;
+}
+
+}  // namespace
+
+bool TxCarriesPolicyOnlyPart(const CTransaction& tx) {
+    return CarriesPolicyOnlyPart(tx);
+}
 
 // ============================================================================
 // Basic Structural Validation
 // ============================================================================
 
 bool CTransactionValidator::CheckTransactionBasic(const CTransaction& tx, std::string& error) const
+{
+    return CheckTransactionBasicImpl(tx, error, /*waivePolicyOnly=*/false);
+}
+
+bool CTransactionValidator::CheckTransactionConsensusBasic(const CTransaction& tx, std::string& error) const
+{
+    return CheckTransactionBasicImpl(tx, error, /*waivePolicyOnly=*/true);
+}
+
+bool CTransactionValidator::CheckTransactionBasicImpl(const CTransaction& tx, std::string& error,
+                                                      bool waivePolicyOnly) const
 {
     // Check transaction is not null
     if (tx.IsNull()) {
@@ -33,13 +176,40 @@ bool CTransactionValidator::CheckTransactionBasic(const CTransaction& tx, std::s
     // Currently, only version 1 is defined in the protocol.
     // Version 0 is invalid (reserved for future use or error detection).
     // Maximum version is 255 to prevent overflow issues in signature message.
-    if (tx.nVersion == 0) {
-        error = "Transaction version cannot be zero";
+    //
+    // nVersion is int32_t and the wire uint32 is cast
+    // on deserialize, so 0xFFFFFFFF arrives as -1. The previous `== 0 || > 255`
+    // pair let every NEGATIVE version through (and -1 < 2 then skipped the
+    // BIP-68 arm). Judged as a signed range [1, 255] via the single-source
+    // predicate the connect seam and the history tool also use. Canonical
+    // history: version_min == version_max == 1 on both chains (A-05 walk).
+    if (!TxRules::IsValidTxVersion(tx.nVersion) &&
+        !(waivePolicyOnly && IsPolicyOnlyTxVersion(tx.nVersion))) {
+        error = "Transaction version out of range (" + std::to_string(tx.nVersion) +
+                "; must be 1..255)";
         return false;
     }
-    if (tx.nVersion > 255) {
-        error = "Transaction version exceeds maximum (255)";
-        return false;
+
+    // Tier G11, policy at every height on every network (not consensus): a
+    // transaction whose id is in the reserved range, or one that spends an
+    // outpoint in it, is refused. ComputeHash, not GetHash: the id memo does
+    // not see in-place writes (the wallet signs in place, then checks).
+    // Waived on the consensus-only pass so the classifier (P2) can tell this
+    // policy part from a consensus failure.
+    if (!waivePolicyOnly) {
+        if (IsUndoRangeTxid(tx.ComputeHash())) {
+            error = "Transaction id is in the reserved range";
+            return false;
+        }
+        for (const auto& txin : tx.vin) {
+            if (IsUndoRangeOutpoint(txin.prevout)) {
+                char buf[256];
+                snprintf(buf, sizeof(buf), "Input references non-existent UTXO (tx: %s, n: %u)",
+                         txin.prevout.hash.GetHex().c_str(), txin.prevout.n);
+                error = buf;
+                return false;
+            }
+        }
     }
 
     // Coinbase transactions have special rules
@@ -118,9 +288,25 @@ bool CTransactionValidator::CheckTransactionBasic(const CTransaction& tx, std::s
         // - Witness data field (like SegWit)
         // - Off-chain storage with on-chain hash commitments
         //
-        // OP_RETURN outputs are exempt from value checks (used for bridge metadata)
+        // The RANGE check runs on EVERY output,
+        // on the unsigned wire type, BEFORE the OP_RETURN exemption below and
+        // before any promotion to CAmount. nValue is uint64_t: a value >= 2^63
+        // promotes to a negative CAmount, and the `continue` used to skip
+        // OP_RETURN outputs past MoneyRange entirely — so an OP_RETURN carrying
+        // 2^64-1 ("-1") reached CheckTransactionInputs' running sum and
+        // inflated the fee by one ion while passing every check. Canonical
+        // history: 0 outputs above MAX_MONEY on either chain; every stored
+        // OP_RETURN output is in range (A-05 walk).
+        if (!TxRules::TxOutValueInRange(txout.nValue) &&
+            !(waivePolicyOnly && IsOpReturnOutput(txout))) {
+            error = "Transaction output value out of range";
+            return false;
+        }
+
+        // OP_RETURN outputs are exempt from the positivity/dust checks (used for
+        // bridge metadata) — but NOT from the range check above.
         if (!txout.scriptPubKey.empty() && txout.scriptPubKey[0] == 0x6a) {
-            continue;  // OP_RETURN: zero-value data carrier, not stored in UTXO set
+            continue;  // OP_RETURN: data carrier, not stored in UTXO set
         }
 
         // Current policy: ALL non-OP_RETURN outputs must have nValue > 0
@@ -180,6 +366,20 @@ bool CTransactionValidator::CheckTransactionInputs(const CTransaction& tx, CUTXO
                                                      uint32_t currentHeight, CAmount& txFee,
                                                      std::string& error) const
 {
+    return CheckTransactionInputsImpl(tx, utxoSet, currentHeight, txFee, error,
+                                      /*waivePolicyOnly=*/false);
+}
+
+bool CTransactionValidator::CheckTransactionInputsImpl(const CTransaction& tx, CUTXOSet& utxoSet,
+                                                       uint32_t currentHeight, CAmount& txFee,
+                                                       std::string& error,
+                                                       bool waivePolicyOnly,
+                                                       TxRejectClass* pFailClass) const
+{
+    // Panel LF-3: the view-dependent failures below report their class.
+    auto failAs = [pFailClass](TxRejectClass c) {
+        if (pFailClass) *pFailClass = c;
+    };
     // Coinbase transactions don't have real inputs to check
     if (tx.IsCoinBase()) {
         txFee = 0;
@@ -190,23 +390,18 @@ bool CTransactionValidator::CheckTransactionInputs(const CTransaction& tx, CUTXO
     // If any input has sequence != 0xFFFFFFFF, locktime is enforced
     // If locktime < 500,000,000: it's a block height (tx valid at that height)
     // If locktime >= 500,000,000: it's a Unix timestamp (tx valid at that time)
-    bool locktime_active = false;
-    for (const auto& txin : tx.vin) {
-        if (txin.nSequence != 0xFFFFFFFF) {
-            locktime_active = true;
-            break;
-        }
-    }
-
-    if (locktime_active && tx.nLockTime != 0) {
-        static const uint32_t LOCKTIME_THRESHOLD = 500000000;  // BIP-113 threshold
-
-        if (tx.nLockTime < LOCKTIME_THRESHOLD) {
+    //
+    // The height arm is the single-source TxRules::HeightLockTimeSatisfied,
+    // shared with the connect seam (ConnectBlockChecks, gated at the v4.6.0
+    // activation height), so what a template admits connect accepts.
+    if (TxRules::LockTimeInForce(tx)) {
+        if (tx.nLockTime < TxRules::LOCKTIME_THRESHOLD) {
             // Locktime is a block height
-            if (tx.nLockTime > currentHeight) {
+            if (!TxRules::HeightLockTimeSatisfied(tx, currentHeight)) {
                 error = "Transaction locktime not satisfied (block height " +
                         std::to_string(tx.nLockTime) + " > current " +
                         std::to_string(currentHeight) + ")";
+                failAs(TxRejectClass::PREMATURE_SPEND);
                 return false;
             }
         } else {
@@ -216,6 +411,7 @@ bool CTransactionValidator::CheckTransactionInputs(const CTransaction& tx, CUTXO
                 error = "Transaction locktime not satisfied (timestamp " +
                         std::to_string(tx.nLockTime) + " > current " +
                         std::to_string(now) + ")";
+                failAs(TxRejectClass::PREMATURE_SPEND);
                 return false;
             }
         }
@@ -228,7 +424,53 @@ bool CTransactionValidator::CheckTransactionInputs(const CTransaction& tx, CUTXO
             snprintf(buf, sizeof(buf), "Input references non-existent UTXO (tx: %s, n: %u)",
                      txin.prevout.hash.GetHex().c_str(), txin.prevout.n);
             error = buf;
+            failAs(TxRejectClass::MISSING_INPUTS);
             return false;
+        }
+    }
+
+    // ========================================================================
+    // Malleability closure (finding #4): canonical scriptSig gate.
+    // ========================================================================
+    // For every non-coinbase input spending a P2PKH output, the scriptSig MUST
+    // be the single canonical layout (see IsCanonicalP2PKHScriptSig above).
+    //
+    // Placement is load-bearing: this sits in CheckTransactionInputs, which runs
+    //   (a) as step 2 of CheckTransaction — i.e. BEFORE step 3's batch-vs-
+    //       sequential verify branch, so BOTH verify paths inherit an identical
+    //       already-canonical scriptSig (no consensus split), and
+    //   (b) directly on the block-validation path (CBlockValidator::ValidateBlock
+    //       and ProcessNewBlock both call CheckTransactionInputs), so a malleated
+    //       scriptSig mined into a block is rejected on the same rule.
+    // Coinbase never reaches here (early return above).
+    //
+    // Keyed on the SPENT output type (P2PKH) rather than height, so it stays
+    // correct across the scriptV2 boundary: non-P2PKH spends (post-activation)
+    // are governed by the interpreter's MINIMALDATA + CLEANSTACK flags instead.
+    TX_INPUTS_TEST_PAUSE("canonical-gate");
+    for (size_t i = 0; i < tx.vin.size(); ++i) {
+        CUTXOEntry entry;
+        if (!utxoSet.GetUTXO(tx.vin[i].prevout, entry)) {
+            // Panel R2-2: existence was verified above, so a miss here is an
+            // input a concurrent connect spent since (or a lookup this node
+            // cannot answer): view-dependent, never the peer's consensus fault.
+            // Refuse here rather than skip the gate (a coin that reappeared
+            // before the later lookups would otherwise pass unjudged).
+            char buf[128];
+            snprintf(buf, sizeof(buf), "Input %zu missing at the canonical-scriptSig check", i);
+            error = buf;
+            failAs(TxRejectClass::MISSING_INPUTS);
+            return false;
+        }
+        CScript spk(entry.out.scriptPubKey.begin(), entry.out.scriptPubKey.end());
+        if (spk.IsPayToPublicKeyHash()) {
+            if (!IsCanonicalP2PKHScriptSig(tx.vin[i].scriptSig)) {
+                char buf[128];
+                snprintf(buf, sizeof(buf),
+                         "Non-canonical scriptSig for P2PKH input %zu (malleability)", i);
+                error = buf;
+                return false;
+            }
         }
     }
 
@@ -237,61 +479,121 @@ bool CTransactionValidator::CheckTransactionInputs(const CTransaction& tx, CUTXO
     //   Bit 31 (disable): If set, no relative lock enforced for this input
     //   Bit 22 (type):    If set, time-based (units of 512s); otherwise block-based
     //   Bits 0-15 (value): Lock duration (blocks or 512-second intervals)
-    if (tx.nVersion >= 2) {
-        for (size_t i = 0; i < tx.vin.size(); ++i) {
-            uint32_t nSequence = tx.vin[i].nSequence;
+    //
+    // Two arms, both via the TxRules single-source
+    // predicates (shared with ConnectBlockChecks and the history tool):
+    //   X11 — a TIME-based lock has no per-UTXO MTP to be judged against, so it
+    //         is REJECTED rather than silently passed (the old empty branch).
+    //   R2  — the block-based delta is computed in signed 64-bit; a coin whose
+    //         recorded height is above currentHeight used to wrap to ~4e9 and
+    //         satisfy any lock.
+    // Canonical history: 0 version>=2 transactions on either chain (A-05 walk).
+    for (size_t i = 0; i < tx.vin.size(); ++i) {
+        const uint32_t nSequence = tx.vin[i].nSequence;
+        if (!TxRules::RelativeLockApplies(tx.nVersion, nSequence))
+            continue;   // version < 2, or bit 31 (disable) set
 
-            // Bit 31 set = disable relative locktime for this input
-            if (nSequence & (1U << 31))
-                continue;
-
-            // Look up the UTXO to get its creation height
-            CUTXOEntry entry;
-            if (!utxoSet.GetUTXO(tx.vin[i].prevout, entry)) {
-                continue;  // Will be caught by later validation
+        if (TxRules::IsTimeBasedRelativeLock(tx.nVersion, nSequence)) {
+            if (waivePolicyOnly) {
+                continue;   // v4.5.x: the time arm was a no-op for this input
             }
+            char buf[256];
+            snprintf(buf, sizeof(buf),
+                     "BIP-68 time-based relative locktime on input %zu is not evaluable "
+                     "on this chain (rejected, not ignored)", i);
+            error = buf;
+            return false;
+        }
 
-            static const uint32_t SEQUENCE_LOCKTIME_TYPE_FLAG = (1U << 22);
-            static const uint32_t SEQUENCE_LOCKTIME_MASK = 0x0000ffff;
+        // Look up the UTXO to get its creation height
+        TX_INPUTS_TEST_PAUSE("bip68");
+        CUTXOEntry entry;
+        if (!utxoSet.GetUTXO(tx.vin[i].prevout, entry)) {
+            // Panel R2-2: as at the canonical gate, a concurrent miss.
+            char buf[128];
+            snprintf(buf, sizeof(buf), "Input %zu missing at the BIP-68 check", i);
+            error = buf;
+            failAs(TxRejectClass::MISSING_INPUTS);
+            return false;
+        }
 
-            uint32_t requiredValue = nSequence & SEQUENCE_LOCKTIME_MASK;
-
-            if (nSequence & SEQUENCE_LOCKTIME_TYPE_FLAG) {
-                // Time-based: units of 512 seconds
-                // Not yet fully supported (requires MTP tracking per UTXO)
-                // For now, block-based relative locks are the primary use case
-                // Time-based locks will be added when UTXO creation timestamps are tracked
-            } else {
-                // Block-based: must have waited N blocks since UTXO was created
-                uint32_t heightDiff = currentHeight - entry.nHeight;
-                if (heightDiff < requiredValue) {
-                    char buf[256];
-                    snprintf(buf, sizeof(buf),
-                             "BIP-68 relative locktime not satisfied for input %zu "
-                             "(need %u blocks, have %u)",
-                             i, requiredValue, heightDiff);
-                    error = buf;
-                    return false;
-                }
-            }
+        // Block-based: must have waited N blocks since UTXO was created
+        const uint32_t requiredValue = nSequence & TxRules::SEQUENCE_LOCKTIME_MASK;
+        if (!TxRules::RelativeBlockLockSatisfied(currentHeight, entry.nHeight, requiredValue)) {
+            char buf[256];
+            snprintf(buf, sizeof(buf),
+                     "BIP-68 relative locktime not satisfied for input %zu "
+                     "(need %u blocks, have %lld)",
+                     i, requiredValue,
+                     static_cast<long long>(TxRules::HeightDelta(currentHeight, entry.nHeight)));
+            error = buf;
+            failAs(TxRejectClass::PREMATURE_SPEND);
+            return false;
         }
     }
 
     // Check coinbase maturity
-    if (!CheckCoinbaseMaturity(tx, utxoSet, currentHeight, error)) {
+    TX_INPUTS_TEST_PAUSE("maturity");
+    bool maturityMissing = false;
+    if (!CheckCoinbaseMaturity(tx, utxoSet, currentHeight, error, &maturityMissing)) {
+        // An immature coinbase spend (Core: TX_PREMATURE_SPEND), or an input a
+        // concurrent connect removed since the HaveUTXO loop (panel R2-2:
+        // MISSING_INPUTS). View-dependent either way.
+        failAs(maturityMissing ? TxRejectClass::MISSING_INPUTS : TxRejectClass::PREMATURE_SPEND);
         return false;
     }
 
     // Calculate total input value
+    TX_INPUTS_TEST_PAUSE("total-in");
     CAmount totalIn = 0;
-    if (!CalculateTotalInputValue(tx, utxoSet, totalIn, error)) {
+    bool totalInMissing = false;
+    if (!CalculateTotalInputValue(tx, utxoSet, totalIn, error, &totalInMissing)) {
+        // Panel R2-2: ONLY a lookup miss is view-dependent. An out-of-range
+        // coin value or an input-sum overflow is monetary corruption and keeps
+        // the default class (CONSENSUS): it is never reclassified.
+        if (totalInMissing) failAs(TxRejectClass::MISSING_INPUTS);
         return false;
     }
 
-    // Calculate total output value
+    // Calculate total output value. Every output is
+    // range-checked on the unsigned type BEFORE it is promoted into the CAmount
+    // sum, and the running sum is range-checked — `CAmount += uint64_t` wraps
+    // otherwise (ProcessNewBlock's fee replay reaches here WITHOUT
+    // CheckTransactionBasic, so this seam must not trust it).
     CAmount totalOut = 0;
-    for (const auto& txout : tx.vout) {
-        totalOut += txout.nValue;
+    if (waivePolicyOnly) {
+        // P2 classifier only: v4.5.x range-checked no OP_RETURN output and
+        // summed every output as CAmount += uint64_t, i.e. modulo 2^64, so
+        // OP_RETURN values can wrap the total back down. That sum is
+        // reproduced here; any other out-of-range output still fails. v4.5.x
+        // then refused a fee above MAX_MONEY (its subtraction could also
+        // overflow), and that bound is checked here, before the shared
+        // subtraction below, so the subtraction cannot overflow.
+        uint64_t sum = 0;
+        for (const auto& txout : tx.vout) {
+            if (!TxRules::TxOutValueInRange(txout.nValue) && !IsOpReturnOutput(txout)) {
+                error = "Transaction output value out of range";
+                return false;
+            }
+            sum += txout.nValue;
+        }
+        totalOut = static_cast<CAmount>(sum);
+        if (totalOut < totalIn - TxValidation::MAX_MONEY) {
+            error = "Transaction fee out of range";
+            return false;
+        }
+    } else {
+        for (const auto& txout : tx.vout) {
+            if (!TxRules::TxOutValueInRange(txout.nValue)) {
+                error = "Transaction output value out of range";
+                return false;
+            }
+            totalOut += static_cast<CAmount>(txout.nValue);
+            if (!MoneyRange(totalOut)) {
+                error = "Transaction output total out of range";
+                return false;
+            }
+        }
     }
 
     // Calculate fee (inputs - outputs)
@@ -396,9 +698,18 @@ bool CTransactionValidator::VerifyScript(const CTransaction& tx,
     uint32_t chain_id = Dilithion::g_chainParams ? Dilithion::g_chainParams->chainID : 1;
     TransactionSignatureChecker checker(tx, static_cast<unsigned int>(inputIdx), chain_id);
 
-    // Verification flags
+    // Verification flags.
+    // MINIMALDATA + CLEANSTACK are enabled here as defense-in-depth on the
+    // sequential interpreter path (malleability finding #4). For P2PKH the
+    // canonical-scriptSig gate in CheckTransactionInputs already rejects every
+    // non-canonical form before this runs, so these never fire differently on
+    // the P2PKH path (the canonical converted form uses minimal PUSHDATA2 pushes
+    // and leaves exactly one stack element) — but they harden the general
+    // scriptV2 path and cost nothing on the honest path.
     unsigned int flags = SCRIPT_VERIFY_CHECKLOCKTIMEVERIFY
-                       | SCRIPT_VERIFY_CHECKSEQUENCEVERIFY;
+                       | SCRIPT_VERIFY_CHECKSEQUENCEVERIFY
+                       | SCRIPT_VERIFY_MINIMALDATA
+                       | SCRIPT_VERIFY_CLEANSTACK;
 
     // Evaluate scripts through the interpreter
     return ::VerifyScript(sig, pubkey, flags, checker, error);
@@ -410,17 +721,66 @@ bool CTransactionValidator::VerifyScript(const CTransaction& tx,
 
 bool CTransactionValidator::CheckTransaction(const CTransaction& tx, CUTXOSet& utxoSet,
                                               uint32_t currentHeight, CAmount& txFee,
-                                              std::string& error) const
+                                              std::string& error,
+                                              TxRejectClass* pRejectClass) const
+{
+    if (pRejectClass) {
+        *pRejectClass = TxRejectClass::CONSENSUS;
+    }
+    TxRejectClass strictClass = TxRejectClass::CONSENSUS;
+    if (CheckTransactionImpl(tx, utxoSet, currentHeight, txFee, error, /*waivePolicyOnly=*/false,
+                             &strictClass)) {
+        return true;
+    }
+    if (pRejectClass) {
+        *pRejectClass = strictClass;   // panel LF-3: MISSING_INPUTS / PREMATURE_SPEND
+    }
+
+    // P2 classifier (D-DIL-2026-09-24-7). Mirrors Bitcoin Core v28.0
+    // CheckInputScripts (validation.cpp:2185-2197): when a tx fails under the
+    // policy rules, re-check it with ONLY the policy-only part waived, and
+    // report it as policy (TX_NOT_STANDARD) only if that second check passes,
+    // "to avoid downstream users splitting the network between upgraded and
+    // non-upgraded nodes by banning CONSENSUS-failing data providers". Every
+    // other failure, including one that rides on a policy-only part, stays
+    // CONSENSUS (red-team M-1). The signatures still verify in the second
+    // check: the sighash commits to the wire version.
+    if (pRejectClass && strictClass == TxRejectClass::CONSENSUS && CarriesPolicyOnlyPart(tx)) {
+        CAmount waivedFee = 0;
+        std::string waivedError;
+        TxRejectClass waivedClass = TxRejectClass::CONSENSUS;
+        if (CheckTransactionImpl(tx, utxoSet, currentHeight, waivedFee, waivedError,
+                                 /*waivePolicyOnly=*/true, &waivedClass)) {
+            *pRejectClass = TxRejectClass::POLICY_ONLY;
+        } else if (waivedClass != TxRejectClass::CONSENSUS) {
+            // A policy-only part plus a view-dependent failure: a v4.5.x peer
+            // whose view differs from ours relays it honestly (LF-3).
+            *pRejectClass = waivedClass;
+        }
+    }
+    return false;
+}
+
+bool CTransactionValidator::CheckTransactionImpl(const CTransaction& tx, CUTXOSet& utxoSet,
+                                                  uint32_t currentHeight, CAmount& txFee,
+                                                  std::string& error, bool waivePolicyOnly,
+                                                  TxRejectClass* pFailClass) const
 {
     // Step 1: Basic structural validation
-    if (!CheckTransactionBasic(tx, error)) {
+    if (!CheckTransactionBasicImpl(tx, error, waivePolicyOnly)) {
         return false;
     }
 
     // Step 2: Input validation against UTXO set
-    if (!CheckTransactionInputs(tx, utxoSet, currentHeight, txFee, error)) {
+    if (!CheckTransactionInputsImpl(tx, utxoSet, currentHeight, txFee, error, waivePolicyOnly, pFailClass)) {
         return false;
     }
+    // Panel R2-2: the script phase looks every coin up again; one a concurrent
+    // connect removed since step 2 is MISSING_INPUTS, not a script failure.
+    auto failMissing = [pFailClass]() {
+        if (pFailClass) *pFailClass = TxRejectClass::MISSING_INPUTS;
+    };
+    TX_INPUTS_TEST_PAUSE("scripts");
 
     // Step 3: Script verification for all inputs
     if (!tx.IsCoinBase()) {
@@ -454,12 +814,15 @@ bool CTransactionValidator::CheckTransaction(const CTransaction& tx, CUTXOSet& u
         bool all_p2pkh = true;
         for (size_t i = 0; i < tx.vin.size(); ++i) {
             CUTXOEntry entry;
-            if (utxoSet.GetUTXO(tx.vin[i].prevout, entry)) {
-                CScript spk(entry.out.scriptPubKey.begin(), entry.out.scriptPubKey.end());
-                if (!spk.IsPayToPublicKeyHash() || !IsLegacyScriptSig(tx.vin[i].scriptSig)) {
-                    all_p2pkh = false;
-                    break;
-                }
+            if (!utxoSet.GetUTXO(tx.vin[i].prevout, entry)) {
+                error = "Failed to retrieve UTXO for script verification";
+                failMissing();
+                return false;
+            }
+            CScript spk(entry.out.scriptPubKey.begin(), entry.out.scriptPubKey.end());
+            if (!spk.IsPayToPublicKeyHash() || !IsLegacyScriptSig(tx.vin[i].scriptSig)) {
+                all_p2pkh = false;
+                break;
             }
         }
 
@@ -469,8 +832,13 @@ bool CTransactionValidator::CheckTransaction(const CTransaction& tx, CUTXOSet& u
                          tx.vin.size() >= 2;
 
         if (use_batch) {
+            // R3-5: the batch path's own coin lookups (BatchVerifyScripts) follow the
+            // scan above; a seam point lets a test remove a coin in between.
+            TX_INPUTS_TEST_PAUSE("before-batch");
             // Batch verification path - verify all signatures in parallel
-            if (!BatchVerifyScripts(tx, utxoSet, error)) {
+            bool batchMissing = false;
+            if (!BatchVerifyScripts(tx, utxoSet, error, &batchMissing)) {
+                if (batchMissing) failMissing();
                 return false;
             }
         } else {
@@ -478,9 +846,11 @@ bool CTransactionValidator::CheckTransaction(const CTransaction& tx, CUTXOSet& u
             for (size_t i = 0; i < tx.vin.size(); ++i) {
                 const CTxIn& txin = tx.vin[i];
 
+                if (i > 0) TX_INPUTS_TEST_PAUSE("scripts-next-input");
                 CUTXOEntry entry;
                 if (!utxoSet.GetUTXO(txin.prevout, entry)) {
                     error = "Failed to retrieve UTXO for script verification";
+                    failMissing();
                     return false;
                 }
 
@@ -618,7 +988,8 @@ bool CTransactionValidator::CheckDuplicateInputs(const CTransaction& tx) const
 }
 
 bool CTransactionValidator::CalculateTotalInputValue(const CTransaction& tx, CUTXOSet& utxoSet,
-                                                       CAmount& totalIn, std::string& error) const
+                                                       CAmount& totalIn, std::string& error,
+                                                       bool* pMissing) const
 {
     totalIn = 0;
 
@@ -626,6 +997,7 @@ bool CTransactionValidator::CalculateTotalInputValue(const CTransaction& tx, CUT
         CUTXOEntry entry;
         if (!utxoSet.GetUTXO(txin.prevout, entry)) {
             error = "Failed to retrieve UTXO entry";
+            if (pMissing) *pMissing = true;   // panel R2-2: the ONLY view-dependent refusal here
             return false;
         }
 
@@ -649,27 +1021,36 @@ bool CTransactionValidator::CalculateTotalInputValue(const CTransaction& tx, CUT
 }
 
 bool CTransactionValidator::CheckCoinbaseMaturity(const CTransaction& tx, CUTXOSet& utxoSet,
-                                                   uint32_t currentHeight, std::string& error) const
+                                                   uint32_t currentHeight, std::string& error,
+                                                   bool* pMissing) const
 {
     for (const auto& txin : tx.vin) {
         CUTXOEntry entry;
         if (!utxoSet.GetUTXO(txin.prevout, entry)) {
             error = "Failed to retrieve UTXO for maturity check";
+            if (pMissing) *pMissing = true;   // panel R2-2
             return false;
         }
 
-        // If this is a coinbase output, check maturity
+        // If this is a coinbase output, check maturity.
+        // The confirmation count is a SIGNED 64-bit
+        // delta (TxRules::CoinbaseMatured). The old `uint32_t confirmations =
+        // currentHeight - entry.nHeight` wrapped to ~4e9 whenever the coin's
+        // recorded height was above currentHeight, and a wrapped count is
+        // "mature" against any maturity. Canonical history: min coinbase
+        // confirmations 101 on DIL (maturity 100) and 7 on DilV (legacy maturity 6),
+        // 0 same-block coinbase spends, 0 future-height coins (A-05 walk).
         if (entry.fCoinBase) {
-            uint32_t confirmations = currentHeight - entry.nHeight;
-
-            unsigned int coinbaseMaturity = Dilithion::g_chainParams
-                ? static_cast<unsigned int>(Dilithion::g_chainParams->coinbaseMaturity)
-                : TxValidation::COINBASE_MATURITY;
-            if (confirmations < coinbaseMaturity) {
+            // Per coin: the maturity depends on the height the coin was created at.
+            const uint32_t coinbaseMaturity =
+                CoinbaseMaturityForCoin(Dilithion::g_chainParams, entry.nHeight);
+            if (!TxRules::CoinbaseMatured(currentHeight, entry.nHeight, coinbaseMaturity)) {
                 char buf[256];
                 snprintf(buf, sizeof(buf),
-                         "Coinbase output not mature (height: %u, current: %u, confirmations: %u, required: %u)",
-                         entry.nHeight, currentHeight, confirmations, coinbaseMaturity);
+                         "Coinbase output not mature (height: %u, current: %u, confirmations: %lld, required: %u)",
+                         entry.nHeight, currentHeight,
+                         static_cast<long long>(TxRules::HeightDelta(currentHeight, entry.nHeight)),
+                         coinbaseMaturity);
                 error = buf;
                 return false;
             }
@@ -771,7 +1152,7 @@ bool CTransactionValidator::PrepareSignatureData(const CTransaction& tx, size_t 
 }
 
 bool CTransactionValidator::BatchVerifyScripts(const CTransaction& tx, CUTXOSet& utxoSet,
-                                                std::string& error) const
+                                                std::string& error, bool* pMissing) const
 {
     if (!g_signature_verifier || !g_signature_verifier->IsRunning()) {
         error = "Batch signature verifier not available";
@@ -803,6 +1184,7 @@ bool CTransactionValidator::BatchVerifyScripts(const CTransaction& tx, CUTXOSet&
         CUTXOEntry entry;
         if (!utxoSet.GetUTXO(txin.prevout, entry)) {
             error = "Failed to retrieve UTXO for batch verification";
+            if (pMissing) *pMissing = true;   // panel R2-2
             return false;  // guard drains queued tasks; `error` preserved
         }
 

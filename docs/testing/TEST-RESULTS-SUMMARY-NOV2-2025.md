@@ -243,11 +243,11 @@ All CRITICAL and HIGH priority security and compatibility fixes have been **impl
 
 ```bash
 # Windows Tests
-powershell.exe -Command "& { cd C:\Users\will\dilithion; .\test-security-fixes.bat }"
+powershell.exe -Command "& { cd <repo>; .\test-security-fixes.bat }"
 Result: 16/16 PASSED (100%)
 
 # Linux/macOS Tests
-wsl bash -c "cd /mnt/c/Users/will/dilithion && ./test-security-fixes.sh"
+wsl bash -c "cd <repo> && ./test-security-fixes.sh"
 Result: 22/22 PASSED (100%)
 ```
 
@@ -404,7 +404,7 @@ All CRITICAL and HIGH priority security and compatibility fixes have been **succ
 ### Run Windows Tests
 
 ```batch
-cd C:\Users\will\dilithion
+cd <repo>
 test-security-fixes.bat
 ```
 
@@ -419,7 +419,7 @@ chmod +x test-security-fixes.sh
 ### Run via WSL (from Windows)
 
 ```bash
-wsl bash -c "cd /mnt/c/Users/will/dilithion && sed -i 's/\r$//' test-security-fixes.sh && chmod +x test-security-fixes.sh && ./test-security-fixes.sh"
+wsl bash -c "cd <repo> && sed -i 's/\r$//' test-security-fixes.sh && chmod +x test-security-fixes.sh && ./test-security-fixes.sh"
 ```
 
 ### Expected Output

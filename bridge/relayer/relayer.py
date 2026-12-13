@@ -30,6 +30,21 @@ from state_db import StateDB
 
 logger = logging.getLogger("relayer")
 
+# A deposit whose displayed txid ends in this (lower-case) is in the chain's reserved
+# transaction-id range; the displayed id is the byte-reversed hash.
+RESERVED_TXID_SUFFIX = "5f6f646e"
+
+# Upper bound on the eth_getLogs block window scanned per burn-scan pass.
+# Public Base endpoints cap the block range a single eth_getLogs may cover;
+# an unbounded [pointer, head] window after an outage longer than that cap
+# fails PERMANENTLY, and because a failed read must not advance the pointer,
+# withdrawals would halt forever. Bounding the window lets a backlog drain
+# one window per pass. 1000 matches the fresh-DB lookback this scanner
+# already assumes a provider will serve (see _scan_base_burns); at Base's
+# ~2s block time that is ~33 min of chain per pass, so a day-long outage
+# drains in ~45 passes at the 10s poll interval.
+MAX_BURN_SCAN_SPAN = 1000
+
 # ── Contract ABI (mint + burn events only — minimal) ─────────────────
 
 WRAPPED_TOKEN_ABI = json.loads("""[
@@ -463,7 +478,9 @@ class BridgeRelayer:
                     self._check_tx_for_deposit(
                         chain, txid, tx, height, block_hash, bridge_addr
                     )
-                    self._check_tx_for_retired_deposit(chain, txid, tx, height)
+                    self._check_tx_for_retired_deposit(
+                        chain, txid, tx, height, block_hash
+                    )
 
             self.db.set_sync_state(chain, height, block_hash)
             self.db.store_block_hash(chain, height, block_hash)
@@ -541,6 +558,14 @@ class BridgeRelayer:
         # Extract sender address from vin (first input's previous output)
         sender_address = self._get_sender_address(chain, tx)
 
+        # Reserved transaction-id range: see _record_reserved_range_deposit.
+        if self._is_reserved_range_txid(txid):
+            self._record_reserved_range_deposit(
+                chain, txid, deposit_vout, deposit_amount,
+                base_address, height, block_hash, sender_address
+            )
+            return
+
         # Validate per-deposit limit (relayer-side)
         max_deposit = self.chain_config[chain]["max_per_deposit"]
         if deposit_amount > max_deposit:
@@ -550,22 +575,27 @@ class BridgeRelayer:
                 f"{deposit_amount / 1e8:.2f} > {max_deposit / 1e8:.2f} {coin}. "
                 f"Sender: {sender_address or 'unknown'}. Queuing for auto-refund."
             )
-            # Record in DB as over_limit so the refund loop picks it up
-            self.db.insert_deposit(
+            # Record in DB as over_limit so the refund loop picks it up.
+            # insert_deposit returns False on an existing (txid, vout) —
+            # only set the status on a freshly created row, otherwise a
+            # re-scan would reset an already-refunded deposit back to
+            # over_limit and refund it a second time.
+            inserted = self.db.insert_deposit(
                 chain, txid, deposit_vout, deposit_amount,
                 base_address, height, block_hash, sender_address
             )
-            # Immediately mark as over_limit (not pending)
-            row = self.db.conn.execute(
-                "SELECT id FROM deposits WHERE native_txid = ? AND native_vout = ?",
-                (txid, deposit_vout)
-            ).fetchone()
-            if row:
-                self.db.conn.execute(
-                    "UPDATE deposits SET status = 'over_limit' WHERE id = ?",
-                    (row["id"],)
-                )
-                self.db.conn.commit()
+            if inserted:
+                # Immediately mark as over_limit (not pending)
+                row = self.db.conn.execute(
+                    "SELECT id FROM deposits WHERE native_txid = ? AND native_vout = ?",
+                    (txid, deposit_vout)
+                ).fetchone()
+                if row:
+                    self.db.conn.execute(
+                        "UPDATE deposits SET status = 'over_limit' WHERE id = ?",
+                        (row["id"],)
+                    )
+                    self.db.conn.commit()
             return
 
         # Insert into DB (idempotent — UNIQUE constraint handles duplicates)
@@ -580,8 +610,62 @@ class BridgeRelayer:
                 f"-> {base_address} (tx: {txid[:16]}... height: {height})"
             )
 
-    def _check_tx_for_retired_deposit(self, chain: str, txid: str, tx: dict, height: int):
+    @staticmethod
+    def _is_reserved_range_txid(txid) -> bool:
+        """True when the displayed txid (compared lower-case) is in the reserved range."""
+        return str(txid).lower().endswith(RESERVED_TXID_SUFFIX)
+
+    def _record_reserved_range_deposit(self, chain: str, txid: str, vout: int, amount: int,
+                                       base_address: str, height: int, block_hash: str,
+                                       sender_address):
+        """Record a deposit whose displayed txid ends in RESERVED_TXID_SUFFIX.
+
+        Such a coin can never be spent by the bridge from the v4.6.0 activation height.
+        It is recorded under its own status, neither minted nor refunded; any recovery
+        touches bridge funds and is a decision for the operator. Same first-seen-only
+        guard as the over_limit path, so a re-scan never changes an existing row.
+        """
+        logger.warning(
+            f"[{chain}] Deposit {txid} has a transaction id in the reserved range "
+            f"(ends in {RESERVED_TXID_SUFFIX}): {amount / 1e8:.8f} "
+            f"{self.chain_config[chain]['coin']}, Sender: {sender_address or 'unknown'}. "
+            f"Not minted, not refunded. Manual review needed."
+        )
+        # One statement, one commit: the row is reserved_range from its first moment, so no
+        # worker can ever see it as pending.
+        inserted = self.db.insert_deposit(
+            chain, txid, vout, amount,
+            base_address, height, block_hash, sender_address,
+            status="reserved_range"
+        )
+        if not inserted:
+            # A row recorded earlier (before this version, or by a scan that stopped part way)
+            # may still be pending or over_limit: move it. Any other status is history
+            # (minted, refunded, ...) and is left alone.
+            moved = self.db.reserve_range_deposit(txid, vout)
+            if moved:
+                logger.warning(
+                    f"[{chain}] Deposit {txid} was recorded earlier as {moved}; "
+                    f"moved to reserved_range. Not minted, not refunded."
+                )
+
+    def _skip_reserved_range_row(self, dep, what: str) -> bool:
+        """True (with a warning) when a worker was handed a row whose txid is in the range."""
+        if self._is_reserved_range_txid(dep["native_txid"]):
+            logger.warning(
+                f"[{dep['chain']}] Skipping {what} for deposit {dep['native_txid']}: "
+                f"its transaction id is in the reserved range. Manual review needed."
+            )
+            return True
+        return False
+
+    def _check_tx_for_retired_deposit(self, chain: str, txid: str, tx: dict,
+                                      height: int, block_hash: str):
         """Handle deposits sent to retired (old) bridge addresses.
+
+        block_hash is supplied by the block scanner: getblock verbosity=2
+        does not emit a per-tx "blockhash" field, so it must come from the
+        caller, not from tx.get("blockhash").
 
         The native coins at retired addresses aren't directly spendable by the
         relayer, but since this is a custodial bridge and we control minting,
@@ -629,6 +713,15 @@ class BridgeRelayer:
                 )
                 continue
 
+            # Reserved transaction-id range: same check and status as the primary
+            # deposit path, before both the limit branch and the retired_pending branch.
+            if self._is_reserved_range_txid(txid):
+                self._record_reserved_range_deposit(
+                    chain, txid, deposit_vout, amount,
+                    base_address, height, block_hash, self._get_sender_address(chain, tx)
+                )
+                continue
+
             # Validate per-deposit limit
             max_deposit = self.chain_config[chain]["max_per_deposit"]
             if amount > max_deposit:
@@ -638,30 +731,31 @@ class BridgeRelayer:
                     f"Recording as over_limit."
                 )
                 sender = self._get_sender_address(chain, tx)
-                self.db.insert_deposit(
+                # Same idempotency guard as the primary over-limit path:
+                # insert_deposit returns False on an existing (txid, vout);
+                # only set the status on a freshly created row so a re-scan
+                # cannot reset an already-refunded deposit to over_limit.
+                inserted = self.db.insert_deposit(
                     chain, txid, deposit_vout, amount,
-                    base_address, height, "", sender
+                    base_address, height, block_hash, sender
                 )
-                row = self.db.conn.execute(
-                    "SELECT id FROM deposits WHERE native_txid = ? AND native_vout = ?",
-                    (txid, deposit_vout)
-                ).fetchone()
-                if row:
-                    self.db.conn.execute(
-                        "UPDATE deposits SET status = 'over_limit' WHERE id = ?",
-                        (row["id"],)
-                    )
-                    self.db.conn.commit()
+                if inserted:
+                    row = self.db.conn.execute(
+                        "SELECT id FROM deposits WHERE native_txid = ? AND native_vout = ?",
+                        (txid, deposit_vout)
+                    ).fetchone()
+                    if row:
+                        self.db.conn.execute(
+                            "UPDATE deposits SET status = 'over_limit' WHERE id = ?",
+                            (row["id"],)
+                        )
+                        self.db.conn.commit()
                 continue
 
             # Record the deposit as 'retired_pending' — requires manual
             # approval before minting.  This prevents accidental minting of
             # historical deposits that may have been handled out-of-band.
             sender = self._get_sender_address(chain, tx)
-            try:
-                block_hash = tx.get("blockhash", "")
-            except Exception:
-                block_hash = ""
             inserted = self.db.insert_deposit(
                 chain, txid, deposit_vout, amount,
                 base_address, height, block_hash, sender
@@ -739,14 +833,18 @@ class BridgeRelayer:
         the non-bridge, non-OP_RETURN output is the sender's change address.
         """
         bridge_addr = self.chain_config[chain]["bridge_address"]
+        # A deposit to a RETIRED bridge address must not report that retired
+        # address as the sender — an auto-refund would pay the retired
+        # (unspendable) bridge address and strand the funds.
+        skip = {bridge_addr, *self.retired_addresses.get(chain, [])}
         vouts = tx.get("vout", [])
 
         for vout in vouts:
             addr = vout.get("address", "")
             if not addr:
                 continue
-            # Skip the bridge deposit output and OP_RETURN (no address)
-            if addr == bridge_addr:
+            # Skip the bridge deposit output (live or retired) and OP_RETURN
+            if addr in skip:
                 continue
             # This is the change output — the sender's address
             return addr
@@ -771,6 +869,8 @@ class BridgeRelayer:
         REFUND_FEE = 10000  # 0.0001 coins fee deducted from refund (covers tx fee)
 
         for dep in refunds:
+            if self._skip_reserved_range_row(dep, "refund"):
+                continue
             chain = dep["chain"]
             sender = dep["sender_address"]
             amount = dep["amount"]
@@ -951,6 +1051,8 @@ class BridgeRelayer:
                 continue
 
             for dep in self.db.get_pending_deposits(chain):
+                if self._skip_reserved_range_row(dep, "confirmation"):
+                    continue
                 confs = current_height - dep["block_height"] + 1
                 if confs >= required:
                     self.db.confirm_deposit(dep["id"], confs)
@@ -976,6 +1078,8 @@ class BridgeRelayer:
             deposits.extend(retryable)
 
         for dep in deposits:
+            if self._skip_reserved_range_row(dep, "mint"):
+                continue
             chain = dep["chain"]
             cfg = self.chain_config[chain]
             contract = cfg["contract"]
@@ -1068,6 +1172,16 @@ class BridgeRelayer:
         if start_block > current_block:
             return
 
+        # Bound the window (inclusive: exactly MAX_BURN_SCAN_SPAN blocks) so a
+        # long backlog drains window by window instead of tripping the
+        # provider's log-range cap on every pass.
+        to_block = min(current_block, start_block + MAX_BURN_SCAN_SPAN - 1)
+
+        # If get_logs fails for ANY chain, the range [start_block, to_block]
+        # was not fully read and the sync pointer must NOT advance past it —
+        # otherwise every burn in that range is silently skipped forever.
+        scan_failed = False
+
         for chain, cfg in self.chain_config.items():
             contract = cfg["contract"]
             if not contract:
@@ -1077,10 +1191,15 @@ class BridgeRelayer:
                 # web3 v7: use get_logs() instead of create_filter()
                 events = contract.events.BridgeBurn().get_logs(
                     from_block=start_block,
-                    to_block=current_block,
+                    to_block=to_block,
                 )
             except Exception as e:
-                logger.debug(f"[base/{chain}] Error fetching burn events: {e}")
+                scan_failed = True
+                logger.warning(
+                    f"[base/{chain}] Error fetching burn events for blocks "
+                    f"{start_block}-{to_block}: {e}. "
+                    f"Sync pointer NOT advanced; range will be retried."
+                )
                 continue
 
             for event in events:
@@ -1099,10 +1218,13 @@ class BridgeRelayer:
                         f"-> {native_address} (tx: {burn_txid[:16]}...)"
                     )
 
-        # Update Base sync state
+        # Update Base sync state — only if every chain's range was read, and
+        # only to the end of the window actually read (not the chain head).
+        if scan_failed:
+            return
         try:
-            block_hash = self.w3.eth.get_block(current_block).hash.hex()
-            self.db.set_sync_state("base", current_block, block_hash)
+            block_hash = self.w3.eth.get_block(to_block).hash.hex()
+            self.db.set_sync_state("base", to_block, block_hash)
         except Exception:
             pass
 

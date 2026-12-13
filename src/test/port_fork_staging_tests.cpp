@@ -48,7 +48,10 @@
 #include <node/blockchain_storage.h>
 #include <node/fork_candidate.h>
 #include <node/fork_manager.h>
+#include <core/node_context.h>
 #include <primitives/block.h>
+#include <primitives/transaction.h>
+#include <consensus/validation.h>
 #include <uint256.h>
 
 #include <cassert>
@@ -72,10 +75,27 @@ using ::dilithion::consensus::port::ChainSelectorAdapter;
 // calls block->GetHash() at line ~85 of chain_selector_impl.cpp, which routes
 // into RandomX for legacy blocks (block.cpp:94 randomx_hash_fast). RandomX
 // is not initialized in this unit-test binary, so an unset cache throws
-// "RandomX VM not initialized". Setting fHashCached + cachedHash skips the
-// hash computation. Production blocks compute the hash naturally; the cache
+// "RandomX VM not initialized". SetCachedHashForTest() primes the memo and
+// skips the hash computation. Production blocks compute the hash naturally; the cache
 // is just a memo. This is the same pattern Phase 5 chain_selector_tests.cpp
 // uses (chain_selector_tests.cpp::MakeBlockWithCachedHash).
+// Fold R7e: pre-validation binds the body to the header first, so a synthetic block carries a
+// well-formed coinbase body whose merkle root the header commits to.
+void BindBody(CBlock& block)
+{
+    CTransaction cb;
+    cb.nVersion = 1;
+    cb.nLockTime = 0;
+    uint256 nullPrev;
+    cb.vin.push_back(CTxIn(nullPrev, 0xFFFFFFFFu, std::vector<uint8_t>{0xCB, 0x01}, CTxIn::SEQUENCE_FINAL));
+    cb.vout.push_back(CTxOut(50 * COIN, std::vector<uint8_t>(20, 0x01)));
+    const std::vector<uint8_t> raw = cb.Serialize();
+    block.vtx.clear();
+    block.vtx.push_back(1);   // compact size: one transaction
+    block.vtx.insert(block.vtx.end(), raw.begin(), raw.end());
+    block.hashMerkleRoot = CBlockValidator().BuildMerkleRoot({std::make_shared<const CTransaction>(cb)});
+}
+
 CBlock MakeSyntheticBlock(uint8_t prev_hash_seed, int64_t time_offset,
                           const uint256& precomputed_hash)
 {
@@ -86,9 +106,9 @@ CBlock MakeSyntheticBlock(uint8_t prev_hash_seed, int64_t time_offset,
     block.nBits = 0x207fffff;  // regtest min-difficulty placeholder
     block.nNonce = 0;
     block.nVersion = 1;
+    BindBody(block);
     // Pre-cache the hash so GetHash() returns precomputed_hash without RandomX.
-    block.cachedHash = precomputed_hash;
-    block.fHashCached = true;
+    block.SetCachedHashForTest(precomputed_hash);
     return block;
 }
 
@@ -115,7 +135,7 @@ void ResetForkManagerState()
 {
     auto& fm = ForkManager::GetInstance();
     if (fm.HasActiveFork()) {
-        fm.CancelFork("test reset");
+        fm.CancelActive(g_node_context, CancelReason::Operator, "test reset");
     }
     assert(!fm.HasActiveFork());
     assert(fm.GetActiveFork() == nullptr);
@@ -193,10 +213,10 @@ void test_port_nullptr_fork_manager_backward_compat()
     constexpr int32_t kForkPoint = 16;
     constexpr int32_t kExpectedTip = 18;
     auto expectedHashes = MakeExpectedHashes(kForkPoint, kExpectedTip, /*hash_base=*/0x70);
-    auto fork = fm.CreateForkCandidate(expectedHashes[kExpectedTip],
+    auto fork = fm.CreateForkCandidate(g_node_context, expectedHashes[kExpectedTip],
                                        /*currentChainHeight=*/17,
                                        kForkPoint, kExpectedTip,
-                                       expectedHashes);
+                                       expectedHashes).fork;
     assert(fork != nullptr);
     assert(fm.HasActiveFork());
     assert(fork->GetReceivedBlockCount() == 0);
@@ -222,7 +242,7 @@ void test_port_nullptr_fork_manager_backward_compat()
     // adapter would route through AddBlockToFork and bump this counter.
     assert(fork->GetReceivedBlockCount() == 0);
 
-    fm.CancelFork("test cleanup");
+    fm.CancelActive(g_node_context, CancelReason::Operator, "test cleanup");
     std::cout << " OK\n";
 }
 
@@ -254,10 +274,10 @@ void test_port_active_fork_routes_to_staging()
     constexpr int32_t kForkPoint = 2;
     constexpr int32_t kExpectedTip = 4;
     auto expectedHashes = MakeExpectedHashes(kForkPoint, kExpectedTip, /*hash_base=*/0x80);
-    auto fork = fm.CreateForkCandidate(expectedHashes[kExpectedTip],
+    auto fork = fm.CreateForkCandidate(g_node_context, expectedHashes[kExpectedTip],
                                        /*currentChainHeight=*/3,
                                        kForkPoint, kExpectedTip,
-                                       expectedHashes);
+                                       expectedHashes).fork;
     assert(fork != nullptr);
     assert(fork->GetReceivedBlockCount() == 0);
 
@@ -302,7 +322,7 @@ void test_port_active_fork_routes_to_staging()
     // block_processing.cpp:1386's orphan sweep).
     assert(fork->GetReceivedBlockCount() == 1);
 
-    fm.CancelFork("test cleanup");
+    fm.CancelActive(g_node_context, CancelReason::Operator, "test cleanup");
     std::cout << " OK\n";
 }
 
@@ -328,10 +348,10 @@ void test_port_pre_validation_failure_cancels_fork()
     constexpr int32_t kForkPoint = 5;
     constexpr int32_t kExpectedTip = 6;
     auto expectedHashes = MakeExpectedHashes(kForkPoint, kExpectedTip, /*hash_base=*/0x90);
-    auto fork = fm.CreateForkCandidate(expectedHashes[kExpectedTip],
+    auto fork = fm.CreateForkCandidate(g_node_context, expectedHashes[kExpectedTip],
                                        /*currentChainHeight=*/5,
                                        kForkPoint, kExpectedTip,
-                                       expectedHashes);
+                                       expectedHashes).fork;
     assert(fork != nullptr);
     assert(fm.HasActiveFork());
 
@@ -349,9 +369,12 @@ void test_port_pre_validation_failure_cancels_fork()
     // rejects). Either rejection drives the same cancel path.
     int32_t kBlockHeight = kForkPoint + 1;
     uint256 blockHash = expectedHashes[kBlockHeight];
-    CBlock blk;  // default-constructed: empty vtx, null hashPrevBlock
-    blk.cachedHash = blockHash;  // pre-cache to skip RandomX hash computation
-    blk.fHashCached = true;
+    // Fold R7e: the body must commit to its header before any verdict, so the block carries a
+    // well-formed coinbase body with a matching merkle root; the null hashPrevBlock (and the missing
+    // PoW) remains the structural rejection that drives the cancel.
+    CBlock blk;  // null hashPrevBlock
+    BindBody(blk);
+    blk.SetCachedHashForTest(blockHash);  // pre-cache to skip RandomX hash computation
     auto blkPtr = std::make_shared<CBlock>(blk);
 
     // Inject pindex for the hash so the adapter's no-pindex gate doesn't
@@ -402,10 +425,10 @@ void test_port_active_fork_other_block_passthrough()
     constexpr int32_t kForkPoint = 7;
     constexpr int32_t kExpectedTip = 9;
     auto expectedHashes = MakeExpectedHashes(kForkPoint, kExpectedTip, /*hash_base=*/0xA0);
-    auto fork = fm.CreateForkCandidate(expectedHashes[kExpectedTip],
+    auto fork = fm.CreateForkCandidate(g_node_context, expectedHashes[kExpectedTip],
                                        /*currentChainHeight=*/8,
                                        kForkPoint, kExpectedTip,
-                                       expectedHashes);
+                                       expectedHashes).fork;
     assert(fork != nullptr);
     assert(fork->GetReceivedBlockCount() == 0);
 
@@ -458,7 +481,7 @@ void test_port_active_fork_other_block_passthrough()
     // Active fork is still active — passthrough did not affect it.
     assert(fm.HasActiveFork());
 
-    fm.CancelFork("test cleanup");
+    fm.CancelActive(g_node_context, CancelReason::Operator, "test cleanup");
     std::cout << " OK\n";
 }
 
@@ -485,10 +508,10 @@ void test_port_missing_pindex_short_circuits_before_staging()
     constexpr int32_t kForkPoint = 13;
     constexpr int32_t kExpectedTip = 15;
     auto expectedHashes = MakeExpectedHashes(kForkPoint, kExpectedTip, /*hash_base=*/0xB0);
-    auto fork = fm.CreateForkCandidate(expectedHashes[kExpectedTip],
+    auto fork = fm.CreateForkCandidate(g_node_context, expectedHashes[kExpectedTip],
                                        /*currentChainHeight=*/14,
                                        kForkPoint, kExpectedTip,
-                                       expectedHashes);
+                                       expectedHashes).fork;
     assert(fork != nullptr);
     assert(fork->GetReceivedBlockCount() == 0);
 
@@ -519,13 +542,17 @@ void test_port_missing_pindex_short_circuits_before_staging()
     // Active fork is undisturbed.
     assert(fm.HasActiveFork());
 
-    fm.CancelFork("test cleanup");
+    fm.CancelActive(g_node_context, CancelReason::Operator, "test cleanup");
     std::cout << " OK\n";
 }
 
 // ============================================================================
 int main()
 {
+    // TEST-ONLY opt-in: this harness drives ConnectTip on a CChainState with
+    // no UTXO set attached (header/selector-level test). Production ConnectTip
+    // FAILS CLOSED on a null UTXO set (external round-2 HIGH); opt in explicitly.
+    CChainState::SetTestAllowConnectWithoutUTXOSet(true);
     std::cout << "Phase 11 A1 — port-path fork-staging dispatch tests\n";
     std::cout << "  (state-machine-level; TriggerChainSwitch + ActivateBestChain\n";
     std::cout << "   end-to-end exercised by Phase 8+ bash harness)\n\n";

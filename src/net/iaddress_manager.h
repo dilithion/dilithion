@@ -2,8 +2,8 @@
 // Distributed under the MIT software license
 //
 // Phase 1 interface contract for the Bitcoin Core peer/IBD/chain-selection port.
-// Architecture document: .claude/contracts/bitcoin_core_port_architecture.md
-// Code mapping: .claude/contracts/port_phase_0_code_mapping.md
+// Architecture document: the Bitcoin Core port architecture (internal)
+// Code mapping: the port's Phase 0 code mapping (internal)
 //
 // IAddressManager is the abstraction over Bitcoin Core's AddrMan (address
 // manager). Phase 1 produces the concrete implementation in src/net/addrman.h
@@ -86,7 +86,7 @@ public:
     // ignore this if they don't persist (e.g. in-memory test doubles).
     //
     // Purely additive to the interface per the freeze contract in
-    // bitcoin_core_port_architecture.md §4 — adding new methods does not
+    // the port architecture document, §4 — adding new methods does not
     // require an interface-version bump.
     virtual void SetDataPath(const std::string& path) = 0;
 

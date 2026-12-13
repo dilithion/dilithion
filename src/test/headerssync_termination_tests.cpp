@@ -29,11 +29,11 @@
 //
 // ⚠️ NOT INVENTED HERE, AND THAT IS THE POINT. Two earlier reviews on this
 // mission hit the consequence and neither was fixed:
-//   REVIEW_grill_substitute_r2.md:143 — the below-threshold rejection "is reached
+//   the round-2 red-team review — the below-threshold rejection "is reached
 //     ONLY when headers.empty()", so "a test that feeds a below-threshold chain
 //     and then stops observes no rejection ever — it just keeps being asked for
 //     more". Described there as a test-design hazard; it is a port defect.
-//   REVIEW_port_189.md:29 — the gate "fires only on an empty headers batch".
+//   the PR #189 upstream-equivalence review — the gate "fires only on an empty headers batch".
 //
 // ⚠️ SCOPE, DELIBERATELY NARROW. This fixes the NON-EMPTY paths, which is where
 // Core carries the aborts. The separate divergence — that our empty-batch branch

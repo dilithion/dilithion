@@ -19,7 +19,7 @@
 // retargets via ASERT, so its honest headers carry non-genesis nBits. Handing
 // testnet the VDF checker would apply an nBits-EQUALITY rule that its own honest
 // headers violate: banning honest peers, while fixing a different instance of
-// exactly that class. An external seat caught it before it was opened.
+// exactly that class. Review caught it before it was opened.
 //
 // THE RULE, and it generalises past this file: when a checker asserts a property
 // only the producer can guarantee, its predicate must be the producer's
@@ -94,8 +94,7 @@ Support SupportUnder(const Dilithion::ChainParams& params)
 // ============================================================================
 //
 // The first version of this suite hardcoded the answer per network — "DilV yes,
-// regtest yes, testnet no, mainnet no". Two external seats caught it (grok HIGH,
-// gpt6 MEDIUM) and they were right: `grep -c GetNextWorkRequired` in this file
+// regtest yes, testnet no, mainnet no". Review caught it and was right: `grep -c GetNextWorkRequired` in this file
 // was ZERO. A suite that COPIES the producer's set cannot detect that set
 // CHANGING — which is the very two-predicate drift this PR exists to close,
 // reproduced inside the test written to close it. A fifth network, or a change to
@@ -107,8 +106,8 @@ Support SupportUnder(const Dilithion::ChainParams& params)
 // Every network, from the ENUM rather than a hand-kept list of factory calls.
 //
 // ⚠️ WHAT THIS ACTUALLY ENFORCES — CORRECTED, because the first version of this
-// comment said "adding a fifth Network fails the BUILD" and that is FALSE. Kimi's
-// round-2 LOW caught it and the measurement is one grep: there is NO `-Werror`
+// comment said "adding a fifth Network fails the BUILD" and that is FALSE. Review caught it and the check is one grep:
+// there is NO `-Werror`
 // anywhere in the Makefile, so `-Wswitch` on the default-less switch below
 // produces a WARNING, not an error. Precisely:
 //   * `ParamsFor`'s switch has no `default:`, so a new enumerator WARNS under
@@ -213,7 +212,7 @@ bool ProducerEmitsConstantNBits(const Dilithion::ChainParams& params, const char
 //
 // Nothing here names which networks are constant. If pow.cpp:1142-1146 gains or
 // loses a network, this arm follows it and the CHECKER is what goes red — which
-// is the drift the seats flagged and the drift this PR is about.
+// is the drift review flagged and the drift this PR is about.
 void test_selection_and_refusal_match_the_producer_on_every_network()
 {
     std::cout << "  test_selection_and_refusal_match_the_producer_on_every_network..." << std::flush;

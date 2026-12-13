@@ -37,9 +37,10 @@
 #   * Removing a quarantine requires the suite to actually pass.
 #
 # USAGE
-#   scripts/run_test_suites.sh [--list] [--fail-fast] [--check-roster]
+#   scripts/run_test_suites.sh [--list|--list-boost] [--fail-fast] [--check-roster]
 #                              [fast|full|all]
-#     --list          print the suite names in the tier (build-list generation)
+#     --list          print the standalone suite names in the tier (build-list generation)
+#     --list-boost    print the boost: suite names in the tier (tag-build test gate)
 #     --fail-fast     stop at the first failing suite (default: run all, then
 #                     report the full roster and exit non-zero)
 #     --check-roster  validate the roster, print the live/partial/quarantined
@@ -86,6 +87,16 @@ set -u
 # ARGS is word-split into separate argv entries. It is not a shell: no quoting,
 # no globbing, no substitution.
 # ---------------------------------------------------------------------------
+# A suite name prefixed boost: is NOT a standalone binary. It names a Boost
+# test suite that lives INSIDE the aggregate test_dilithion binary and is run
+# as a per-suite invocation:
+#     ./test_dilithion --run_test=<suite>
+# WHY PER-SUITE: the whole-aggregate run (./test_dilithion with no filter)
+# hangs on Windows/MSYS2, so the consensus-critical security suites are
+# rostered here as first-class rows and executed one suite per process. Each
+# row gets its own PASS/FAIL/TIMEOUT line and log. boost: rows are EXCLUDED
+# from --list (they are not make targets); the Makefile tests-* targets depend
+# on test_dilithion directly so the binary is always built before the run.
 # A quarantine reason prefixed NOBUILD: additionally excludes the suite from
 # --list, i.e. it is not even compiled. Use ONLY for suites whose source no
 # longer compiles against current APIs — everything else stays in the build so
@@ -147,6 +158,11 @@ set -u
 # measured over a batch that fits), and a second scenario pins the send queue's
 # OPPOSITE policy -- PushSendMsg drops the NEWEST and keeps the oldest. Neither
 # policy was tested by anything before this change.
+#
+# SUPERSEDED BY NETH-2 (v4.6.0, register P2P-4): both BUG #275 count caps described above are
+# gone. The process queue and the send queue are bounded in BYTES (fPauseRecv / fPauseSend, ported
+# from Bitcoin Core) and drop nothing; connman_tests now pins that (lossless, in order, pause set
+# past the bound and cleared on drain).
 #
 # The lesson, since this is the second quarantine reason found pointing the
 # wrong way: a quarantine reason is an UNVERIFIED HYPOTHESIS until someone runs
@@ -275,6 +291,12 @@ set -u
 # drops NOBUILD rows. net_tests came out "orphaned" that way while carrying a
 # roster row with a written reason. Compare against the ROSTER, not the derived
 # build list.
+# Rows carried from int/v4.6.0-r8 in the 2026-09-13 reconciliation. The boost:
+# rows are a MECHANISM main has no equivalent of (Boost suites inside
+# test_dilithion, run per-suite, single-sourced to the tag workflow via
+# --list-boost); dropping them would silently remove the tag-time security gate.
+# They were carried with a trailing empty ARGS field to match this roster's
+# 5-field format -- r8's rows predate that field.
 # QUARANTINE LIFTED 2026-09-17: mining_integration_tests. Its reason (b) -- that
 # block_validation_coinbase asserting REJECT for a 100 DIL coinbase at height 0
 # and getting ACCEPT was "a possible missing consensus check" -- is FALSIFIED.
@@ -300,7 +322,162 @@ set -u
 #   validation.cpp sha256-restored after each kill; clean rebuild 7/7.
 # TIER: unchanged (full, 900s). It runs in under 1s, so a fast-tier promotion is
 # open -- a separate, deliberate row change, not folded into the lift.
+# ADDED 2026-09-19 (register row LOCAL-FAST-TIER-COVERS-8-OF-88-BOOST-SUITES,
+# index suites): boost:tx_index_tests, boost:tx_index_integration_tests,
+# boost:coinstatsindex_tests, boost:coinstatsindex_integration_tests. Before
+# this, the fast tier rostered 8 of the 88 Boost suites and none of the index
+# suites, so a local `make tests-fast` said nothing about -txindex or
+# -coinstatsindex. Names are the literal BOOST_AUTO_TEST_SUITE( arguments.
+# Measured alone, one process per suite, Windows/MSYS2 at 16b8b807: 13.5s /
+# 31.7s / 11.6s / 4.4s wall (61s total), all "No errors detected"; 300s each is
+# ~9x headroom over the slowest. tx_index_tests runs 72 of its 73 cases here:
+# atomicity_via_filesystem_failure is POSIX-only by design.
+# CONSEQUENCE BEYOND THE LOCAL TIER: a live fast boost: row is also emitted by
+# --list-boost fast, so these four now gate TAG builds too (build-{linux,macos,
+# windows}.yml and the dilv twins), including macOS, where no workflow ran
+# test_dilithion's index suites before.
+# ADDED 2026-09-24 (v4.6.0 RPC-surface lane, D5): boost:rpc_envelope_tests (the
+# JSON-RPC envelope / result-echo / audit-log suite added by the envelope lane,
+# which no roster row ran), plus this lane's boost:rpc_websocket_tests (the
+# WebSocket transport's auth, permission, rate-limit, Origin and frame-size
+# arms) and boost:base58_tests (embedded-NUL decoding). Measured together in
+# one process, Windows/MSYS2 at 4adc087f: 11.3s / 12.7s / 0.02s wall, "No
+# errors detected". The WebSocket suite's two handshake-bound arms, added after
+# that measurement, include one deliberate 10 s wait (the handshake receive
+# timeout). 300s / 300s / 120s leaves 10x+ headroom. As fast boost: rows they
+# also gate tag builds through --list-boost fast.
+# ADDED 2026-10-12 (v4.6.0 NETH-1, P2P-5): boost:p2p_size_cap_tests (payload size
+# caps at header parse, driven through the real wire path into the production
+# ExtractMessages loop: a block at the derived cap (MAX_BLOCK_SIZE + 144 +
+# the widest cmpctblock framing) buffered, one byte more refused at header parse
+# with, at the first examination of a newly arrived header, at most 24 + one recv
+# chunk buffered (pinned to the receive loop's one-chunk-per-extract cadence), every size row
+# checked against the largest honest message its production serializer emits,
+# unknown commands at the global cap). Measured in one process,
+# Windows/MSYS2: well under 1 s wall; 300s leaves 100x+ headroom.
+# ADDED 2026-10-31 (v4.6.0 TXRELAY): boost:tx_relay_bounds_tests (tx-relay request marks
+# expire at 60 s, the per-peer cap of 5000 marks, the bounded rejects and known-inventory maps; frozen
+# clock, the real inv handler, the production sweep and disconnect entry points). 300s row.
+# ADDED 2026-09-26 (v4.6.0 lane-D fold, D10): boost:rpc_client_ip_tests (the
+# caller-address arms of MIKATTEST-CLIENT-IP-NOT-SET-ON-BATCH-OR-WS: a seed-
+# configured server with a fake ASN database, single / batch / WebSocket).
+# Measured Windows/MSYS2 on the fold: 6.7 s wall; 120 s is 17x headroom. The
+# same fold's WebSocket arms (handshake deadline 10 s, frame deadline 30 s,
+# a trickle, Stop() during a handshake) took rpc_websocket_tests to 91.0 s;
+# its 300 s row keeps 3x headroom.
+#
+# QUARANTINES LIFTED 2026-10-08 (lane Q, v4.6.0; each passed 10/10 on MSYS2 AND
+# WSL/Linux, binary newer than the commit, release candidate 46d92231 + this lane):
+#   phase1_test              stale MIN_TX_FEE/FEE_PER_BYTE hard-code replaced by
+#                            formula-independent properties reading the live constant,
+#                            with mutant controls inside the test; a flat base
+#                            (MIN_TX_FEE=50000) in fees.h makes it abort (measured rc=3).
+#   dna_history_test         STALE CONTRACT, not a bug: update_identity returns
+#                            DNA_CHANGED when core_dimensions_changed() (IPS moves >10%,
+#                            digital_dna.h:379); the test expected UPDATED. Contract provenance:
+#                            DNA_CHANGED + core_dimensions_changed() + the 0.9/1.1 IPS ratio
+#                            were introduced together in e5ed5acb (2026-03-15, Phase 5 Sybil
+#                            Defense); git history and header agree. Now asserts DNA_CHANGED
+#                            (+ archive entry added), plus a sub-10% control that must return
+#                            UPDATED (which ALSO archives the superseded DNA; only the return code differs
+#                            from DNA_CHANGED) and the new IPS stored.
+#   difficulty_determinism_test  the "does not LINK" reason was only partly true: the
+#                            missing symbols were not just GetDataDir but DFMP::g_identityDb,
+#                            g_verbose, ... -- a link line that is a hand-picked object list.
+#                            Linking $(CORE_OBJECTS) + $(CHIAVDF_OBJECTS) like every
+#                            sibling target fixes it (Makefile: that target's prerequisite
+#                            list, not a one-liner in effect). Verified: CORE_OBJECTS
+#                            are the PRODUCTION objects (test seams are separate
+#                            *_fdsettest.o) and NDEBUG appears nowhere in the Makefile, so
+#                            this does not link a test-flavoured or assert-stripped core.
+#   tx_relay_tests           the Windows-only teardown hang did NOT reproduce: 10/10 clean
+#                            exits on MSYS2 (and 10/10 on WSL) at this commit.
+#                            The 2026-08-15 hang was NEVER ROOT-CAUSED; it
+#                            was lifted on 10/10 non-reproduction only. If it recurs, the
+#                            earlier diagnosis (Windows winsock/thread-join teardown, clean
+#                            under Linux TSan) is the starting point, not a fix.
+#   test_passphrase_validator  (policy decision) complexity is ADVISORY per
+#                            commit ac09642a (2026-04-03: "Lower minimum from 16 to 8
+#                            characters (complexity now advisory) ... Common passwords still
+#                            rejected as a hard requirement"). The two stale cases
+#                            (abcdefghijkl, ABCDEFGHIJKL) now expect ACCEPT and assert the
+#                            advisory tip naming the missing classes; controls prove the tip
+#                            assertion can fail; common-password rejection still asserted.
+# LIFTED 2026-10-08: seed_attestation_key_tests. Stale
+#   call: :865 Save(dir) predates mandatory seed-key encryption (seed_attestation.cpp:497
+#   refuses a plaintext Save without allowPlaintext). Now an explicit allowPlaintext=true
+#   round-trip, plus a control that a no-passphrase, no-opt-in Save() is REFUSED.
+# LIFTED 2026-10-08 (v4.6.0 hygiene fold): net_tests. Mechanical port: a local CPeerManager
+#   replaces the removed g_peer_manager global (062af9d2), CreateVersionMessage takes the two
+#   addresses, and main() installs chain params + a light RandomX VM (GetGenesisHash needs
+#   both). Compiles and passes against the 42f945c7 base plus the hygiene changes.
+#   Not built by any CI workflow; adding a CI job is a .github/ follow-up.
+# ADDED 2026-10-08 (hygiene fold): boost:net_hygiene_tests (VERSION nonce + g_network_stats
+#   concurrency checks). Sub-second; 120 s is ample headroom.
+# ADDED 2026-11-18 (miner-page gate branch): boost:rpc_miner_page_tests (13 s measured),
+#   boost:rpc_token_page_gate_tests (1 s), boost:rpc_limiter_unknown_method_tests (15 s),
+#   boost:rpc_limiter_shed_tests (17 s: it parks a handler for 6 s in three cases). Limits
+#   are 120 s for the sub-15 s suites and 300 s for the two that bind 127.0.0.2 and wait
+#   on a parked handler, which leaves 8x or more headroom for a sanitizer or a loaded host.
+#   The 127.0.0.2 cases warn and skip where the host cannot bind that address.
+# ADDED 2026-11-21 (v4.6.0 wallet/node A1): boost:rpc_amount_tests (the exact amount parser and
+#   the sendtoaddress / estimatesendfee wire rows; a funded in-memory wallet, no wallet file).
+# Kept quarantined: four_node_test (NOBUILD, accurate; full tier).
 ROSTER='
+fast|boost:rpc_envelope_tests|300||
+fast|boost:rpc_amount_tests|300||
+fast|boost:wallet_largesend_tests|600||
+fast|boost:rpc_websocket_tests|300||
+fast|boost:rpc_client_ip_tests|120||
+fast|boost:rpc_miner_page_tests|300||
+fast|boost:rpc_token_page_gate_tests|120||
+fast|boost:rpc_limiter_unknown_method_tests|300||
+fast|boost:rpc_limiter_shed_tests|300||
+fast|boost:base58_tests|120||
+fast|boost:dna_push_cadence_tests|120||
+fast|boost:test_log_knob_tests|120||
+fast|boost:net_hygiene_tests|120||
+fast|boost:connect_checks_tests|600||
+fast|boost:coinbase_maturity_activation_tests|600||
+fast|boost:connect_gate_wiring_tests|600||
+fast|boost:chain_migration_tests|900||
+fast|boost:reject_notice_tests|300||
+fast|boost:logging_size_tests|300||
+fast|boost:vdf_connect_tests|600||
+fast|boost:vdf_window_rules_tests|600||
+fast|boost:vdf_window_reorg_repair_tests|600||
+fast|boost:MalleabilityTests|300||
+fast|boost:reorg_depth_cap_tests|300||
+fast|boost:process_new_block_fixture_tests|600||
+fast|boost:p2p_size_cap_tests|300||
+fast|boost:tx_relay_bounds_tests|300||
+fast|boost:getheaders_reply_tests|600||
+fast|boost:activation_gate_tests|600||
+fast|boost:reserved_range_policy_tests|600||
+fast|boost:chainparams_regtest_selfconsistent_tests|300||
+fast|boost:headers_manager_activation_work_tests|300||
+fast|boost:headers_manager_backfill_tests|300||
+fast|boost:ibd_fetch_base_tests|300||
+fast|boost:hostloop_tests|300||
+fast|boost:block_release_hash_match_tests|600||
+fast|boost:fork_cancel_work_gate_tests|600||
+fast|boost:tx_index_tests|300||
+fast|boost:tx_index_integration_tests|300||
+fast|boost:rest_api_tests|300||
+fast|boost:coinstatsindex_tests|300||
+fast|boost:coinstatsindex_integration_tests|300||
+fast|boost:shutdown_order_tests|300||
+fast|boost:inflight_timeout_tests|300||
+fast|boost:peer_download_clock_tests|300||
+fast|boost:d5_wire_tests|300||
+fast|boost:send_buffer_backpressure_tests|300||
+fast|boost:d5_evidence_tests|300||
+fast|boost:p2p_gate_tests|300||
+fast|header_nbits_canonical_tests|180||
+fast|legacy_validateheader_pow_tests|180||
+fast|peer_eviction_gate_tests|120||
+fast|peer_map_orphan_tests|120||
+fast|reorg_wal_abort_startup_tests|120||
 fast|rpc_auth_tests|120||
 fast|rpc_host_header_tests|60||
 fast|http_server_wallet_gate_tests|60||
@@ -344,11 +521,11 @@ fast|wallet_encryption_integration_tests|600||
 fast|genesis_all_networks_tests|600||
 fast|shutdown_disarm_ownership_tests|60||
 fast|test_only_selector_selftest|60||
-fast|phase1_test|120|STALE TEST (diagnosed, fix deliberately NOT taken here): phase1_simple_test.cpp:25 hard-codes "MIN_TX_FEE = 50000, FEE_PER_BYTE = 25"; the live values in consensus/fees.h:14,17 are MIN_TX_FEE = 0 and FEE_PER_BYTE = 5, so both the fee assert (:26) and the rate assert (:30, expects 25..50 ions/byte, actual 5.0) fail. NOTE FOR WHOEVER FIXES IT: do not just substitute the current constants -- CalculateMinFee IS "MIN_TX_FEE + size*FEE_PER_BYTE" (fees.cpp:10), so an expectation written that way is a tautology that restates the implementation and covers nothing. Un-quarantine only with assertions that hold independently of the formula (e.g. rate == FEE_PER_BYTE exactly, which catches a flat base being reintroduced; strict monotonicity in tx size).|
+fast|phase1_test|120||
 fast|timestamp_tests|120||
-fast|seed_attestation_key_tests|180|UNTRIAGED: 3 of ~40 checks fail around key-file MAC verification / migration. Needs the seed-attestation owner; failure mode is not obviously stale.|
-fast|test_passphrase_validator|60|SUSPECTED REAL (policy): 2 of 16 cases -- two passphrases the suite expects REJECTED are now ACCEPTED at "Moderate (57/100)". Either the strength policy was deliberately loosened (then fix the expectations, with a reason) or it regressed. Do not just flip the expectations.|
-fast|chain_case_2_5_equivalence_tests|180|UNTRIAGED: scenario_2 (connect-replacement-fails-then-recovers) now truncates the chain and triggers auto_rebuild instead of recovering (chain_case_2_5_equivalence_tests.cpp:304). Behaviour change in ActivateBestChainStep; needs a chainstate owner to say which side is right.|
+fast|seed_attestation_key_tests|180||
+fast|test_passphrase_validator|60||
+fast|chain_case_2_5_equivalence_tests|180||
 fast|headerssync_gate_arming_tests|120||
 fast|headerssync_accumulator_seeding_tests|120||
 fast|headerssync_work_bound_tests|120||
@@ -371,21 +548,21 @@ fast|port_fork_staging_tests|60||
 fast|registration_manager_tests|120||
 fast|regtest_chainparams_smoke|60||
 fast|v4_2_time_decay_cooldown_tests|60||
-fast|hd_wallet_standalone_tests|120|FIXED IN PR #187, quarantined only until it merges. DIAGNOSED, not unknown: all its HD expectations predate the BUG #115 pre-generation, so external_idx is off by exactly HD_GAP_LIMIT - 1 = 19 (measured by probe: expected 1, actual 20). 10 tests run, 9 pass, 1 fails -- no assert() here, so that count is a real total and not a floor. NOTE the ci.yml exclusion reason for this suite ("GetNewHDAddress() hangs in CI (BUG-77) ... Likely blocking on /dev/random") is a MISDIAGNOSIS: there is no /dev/random path in src/ or depends/dilithium/, and it fails in 2s with 2.29s of CPU rather than hanging. Lift this row when #187 merges.|
-fast|difficulty_determinism_test|60|NOBUILD: does not LINK. undefined reference to GetDataDir(Dilithion::Network) and GetDataDir(bool) from chainparams.o -- a missing object in its Makefile link line, not a code defect. Needs a Makefile fix before it can be rostered; the source is fine.|
+fast|hd_wallet_standalone_tests|120||
+fast|difficulty_determinism_test|60||
 fast|dna_p2p_test|120||
 fast|verification_test|120||
 fast|vdf_test|120||
 fast|vdf_miner_test|120||
 fast|asert_test|60||
 fast|eda_test|60||
-fast|dna_history_test|120|SUSPECTED REAL, measured on this branch: 2 of ~19 checks fail -- "Update 1 succeeds" and "Update 2 succeeds" (UpdateDNA returns false). The ODD part, and why this needs a DNA owner rather than an expectation bump: every assertion ABOUT the effect of those updates passes -- history has 1 then 2 entries, archived IPS values are right, ordering and persistence across a DB reopen are right. So the write happens and the return value says it did not. Either the return is wrong or the test asserts the wrong contract; both are real. No assert() here, so 2-of-19 is a true count, not a floor.|
+fast|dna_history_test|120||
 full|integration_tests|600||
 full|connman_tests|600||
-full|tx_relay_tests|600|WINDOWS-ONLY teardown hang (re-scoped 2026-08-15): all 6 tests PASS, then the process never exits on Windows/MSYS2 (exit 124 at 600s; teardown-path, post-J1/F6). LINUX CONFIRMATION DONE: under TSan on Linux (WSL, gcc, -fsanitize=thread) the binary runs all tests AND EXITS CLEANLY, zero data-race warnings -- so the hang is a Windows-specific teardown path (likely winsock/thread-join semantics), not a portable logic bug. Do NOT lift the quarantine on Windows by raising the timeout; needs a Windows-teardown owner. Linux CI can run this suite ungated.|
+full|tx_relay_tests|600||
 full|mining_integration_tests|900||
 full|dfmp_mik_tests|600||
-full|net_tests|600|NOBUILD: source no longer compiles. References a removed global g_peer_manager and calls CNetMessageProcessor::CreateVersionMessage() with a signature that no longer exists. Needs a P2P owner to port the harness forward.|
+full|net_tests|600||
 full|randomx_mode_test|1800||
 full|large_pages_optin_test|2100||
 full|wallet_encryption_at_rest_tests|300||
@@ -397,14 +574,16 @@ full|four_node_test|900|NOBUILD: this target is not a binary at all -- it is a P
 # CLI
 # ---------------------------------------------------------------------------
 LIST_ONLY=0
+LIST_BOOST=0
 FAIL_FAST=0
 CHECK_ONLY=0
 TIER="all"
 for arg in "$@"; do
     case "$arg" in
-        --list)         LIST_ONLY=1 ;;
-        --fail-fast)    FAIL_FAST=1 ;;
-        --check-roster) CHECK_ONLY=1 ;;
+            --list)         LIST_ONLY=1 ;;
+            --list-boost)   LIST_BOOST=1 ;;
+            --fail-fast)    FAIL_FAST=1 ;;
+            --check-roster) CHECK_ONLY=1 ;;
         fast|full|all) TIER="$arg" ;;
         *) echo "run_test_suites.sh: unknown argument '$arg'" >&2; exit 2 ;;
     esac
@@ -520,7 +699,7 @@ rows() {
 }
 
 if [ "$CHECK_ONLY" -eq 1 ]; then
-    # The census COORD asked for: the three states counted separately, because
+    # The census: the three states counted separately, because
     # "quarantined=N" alone cannot distinguish a suite that runs in part from
     # one that does not run at all.
     c_live=0; c_partial=0; c_quar=0
@@ -550,7 +729,17 @@ if [ "$LIST_ONLY" -eq 1 ]; then
     # reach the build list. Their source does not compile, so adding
     # them to the build list would break the build for everyone. partial: rows
     # are INCLUDED: they run, so they must be built.
-    rows | grep -v '|NOBUILD:' | cut -d'|' -f2 | tr '\n' ' '
+    rows | grep -v '|NOBUILD:' | cut -d'|' -f2 | grep -v '^boost:' | tr '\n' ' '
+    echo
+    exit 0
+fi
+
+if [ "$LIST_BOOST" -eq 1 ]; then
+    # The boost: rows (Boost suites inside test_dilithion, run per-suite), as
+    # bare suite names — consumed by the release/tag workflows so the set of
+    # security suites gated at tag time is single-sourced from this roster.
+    # Quarantined rows are excluded (they are not run here either).
+    rows | awk -F'|' '$2 ~ /^boost:/ && $4 == "" { sub(/^boost:/, "", $2); print $2 }' | tr '\n' ' '
     echo
     exit 0
 fi
@@ -656,9 +845,30 @@ EOF
     [ -n "${args:-}" ] && args_note="  args: $args"
 
     bin=""
-    for candidate in "./$suite" "./$suite.exe"; do
-        [ -x "$candidate" ] && bin="$candidate" && break
-    done
+    boost_suite=""
+    # The staleness oracle below greps the Makefile for "^<target>:" and only
+    # then runs `make -q <target>`. A boost: row is NOT a make target --
+    # deliberately so -- but the aggregate it actually runs IS one. Without this,
+    # those rows never consult make's dependency graph and fall through to a
+    # tree-wide mtime compare: a false STALE when any unrelated source is
+    # touched, and a stale aggregate accepted when a dependency needs rebuilding
+    # but no .cpp/.h mtime moved.
+    make_target="$suite"
+    case "$suite" in
+        boost:*)
+            # Boost suite inside test_dilithion -- run per-suite (see header).
+            boost_suite="${suite#boost:}"
+            make_target="test_dilithion"   # the binary these rows actually run
+            for candidate in "./test_dilithion" "./test_dilithion.exe"; do
+                [ -x "$candidate" ] && bin="$candidate" && break
+            done
+            ;;
+        *)
+            for candidate in "./$suite" "./$suite.exe"; do
+                [ -x "$candidate" ] && bin="$candidate" && break
+            done
+            ;;
+    esac
     if [ -z "$bin" ]; then
         printf '  [MISSING   ] %-52s binary not built\n' "$suite"
         RESULTS="${RESULTS}MISSING|${suite}|0|binary not built\n"
@@ -714,15 +924,15 @@ EOF
     # has no rule for its fake suite: the guard reported PASS on a deliberately
     # back-dated binary until this check was added.
     mq=99
-    if [ "$HAVE_MAKE" -eq 1 ] && grep -q "^${suite}:" Makefile 2>/dev/null; then
-        make -q "$suite" >/dev/null 2>&1; mq=$?
+    if [ "$HAVE_MAKE" -eq 1 ] && grep -q "^${make_target}:" Makefile 2>/dev/null; then
+        make -q "$make_target" >/dev/null 2>&1; mq=$?
     fi
     # make -q: 0 = up to date, 1 = needs remaking, 2 = it could not answer
     # (no rule for this target, evaluation error). Only 1 means STALE. Treating
     # 2 as stale would mark every suite the Makefile does not name -- a wrong
     # answer dressed as a strict one -- so 2 falls through to the mtime check.
     if [ "$mq" -eq 1 ]; then
-        stale_reason="make reports $suite out of date against its own dependency graph"
+        stale_reason="make reports $make_target out of date against its own dependency graph"
     elif [ "$mq" -ne 0 ] && [ "$SRC_REF" -gt 0 ]; then
         bin_mtime="$(stat -c %Y "$bin" 2>/dev/null || stat -f %m "$bin" 2>/dev/null || echo 0)"
         if [ "$bin_mtime" -gt 0 ] && [ "$bin_mtime" -le "$SRC_REF" ]; then
@@ -739,9 +949,14 @@ EOF
         continue
     fi
 
-    log="$LOGDIR/$suite.log"
+    log="$LOGDIR/${suite#boost:}.log"
     start=$(date +%s)
-    timeout --preserve-status -k 10 "$timeout" "$bin" ${args_arr[@]+"${args_arr[@]}"} >"$log" 2>&1
+    if [ -n "$boost_suite" ]; then
+        timeout --preserve-status -k 10 "$timeout" "$bin" \
+            --run_test="$boost_suite" --report_level=short --log_level=error >"$log" 2>&1
+    else
+        timeout --preserve-status -k 10 "$timeout" "$bin" ${args_arr[@]+"${args_arr[@]}"} >"$log" 2>&1
+    fi
     rc=$?
     end=$(date +%s)
     elapsed=$((end - start))

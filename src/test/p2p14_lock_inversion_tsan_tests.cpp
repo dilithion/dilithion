@@ -18,7 +18,7 @@
 //   reverse   cs_main -> cs_headers
 //             chain.cpp:662,727,781,1302 inside ActivateBestChain (cs_main held)
 //               -> NotifyTipUpdate (chain.cpp:2516) -> m_tipCallbacks[i] (:2527)
-//               -> the lambda registered at dilithion-node.cpp:3551
+//               -> the lambda registered at dilithion-node.cpp:4199 (dilv-node.cpp:4051)
 //               -> CHeadersManager::OnBlockActivated -> cs_headers (:960)
 //
 // WHY A PURPOSE-BUILT HARNESS AND NOT THE EXISTING SUITES: zero tests in
@@ -70,6 +70,7 @@
 #include <core/node_context.h>
 #include <net/headers_manager.h>
 #include <node/block_index.h>
+#include <node/block_processing.h>
 #include <primitives/block.h>
 
 #include <atomic>
@@ -102,6 +103,9 @@ CBlockHeader MakeVDFHeader(const uint256& parent_hash, uint32_t nTime)
 
 std::atomic<int>  g_reverse_fired{0};   // callback -> OnBlockActivated -> cs_headers
 std::atomic<int>  g_headers_accepted{0};// ProcessHeaders returned true
+std::atomic<int>  g_a_progress{0};      // thread A: ProcessHeaders calls COMPLETED (invalidate-if gate)
+std::atomic<int>  g_c_committed{0};     // thread C: DFMPIdentityFailIsActionable returned true (committed)
+std::atomic<int>  g_x_ran{0};           // thread X (control): inverted invalidations performed
 std::atomic<bool> g_go{false};
 std::atomic<int>  g_ready{0};
 
@@ -116,11 +120,25 @@ void WaitForGo()
 int main(int argc, char* argv[])
 {
     const std::string arm = (argc > 1) ? argv[1] : "registered";
-    const bool register_callback = (arm == "registered");
+    // L5 R3 (FOLD_R3): two arms ADDED, one process each (TSan's lock graph is
+    // process-global; the control must never share a process with a clean arm):
+    //   invalidate-if     the production InvalidateHeaderIf chain (cs_headers ->
+    //                     cs_main -> [identity leaf]) driven by the production
+    //                     function DFMPIdentityFailIsActionable on thread C, against
+    //                     thread A (ProcessHeaders) and thread B (tip activation).
+    //                     MUST be clean.
+    //   inverted-control  thread X takes cs_main and THEN calls
+    //                     CHeadersManager::InvalidateHeader (cs_headers): the exact
+    //                     REVERSE edge #183 removed, re-created in this test binary
+    //                     only. MUST be reported (or hang), else a clean
+    //                     invalidate-if is vacuous.
+    const bool invalidate_if_arm = (arm == "invalidate-if");
+    const bool control_arm = (arm == "inverted-control");
+    const bool register_callback = (arm == "registered" || invalidate_if_arm || control_arm);
     const bool accessor_arm = (arm == "accessor-unsafe" || arm == "accessor-safe");
-    if (arm != "registered" && arm != "unregistered" && !accessor_arm) {
+    if (arm != "registered" && arm != "unregistered" && !accessor_arm && !invalidate_if_arm && !control_arm) {
         std::cerr << "usage: " << argv[0]
-                  << " registered|unregistered|accessor-unsafe|accessor-safe\n";
+                  << " registered|unregistered|accessor-unsafe|accessor-safe|invalidate-if|inverted-control\n";
         return 2;
     }
 
@@ -291,7 +309,7 @@ int main(int argc, char* argv[])
     g_node_context.chain_selector =
         std::make_unique<dilithion::consensus::port::ChainSelectorAdapter>(chainstate);
 
-    // THE REGISTRATION — byte-for-byte the shape of dilithion-node.cpp:3551
+    // THE REGISTRATION — byte-for-byte the shape of dilithion-node.cpp:4199 (dilv-node.cpp:4051)
     // and dilv-node.cpp:3371. This single line is the difference between the
     // two arms, and it is the line that puts the reverse edge in the binary.
     if (register_callback) {
@@ -311,10 +329,22 @@ int main(int argc, char* argv[])
         // A post-fix green from this updated harness is evidence about the
         // post-fix tree; it is NOT a re-run of the recorded baseline, and must
         // not be presented as one.
-        chainstate.RegisterTipUpdateCallback([](const CBlockHeader& header, const uint256& hash) {
+        // The callback reads the block's height and chainwork from the block index by value (cs_main taken
+        // and released inside the accessor) BEFORE OnBlockActivated takes cs_headers, exactly as the two mains
+        // do: the two locks are never held together, and this arm exercises that sequence.
+        chainstate.RegisterTipUpdateCallback([&chainstate](const CBlockHeader& header, const uint256& hash) {
             if (g_node_context.headers_manager) {
                 g_reverse_fired.fetch_add(1);
-                g_node_context.headers_manager->OnBlockActivated(header, hash);
+                int indexHeight = -1;
+                uint256 indexChainWork;
+                if (!chainstate.GetBlockHeightAndChainWorkByHash(hash, indexHeight, indexChainWork)) {
+                    indexHeight = -1;
+                    indexChainWork = uint256();
+                }
+                // Then the back-fill of a body-only reorg's intermediate blocks (cs_headers, cs_main, cs_headers,
+                // never nested), as the two mains do before OnBlockActivated.
+                g_node_context.headers_manager->BackfillActivatedAncestors(chainstate, header);
+                g_node_context.headers_manager->OnBlockActivated(header, hash, indexHeight, indexChainWork);
             }
         });
     }
@@ -390,7 +420,7 @@ int main(int argc, char* argv[])
     }
 
     // THREAD A — the forward edge: cs_headers -> cs_main.
-    // ProcessHeaders takes cs_headers (headers_manager.cpp:222) and, per site,
+    // ProcessHeaders takes cs_headers (headers_manager.cpp:565) and, per site,
     // calls chain_selector->ProcessNewHeader, which enters CChainState and
     // takes cs_main.
     // The headers manager keeps its OWN mapHeaders, separate from the
@@ -422,8 +452,58 @@ int main(int argc, char* argv[])
             std::vector<CBlockHeader> batch;
             batch.push_back(a_headers[i]);
             if (g_node_context.headers_manager->ProcessHeaders(/*peer=*/1, batch)) g_headers_accepted.fetch_add(1);
+            g_a_progress.store(i + 1);
         }
     });
+
+    // THREAD C (invalidate-if arm) -- the production InvalidateHeaderIf chain.
+    // The pre-filter FAILs on a NON-VDF empty block (version rule / no
+    // transactions: FAIL, not STATE_UNAVAILABLE, and neither touches the identity
+    // DB), the premise takes MainLockGuard (cs_main) UNDER cs_headers, sees the
+    // parent (genesis) on the active chain and the header not connected, re-FAILs
+    // and commit()s. This is the production lock shape driven by the production
+    // function (block_processing.cpp DFMPIdentityFailIsActionable).
+    std::thread tc;
+    if (invalidate_if_arm) {
+        tc = std::thread([&]() {
+            WaitForGo();
+            for (int i = 0; i < kRounds; ++i) {
+                // The header must be in mapHeaders so the real descendant walk runs.
+                while (g_a_progress.load() <= i) std::this_thread::yield();
+                CBlock c;
+                c.nVersion = 1;
+                c.hashPrevBlock = genesis_hash;
+                if (DFMPIdentityFailIsActionable(chainstate, g_node_context.headers_manager.get(), c,
+                                                 a_headers[i].GetHash(), /*blockHeight=*/1,
+                                                 /*dfmpActivationHeight=*/0, /*fIBD=*/false,
+                                                 /*fAnchored=*/false)) {
+                    g_c_committed.fetch_add(1);
+                }
+            }
+        });
+    }
+
+    // THREAD X (inverted-control arm) -- the POSITIVE CONTROL. cs_main -> cs_headers
+    // is the edge P2P-14/15 removed, put back deliberately here and nowhere in
+    // production. The hashes are THROWAWAY (never fed to thread A): invalidating
+    // A's own hashes before A processes them would drop A's reach counter and
+    // mis-report the control as "unreached".
+    std::thread tx;
+    if (control_arm) {
+        std::vector<uint256> x_hashes;
+        x_hashes.reserve(kRounds);
+        for (int i = 0; i < kRounds; ++i) {
+            x_hashes.push_back(MakeVDFHeader(genesis_hash, 1700900000u + i).GetHash());
+        }
+        tx = std::thread([&, x_hashes]() {
+            WaitForGo();
+            for (int i = 0; i < kRounds; ++i) {
+                CChainState::MainLockGuard g(chainstate);                        // cs_main ...
+                g_node_context.headers_manager->InvalidateHeader(x_hashes[i]);   // ... then cs_headers
+                g_x_ran.fetch_add(1);
+            }
+        });
+    }
 
     // THREAD B — the reverse edge: cs_main -> cs_headers.
     // ActivateBestChain holds cs_main across NotifyTipUpdate, which fires the
@@ -436,10 +516,13 @@ int main(int argc, char* argv[])
         }
     });
 
-    while (g_ready.load() < 2) std::this_thread::yield();
+    const int n_threads = (invalidate_if_arm || control_arm) ? 3 : 2;
+    while (g_ready.load() < n_threads) std::this_thread::yield();
     g_go.store(true);
     ta.join();
     tb.join();
+    if (tc.joinable()) tc.join();
+    if (tx.joinable()) tx.join();
 
     // Deliberately exit 0 in BOTH arms. The verdict is not this exit code --
     // it is whether TSan printed "lock-order-inversion" on stderr. Returning
@@ -465,11 +548,32 @@ int main(int argc, char* argv[])
               << "  EDGE-B callback fired=" << g_reverse_fired.load() << std::endl;
     std::cout << "[p2p14-tsan] REACH forward-edge: threadA headers landed=" << idx_size << "/" << kRounds
               << " (>0 means ProcessNewHeader ran under cs_headers)" << std::endl;
+    if (invalidate_if_arm) {
+        std::cout << "[p2p14-tsan] EDGE-C InvalidateHeaderIf committed=" << g_c_committed.load()
+                  << " (production DFMPIdentityFailIsActionable, cs_headers -> cs_main)" << std::endl;
+    }
+    if (control_arm) {
+        std::cout << "[p2p14-tsan] EDGE-X inverted invalidations=" << g_x_ran.load()
+                  << " (cs_main -> cs_headers, deliberate)" << std::endl;
+    }
     std::cout << "[p2p14-tsan] arm=" << arm << " completed " << kRounds
               << " rounds on each thread" << std::endl;
     if (idx_size == 0) {
         std::cerr << "[p2p14-tsan] HARNESS DEFECT: forward edge never reached; "
                      "any inversion count from this run is meaningless\n";
+        return 3;
+    }
+    if (invalidate_if_arm && g_c_committed.load() != kRounds) {
+        std::cerr << "[p2p14-tsan] HARNESS DEFECT: invalidate-if committed " << g_c_committed.load()
+                  << "/" << kRounds << "; the InvalidateHeaderIf chain was not driven every round\n";
+        return 3;
+    }
+    if (control_arm && g_x_ran.load() != kRounds) {
+        std::cerr << "[p2p14-tsan] HARNESS DEFECT: control ran " << g_x_ran.load() << "/" << kRounds << "\n";
+        return 3;
+    }
+    if (register_callback && g_reverse_fired.load() == 0) {
+        std::cerr << "[p2p14-tsan] HARNESS DEFECT: tip callback never fired in a registered-style arm\n";
         return 3;
     }
     return 0;

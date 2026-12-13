@@ -58,8 +58,11 @@ CBlockHeader MakeOtherwiseValidVdfHeader(uint32_t nBits)
     h.nNonce = 1;
     std::memset(h.vdfOutput.data, 0xAB, 32);     // non-null
     std::memset(h.vdfProofHash.data, 0xCD, 32);  // non-null
-    std::memset(h.cachedHash.data, 0x11, 32);    // avoid RandomX in GetHash()
-    h.fHashCached = true;
+    // r8/CON-19: the block-hash memo is private (CHashMemo). Seed it through the
+    // published test seam instead of writing the members main exposed.
+    uint256 primed;
+    std::memset(primed.data, 0x11, 32);          // avoid RandomX in GetHash()
+    h.SetCachedHashForTest(primed);
     return h;
 }
 

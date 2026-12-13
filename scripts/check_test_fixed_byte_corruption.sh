@@ -34,7 +34,6 @@ ALLOWLIST=(
   # constructed here (schema byte 0x01 / 0x02 written into a zeroed buffer),
   # not read back from stored data, so there is no original value to collide.
   "src/test/tx_index_integration_tests.cpp|value[0] = 0x01;  // schema"
-  "src/test/tx_index_tests.cpp|value[0] = 0x02;  // wrong schema"
   # Fabricated hash fixtures (zeroed 32-byte buffer with one byte set), named
   # "wrong" / "unknown" / "Bad": constructed, not read back, and the chain
   # under test never contains them.
@@ -45,11 +44,18 @@ ALLOWLIST=(
   # Magic bytes "SMP1" written into a fresh zeroed buffer to BUILD an envelope
   # whose length field is wrong; the original is the zero fill, never 'S','M','P','1'.
   "src/test/dna_propagation_tests.cpp|t[0]='S'; t[1]='M'; t[2]='P'; t[3]='1';"
-  # Fixed deterministic 8-byte "wrong truncated hash" metadata values: the
-  # expected value is HashForHeight(h) (all 0x04 / the fixed genesis prefix),
-  # which is never all 0xFE or all 0xCC.
-  "src/test/coinstatsindex_tests.cpp|std::memset(&value[5], 0xFE, 8);   // wrong truncated hash"
-  "src/test/tx_index_tests.cpp|std::memset(&value[5], 0xCC, 8);   // wrong truncated hash"
+  # (The tx_index / coinstatsindex "wrong schema" and "wrong truncated hash" entries were removed in v4.6.0:
+  # the BaseIndex port rewrote those tests and the lines no longer exist.)
+  # v4.6.0 tests that BUILD a fixture rather than corrupt stored data:
+  # vtx[0] of a two-transaction block is the compact-size count 0x02; the test wants the unsupported
+  # count prefix 0xFE, which can never equal 0x02.
+  "src/test/activation_gate_tests.cpp|CBlock badCount = honestPlusTx; badCount.vtx[0] = 0xFE;"
+  # payload[1] of a one-item getdata is the item-type byte, MSG_BLOCK_INV (2); the test writes the
+  # out-of-range type 9, never 2.
+  "src/test/p2p_size_cap_tests.cpp|gd.payload[1] = 0x09;    // item type 9 (little endian uint32 at offset 1): out of range"
+  # key is a fresh zeroed uint256 whose first two bytes are set to build a distinct map key; nothing is
+  # read back, so there is no original to collide with.
+  "src/test/vdf_window_reorg_repair_tests.cpp|key.data[0] = 0x4b;"
   # message[i] = i in that test, so message[0] is the fixed value 0; 0xFF differs.
   "src/test/wallet_tests.cpp|message[0] = 0xFF;"
 )

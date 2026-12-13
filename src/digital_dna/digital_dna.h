@@ -22,6 +22,7 @@
 #ifndef DILITHION_DIGITAL_DNA_H
 #define DILITHION_DIGITAL_DNA_H
 
+#include <atomic>
 #include "latency_fingerprint.h"
 #include "timing_signature.h"
 #include "perspective_proof.h"
@@ -37,6 +38,7 @@
 #include <chrono>
 #include <optional>
 #include <functional>
+#include <mutex>
 #include <thread>
 
 namespace digital_dna {
@@ -242,12 +244,51 @@ public:
     void set_mik_identity(const std::array<uint8_t, 20>& mik) { mik_identity_ = mik; }
 
     // Start/stop collection
-    void start_collection();
+    //
+    // Lifecycle: start_collection() and stop_collection() are serialised by
+    // lifecycle_mu_ (never taken by the worker thread, so joining under it
+    // cannot deadlock). start_collection() returns false, and starts nothing,
+    // once request_stop() has latched; the latch is permanent for this object
+    // (a new collector is a new object).
+    bool start_collection();
     void stop_collection();
     bool is_collecting() const { return collecting_; }
 
+    // Non-blocking: ask the collection thread to wind down. Does not join;
+    // the destructor / stop_collection() joins. Used at node shutdown so the
+    // join does not wait out a long measurement step.
+    //
+    // ORDER IS LOAD-BEARING: collecting_ = false MUST be stored before
+    // timing_collector_.request_cancel(). A cancelled timing collect() returns a
+    // partial TimingSignature; the worker discards it only if it then observes
+    // collecting_ == false. Reversing the order opens a window where the partial
+    // result is stored as valid.
+    //
+    // Lock-free on purpose (it must never wait behind a join). The latch is
+    // stored FIRST: a start_collection() that passes its latch check has
+    // already done its reset_cancel(), so every cancel stored here after the
+    // latch lands after that reset and cannot be erased by it.
+    void request_stop() {
+        stop_latched_ = true;
+        collecting_ = false;
+        latency_collector_.request_cancel();
+        timing_collector_.request_cancel();
+        memory_collector_.request_cancel();
+    }
+
     // Progress (0.0 to 1.0)
     double get_progress() const;
+
+    // Test seams: where the worker is. A test waits on these before requesting a
+    // stop, so the stop provably lands inside the phase under test.
+    int timing_phase() const
+    {
+        return timing_collector_.phase();
+    }
+    uint32_t memory_probes_entered() const
+    {
+        return memory_collector_.probes_entered();
+    }
 
     // Get collected DNA (only valid after latency + timing complete)
     std::optional<DigitalDNA> get_dna() const;
@@ -282,7 +323,12 @@ private:
     std::array<uint8_t, 20> address_;
     std::array<uint8_t, 20> mik_identity_{};
     Config config_;
-    bool collecting_ = false;
+    std::atomic<bool> collecting_{false};
+    // Set by request_stop(); once set, start_collection() is refused.
+    std::atomic<bool> stop_latched_{false};
+    // Serialises start_collection() / stop_collection() (and the thread handle).
+    // The worker thread never takes it.
+    std::mutex lifecycle_mu_;
 
     // Core collectors
     LatencyFingerprintCollector latency_collector_;
@@ -300,7 +346,11 @@ private:
     // Background collection thread
     std::thread collection_thread_;
 
-    // Results
+    // Results. All five are guarded by results_mu_, a LEAF lock: nothing else is
+    // acquired while it is held (the child collectors' own locks are taken
+    // outside it). The worker thread assigns them, stop_collection() assigns
+    // perspective_result_, and RPC/node threads read them mid-collection.
+    mutable std::mutex results_mu_;
     std::optional<LatencyFingerprint> latency_result_;
     std::optional<TimingSignature> timing_result_;
     std::optional<PerspectiveProof> perspective_result_;

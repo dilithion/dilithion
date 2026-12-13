@@ -68,4 +68,25 @@ bool EnsureDataDirExists(const std::string& path);
  */
 bool AtomicCreateFile(const std::string& file_path);
 
+/**
+ * Terminate the process when an allocation fails, instead of throwing
+ * std::bad_alloc.
+ *
+ * Port of Bitcoin Core's `new_handler_terminate` (src/init.cpp, installed with
+ * `std::set_new_handler` in basic setup). Core's reason, which applies here
+ * unchanged: a node updates its state in several steps, and a bad_alloc thrown
+ * half way through can leave that state half updated. Ending the process on
+ * allocation failure means no `catch (...)` ever runs with the allocator
+ * exhausted, so no rollback has to allocate in order to undo work.
+ *
+ * The handler writes one line to stderr without allocating, then calls
+ * std::terminate(). It does not use the logger: the logger takes its own mutex
+ * and allocates, and an allocation failure can occur while that mutex is held.
+ *
+ * Call it once, early in main(), before any worker thread starts. Do not
+ * call it from unit-test binaries: tests inject std::bad_alloc on purpose and
+ * need the exception to propagate.
+ */
+void InstallNewHandlerTerminate();
+
 #endif // DILITHION_UTIL_SYSTEM_H

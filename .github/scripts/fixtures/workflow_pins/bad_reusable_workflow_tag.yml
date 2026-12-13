@@ -1,0 +1,8 @@
+# expect: not pinned
+name: fixture
+on: [push]
+permissions:
+  contents: read
+jobs:
+  call:
+    uses: dilithion/other/.github/workflows/x.yml@v1

@@ -7,6 +7,7 @@
 #include <primitives/transaction.h>
 #include <node/utxo_set.h>
 #include <amount.h>
+#include <functional>
 #include <string>
 #include <set>
 
@@ -54,6 +55,183 @@ namespace TxValidation {
 }
 
 /**
+ * IsCanonicalP2PKHScriptSig — the SINGLE canonical P2PKH scriptSig layout
+ * (transaction-malleability closure, finding #4).
+ *
+ * Pre-scriptV2 the only spend type is P2PKH, and the ML-DSA signature commits to
+ * NO scriptSig bytes (GetSigningHash blanks every scriptSig) while the txid commits
+ * to ALL of them. Any scriptSig re-encoding that still verifies therefore mutates
+ * the txid without invalidating the signature (classic pre-segwit malleability).
+ * Exactly one byte-string is accepted per (sig, pk):
+ *
+ *   [sig_len == 3309 (2 LE)] [sig (3309)] [pk_len == 1952 (2 LE)] [pk (1952)] = 5265 bytes
+ *
+ * This is byte-for-byte what WalletCrypto::CreateScriptSig already emits, so no
+ * honest spend is rejected. Exported (single-source) so both the mempool/relay
+ * path (CTransactionValidator::CheckTransactionInputs) and the block-connect path
+ * (ConnectBlockChecks) enforce the identical predicate — no drift, no consensus
+ * split between the two surfaces. Coinbase inputs are exempt (both call sites skip
+ * them).
+ *
+ * @param scriptSig The unlocking script bytes of a non-coinbase P2PKH input.
+ * @return true iff scriptSig is the single canonical layout above.
+ */
+bool IsCanonicalP2PKHScriptSig(const std::vector<uint8_t>& scriptSig);
+
+/**
+ * TxRules — the tx-validation belt predicates (R2, R4, X11, X12/X13). Pure, header-only, single-source: the mempool/relay
+ * path (CTransactionValidator), the block-connect path (ConnectBlockChecks)
+ * and the history-replay tool (tools/check_tx_rules_history) all call THESE,
+ * so the three surfaces cannot drift. Each predicate was replayed over 100% of
+ * both stored chains (DIL + DilV datadir copies) and read 0 violations BEFORE
+ * being wired to reject — see the A-05 report.
+ */
+namespace TxRules {
+    /**
+     * R4 — transaction version range. CTransaction::nVersion is int32_t (the
+     * wire uint32 is cast on deserialize), so a wire value 0xFFFFFFFF is -1.
+     * Valid iff 1 <= nVersion <= 255, judged as a SIGNED int32.
+     */
+    inline bool IsValidTxVersion(int32_t nVersion) {
+        return nVersion >= 1 && nVersion <= 255;
+    }
+
+    /**
+     * X13 / X12 — output value range judged on the UNSIGNED wire type, BEFORE
+     * any promotion to CAmount. CTxOut::nValue is uint64_t; a value >= 2^63
+     * promotes to a negative CAmount, and a running `CAmount += uint64_t` sum
+     * wraps. Every output — including OP_RETURN data carriers — must satisfy
+     * nValue <= MAX_MONEY.
+     */
+    inline bool TxOutValueInRange(uint64_t nValue) {
+        return nValue <= static_cast<uint64_t>(TxValidation::MAX_MONEY);
+    }
+
+    /**
+     * R2 — height arithmetic in SIGNED 64-bit. `currentHeight - entry.nHeight`
+     * on uint32_t wraps to ~4e9 when the coin's recorded creation height is
+     * ABOVE the spend height (a stale UTXO entry, a reorg-window
+     * artefact, or an in-block overlay coin judged against a lower height).
+     * The delta is computed as int64 so a negative delta is negative.
+     */
+    inline int64_t HeightDelta(uint32_t spendHeight, uint32_t coinHeight) {
+        return static_cast<int64_t>(spendHeight) - static_cast<int64_t>(coinHeight);
+    }
+    inline bool CoinbaseMatured(uint32_t spendHeight, uint32_t coinHeight, uint32_t maturity) {
+        return HeightDelta(spendHeight, coinHeight) >= static_cast<int64_t>(maturity);
+    }
+    inline bool RelativeBlockLockSatisfied(uint32_t spendHeight, uint32_t coinHeight,
+                                           uint32_t requiredBlocks) {
+        return HeightDelta(spendHeight, coinHeight) >= static_cast<int64_t>(requiredBlocks);
+    }
+
+    /** BIP-68 nSequence field layout. */
+    static const uint32_t SEQUENCE_LOCKTIME_DISABLE_FLAG = (1U << 31);
+    static const uint32_t SEQUENCE_LOCKTIME_TYPE_FLAG    = (1U << 22);
+    static const uint32_t SEQUENCE_LOCKTIME_MASK         = 0x0000ffff;
+
+    /** A BIP-68 relative lock is encoded on this input (version >= 2, disable bit clear). */
+    inline bool RelativeLockApplies(int32_t nVersion, uint32_t nSequence) {
+        return nVersion >= 2 && (nSequence & SEQUENCE_LOCKTIME_DISABLE_FLAG) == 0;
+    }
+
+    /**
+     * X11 — TIME-based relative lock (type flag set). Dilithion tracks no
+     * per-UTXO median-time-past, so this lock class CANNOT be evaluated at
+     * either seam. An unevaluable lock is rejected, not
+     * no-op'd. The wallet never emits one (it signs version-1, SEQUENCE_FINAL
+     * inputs) and canonical history on both chains contains none (A-05 walk).
+     */
+    inline bool IsTimeBasedRelativeLock(int32_t nVersion, uint32_t nSequence) {
+        return RelativeLockApplies(nVersion, nSequence) &&
+               (nSequence & SEQUENCE_LOCKTIME_TYPE_FLAG) != 0;
+    }
+
+    /** nLockTime domain split: below = a block height, at/above = a Unix time. */
+    static const uint32_t LOCKTIME_THRESHOLD = 500000000;
+
+    /**
+     * nLockTime is in force: it is non-zero and at least one input is not
+     * SEQUENCE_FINAL (0xFFFFFFFF). This is the P3-C1 policy predicate.
+     */
+    inline bool LockTimeInForce(const CTransaction& tx) {
+        if (tx.nLockTime == 0) return false;
+        for (const auto& txin : tx.vin) {
+            if (txin.nSequence != 0xFFFFFFFF) return true;
+        }
+        return false;
+    }
+
+    /**
+     * Height-type nLockTime finality (Q4 of the activation proposal,
+     * D-DIL-2026-09-24-7). A transaction whose nLockTime is in force and is a
+     * block height may appear in a block at `height` only if
+     * nLockTime <= height. Time-type nLockTime is not judged here (returns
+     * true): the connect seam has no median-time-past to judge it against,
+     * and policy keeps its own wall-clock arm.
+     *
+     * Single source for the mempool/template seam (CheckTransactionInputs,
+     * called with the template's own height) and the connect seam
+     * (ConnectBlockChecks, the block's height, gated at the v4.6.0 activation
+     * height), so a template the miner builds always satisfies connect.
+     */
+    inline bool HeightLockTimeSatisfied(const CTransaction& tx, uint32_t height) {
+        if (!LockTimeInForce(tx)) return true;
+        if (tx.nLockTime >= LOCKTIME_THRESHOLD) return true;
+        return tx.nLockTime <= height;
+    }
+}
+
+/**
+ * Why CheckTransaction refused a transaction, for the P2P handler's peer
+ * scoring (P2 of the v4.6.0 activation discipline, D-DIL-2026-09-24-7).
+ *   CONSENSUS    the tx fails a rule a v4.5.x mempool also enforces, so an
+ *                honest v4.5.x peer does not relay it; relaying it is scored.
+ *   POLICY_ONLY  the tx passes EVERY rule once the three v4.6.0 policy-only
+ *                parts are waived, each as v4.5.x evaluated it: a negative
+ *                version (G1, D-01), a BIP-68 time-type relative lock (G2,
+ *                D-03), OP_RETURN values above MAX_MONEY, which v4.5.x never
+ *                range-checked and summed modulo 2^64 (X13). A v4.5.x mempool
+ *                admits and relays such a tx, so it is refused but never scored.
+ * The class is decided by a second evaluation with only those parts waived,
+ * never by which rule failed first (red-team M-1, 2026-09-27), so a tx that
+ * also fails any other rule stays CONSENSUS.
+ *   MISSING_INPUTS   an input is not in this node's UTXO set (panel LF-3).
+ *   PREMATURE_SPEND  nLockTime, a BIP-68 block-type relative lock, or coinbase
+ *                    maturity is not yet satisfied at this node's height.
+ * Both are judgements about THIS node's view (its tip, its UTXO set), which
+ * honest peers legitimately differ on by a block or by a parent tx they have
+ * and we lack. Bitcoin Core v28.0 MaybePunishNodeForTx (net_processing.cpp)
+ * punishes only TX_CONSENSUS and never TX_MISSING_INPUTS or
+ * TX_PREMATURE_SPEND; so do we. Like Core (PreChecks fetches inputs and checks
+ * finality before any script runs) these are the FIRST failure of the
+ * evaluation that decides the class: the strict one, or, when the tx carries a
+ * policy-only part, the waived one (a policy-only part plus a view-dependent
+ * failure is not CONSENSUS either). A tx with a context-free defect (CheckTransactionBasic: duplicate inputs,
+ * value ranges, sizes) fails before any of these and stays CONSENSUS.
+ */
+enum class TxRejectClass { CONSENSUS, POLICY_ONLY, MISSING_INPUTS, PREMATURE_SPEND };
+
+/**
+ * TEST-ONLY (DILITHION_TEST_HOOKS, defined only in tx_validation_testhooks.o):
+ * called at named points of CheckTransaction after the HaveUTXO loop
+ * ("canonical-gate", "bip68", "maturity", "total-in", "scripts",
+ * "scripts-next-input", and "before-batch" on the batch-verifier path only).
+ * The panel R2-2 arms spend a coin there, as a
+ * concurrent ConnectTip would. Never defined in a production object.
+ */
+void SetTestTxInputsPause(std::function<void(const char* point)> pause);
+
+/**
+ * True when the tx carries one of the three v4.6.0 policy-only parts (G1, G2,
+ * X13; see TxRejectClass). Cheap: no UTXO lookup, no script. Such a tx can never
+ * pass CheckTransaction (each part is refused by the full rule set), so the
+ * only work it causes is the classifier's waived second evaluation, which runs
+ * every script. The P2P handler budgets that work per peer (panel LF-7).
+ */
+bool TxCarriesPolicyOnlyPart(const CTransaction& tx);
+
+/**
  * CTransactionValidator
  *
  * Comprehensive transaction validation system for Dilithion cryptocurrency.
@@ -88,6 +266,19 @@ public:
      * @return true if valid, false otherwise
      */
     bool CheckTransactionBasic(const CTransaction& tx, std::string& error) const;
+
+    /**
+     * CheckTransactionConsensusBasic
+     *
+     * CheckTransactionBasic with ONLY the three v4.6.0 policy-only parts waived
+     * (the same waiver the CheckTransaction classifier's second pass uses), so it
+     * answers "is this tx free of CONSENSUS context-free defects?". Context-free,
+     * no UTXO access, no scripts, admits nothing: it exists so the relay handler's
+     * mempool-conflict pre-check (net.cpp) applies to a policy-only tx too, while a
+     * tx with a genuine context-free defect (duplicate inputs) still fails it and
+     * falls through to full validation and its score.
+     */
+    bool CheckTransactionConsensusBasic(const CTransaction& tx, std::string& error) const;
 
     /**
      * CheckTransactionInputs
@@ -154,11 +345,17 @@ public:
      * @param currentHeight Current blockchain height
      * @param txFee Output parameter to store calculated fee
      * @param error Reference to store error message if validation fails
+     * @param pRejectClass (optional out) on a false return, POLICY_ONLY when
+     *                     the tx fails only a v4.6.0 policy-only part (see
+     *                     TxRejectClass), CONSENSUS otherwise. Classifying costs
+     *                     a second evaluation, so only a caller that scores
+     *                     peers asks for it.
      * @return true if valid, false otherwise
      */
     bool CheckTransaction(const CTransaction& tx, CUTXOSet& utxoSet,
                           uint32_t currentHeight, CAmount& txFee,
-                          std::string& error) const;
+                          std::string& error,
+                          TxRejectClass* pRejectClass = nullptr) const;
 
     /**
      * IsStandardTransaction
@@ -216,6 +413,26 @@ public:
 
 private:
     /**
+     * The validation bodies. waivePolicyOnly == false is the full rule set
+     * (every public entry point). waivePolicyOnly == true waives ONLY the three
+     * v4.6.0 policy-only parts named in TxRejectClass, evaluated as v4.5.x did;
+     * it exists for CheckTransaction's classifier and admits nothing.
+     */
+    bool CheckTransactionBasicImpl(const CTransaction& tx, std::string& error,
+                                   bool waivePolicyOnly) const;
+    // pFailClass (optional): set to MISSING_INPUTS / PREMATURE_SPEND when the
+    // evaluation's first failure is view-dependent (TxRejectClass); left as
+    // the caller initialised it (CONSENSUS) otherwise.
+    bool CheckTransactionInputsImpl(const CTransaction& tx, CUTXOSet& utxoSet,
+                                    uint32_t currentHeight, CAmount& txFee,
+                                    std::string& error, bool waivePolicyOnly,
+                                    TxRejectClass* pFailClass = nullptr) const;
+    bool CheckTransactionImpl(const CTransaction& tx, CUTXOSet& utxoSet,
+                              uint32_t currentHeight, CAmount& txFee,
+                              std::string& error, bool waivePolicyOnly,
+                              TxRejectClass* pFailClass = nullptr) const;
+
+    /**
      * MoneyRange
      *
      * Check if an amount is within valid monetary range.
@@ -249,12 +466,14 @@ private:
      * @return true if successful
      */
     bool CalculateTotalInputValue(const CTransaction& tx, CUTXOSet& utxoSet,
-                                   CAmount& totalIn, std::string& error) const;
+                                   CAmount& totalIn, std::string& error,
+                                   bool* pMissing = nullptr) const;   // R2-2: set on a lookup miss only
 
     /**
      * CheckCoinbaseMaturity
      *
-     * Verify coinbase inputs have sufficient confirmations.
+     * Verify coinbase inputs have sufficient confirmations. The required
+     * count is per coin (CoinbaseMaturityForCoin, keyed on the creation height).
      *
      * @param tx The transaction
      * @param utxoSet UTXO set to check coinbase status
@@ -263,7 +482,8 @@ private:
      * @return true if all coinbase inputs are mature
      */
     bool CheckCoinbaseMaturity(const CTransaction& tx, CUTXOSet& utxoSet,
-                               uint32_t currentHeight, std::string& error) const;
+                               uint32_t currentHeight, std::string& error,
+                               bool* pMissing = nullptr) const;   // R2-2: set on a lookup miss only
 
     /**
      * BatchVerifyScripts
@@ -278,7 +498,7 @@ private:
      * @return true if all signatures are valid
      */
     bool BatchVerifyScripts(const CTransaction& tx, CUTXOSet& utxoSet,
-                            std::string& error) const;
+                            std::string& error, bool* pMissing = nullptr) const;   // R2-2
 
     /**
      * PrepareSignatureData

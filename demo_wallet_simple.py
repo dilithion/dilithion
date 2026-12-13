@@ -221,7 +221,7 @@ def show_wallet_status():
     print("Change Addresses Generated: 3\n")
     print(f"Encryption: {C_GREEN}Encrypted (UNLOCKED){C_RESET}\n")
     print(f"Auto-Backup: {C_GREEN}Enabled{C_RESET}")
-    print("  Directory: C:\\Users\\will\\.dilithion\\backups")
+    print("  Directory: <datadir>\\backups")
     print("  Interval: 60 minutes\n")
     print(f"{C_BOLD}Security Recommendations:{C_RESET}")
     print(f"  {C_GREEN}[+] Wallet is well-protected{C_RESET}\n")

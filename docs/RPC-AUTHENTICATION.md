@@ -521,14 +521,16 @@ you add **explicitly** with `--rpcallowhost=<host>` (repeatable; also
 > `--rpcallowhost` accepts only loopback Host headers for RPC/REST and prints a
 > WARNING at startup.
 
-**The token-minting wallet UI is ALWAYS loopback-only.** `GET /` and
-`GET /wallet` (which serve the admin-token-bearing wallet HTML) are served ONLY
+**The token-minting pages are ALWAYS loopback-only.** `GET /` and
+`GET /wallet` (which serve the admin-token-bearing wallet HTML) and `GET /miner`
+(the miner dashboard, which carries the same kind of session token) are served ONLY
 to a loopback Host (`127.0.0.1` / `localhost` / `[::1]`), **regardless of
 `--public-api` / `--rpcallowhost` / `--externalip`**. Even a host you allowlist
-for RPC/REST will receive `403 Forbidden` on `GET /wallet`. Remote operators must
-reach the wallet UI over an SSH tunnel (`ssh -L 8332:127.0.0.1:8332 ...`). This
+for RPC/REST will receive `403 Forbidden` on `GET /wallet` and `GET /miner`. Remote
+operators must reach these pages over an SSH tunnel (`ssh -L 8332:127.0.0.1:8332 ...`). This
 is a separate, stricter gate than the RPC/REST allowlist — the session-token
-login is a same-origin desktop affordance, never a seed feature.
+login is a same-origin desktop affordance, never a seed feature. A `--public-api`
+node serves neither page to anyone, loopback included.
 
 The Host parser does an **exact host-token match** (port stripped, IPv6 brackets
 removed, case-insensitive) — NOT a substring search. Rejected forms include
@@ -611,7 +613,7 @@ token placeholder unfilled; the wallet then falls back to the manual
 |------|-------------------|--------------|
 | Default node | random `.cookie` (`__cookie__:<hex>`) | node-injected session token |
 | `rpcuser`/`rpcpassword` set | your configured creds | session token (served) or manual entry |
-| `--public-api` (seed) | auto-generated `dilithion:<hex>` (in `dilithion.conf`) | session token (served) or manual entry |
+| `--public-api` (seed) | auto-generated `dilithion:<hex>` (in `dilithion.conf`) | none: the wallet and miner pages are not served (403); manual entry in a client |
 
 There is **no guessable static credential** anywhere in this model. The old
 `rpc:rpc` default has been removed from the bundled wallet client.

@@ -104,30 +104,11 @@ uint256 CTransaction::ComputeHash() const {
 }
 
 uint256 CTransaction::GetHash() const {
-    // BKL-01 / issue #167 — compute-once memo, race-free by construction.
-    //
-    // Fast path: the acquire-load pairs with the release-store below, so a
-    // caller that observes HASH_VALID also observes every byte of hash_cached
-    // written before that store.
-    if (hash_state.load(std::memory_order_acquire) == HASH_VALID) {
-        return hash_cached;
-    }
-
-    // Slow path: compute into a LOCAL first. Only the one caller that wins the
-    // EMPTY->COMPUTING transition ever writes hash_cached, so the cache has a
-    // single writer per fill and no reader touches it before HASH_VALID is
-    // published. Losers (a concurrent caller is filling, or has filled since
-    // our load) return their own local, which is identical because every
-    // caller observes the same const fields. Nobody blocks or spins.
-    const uint256 h = ComputeHash();
-    uint8_t expected = HASH_EMPTY;
-    if (hash_state.compare_exchange_strong(expected, HASH_COMPUTING,
-                                           std::memory_order_acq_rel,
-                                           std::memory_order_acquire)) {
-        hash_cached = h;
-        hash_state.store(HASH_VALID, std::memory_order_release);
-    }
-    return h;
+    // BKL-01 / issue #167 - compute-once memo, race-free by construction.
+    // The protocol (acquire fast path; compute into a local; single CAS
+    // winner writes the cache and release-publishes) lives in CHashMemo,
+    // primitives/hash_memo.h, shared with CBlockHeader (CON-19).
+    return hash_memo.GetOrCompute([this]() { return ComputeHash(); });
 }
 
 uint256 CTransaction::GetSigningHash() const {
@@ -353,8 +334,11 @@ static bool DeserializeUint64(const uint8_t*& data, const uint8_t* end, uint64_t
     return true;
 }
 
-/** Helper function to deserialize a compact size (Bitcoin-style varint) */
-static bool DeserializeCompactSize(const uint8_t*& data, const uint8_t* end, uint64_t& size, std::string* error = nullptr) {
+/** Deserialize a compact size (Bitcoin-style varint) with minimal-encoding
+ *  enforcement (malleability finding #5). Declared in primitives/transaction.h
+ *  and exported (non-static) so validation.cpp's block tx-count decoder reuses
+ *  THIS one decoder rather than keeping a third hand-rolled copy that drifts. */
+bool DeserializeCompactSize(const uint8_t*& data, const uint8_t* end, uint64_t& size, std::string* error) {
     if (data >= end) {
         if (error) *error = "Insufficient data for CompactSize";
         return false;
@@ -365,6 +349,7 @@ static bool DeserializeCompactSize(const uint8_t*& data, const uint8_t* end, uin
 
     if (first < 253) {
         size = first;
+        // 1-byte form is always minimal; no range check needed.
         return true;
     } else if (first == 253) {
         // 2-byte size
@@ -375,7 +360,6 @@ static bool DeserializeCompactSize(const uint8_t*& data, const uint8_t* end, uin
         size = static_cast<uint64_t>(data[0]) |
                (static_cast<uint64_t>(data[1]) << 8);
         data += 2;
-        return true;
     } else if (first == 254) {
         // 4-byte size
         uint32_t size32;
@@ -383,11 +367,21 @@ static bool DeserializeCompactSize(const uint8_t*& data, const uint8_t* end, uin
             return false;
         }
         size = size32;
-        return true;
     } else {  // first == 255
         // 8-byte size
-        return DeserializeUint64(data, end, size, error);
+        if (!DeserializeUint64(data, end, size, error)) {
+            return false;
+        }
     }
+
+    // Malleability finding #5: reject non-minimal (non-shortest) encodings so a
+    // single value has exactly one wire byte-string. Shared range check keeps
+    // all three decoders in lockstep.
+    if (!CompactSizeIsCanonical(first, size)) {
+        if (error) *error = "Non-canonical CompactSize (non-minimal encoding)";
+        return false;
+    }
+    return true;
 }
 
 // ============================================================================

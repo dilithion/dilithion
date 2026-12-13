@@ -6,6 +6,8 @@
 #include <crypto/hmac_sha3.h>  // FIX-008 (CRYPT-007): For authenticated encryption
 #include <rpc/auth.h>  // FIX-008: For constant-time MAC comparison
 #include <cstring>
+#include <cstdlib>   // E-18: std::abort() for the release-build key-derivation fail-safe
+#include <cassert>   // E-18: assert() for the debug-build key-derivation invariant
 #include <algorithm>
 
 // FIX-007 (CRYPT-001/006): OpenSSL for secure, hardware-accelerated AES-256
@@ -262,15 +264,25 @@ bool CCrypter::VerifyMAC(const std::vector<uint8_t>& ciphertext,
 // - HD master encrypted with different derived key
 // - Mnemonic encrypted with yet another derived key
 //
-static void HKDF_Expand_SHA3_256(const uint8_t* prk, size_t prkLen,
-                                 const char* info, size_t infoLen,
-                                 uint8_t* okm, size_t okmLen) {
-    // For 32-byte output with SHA3-256, we only need one iteration
-    // T(1) = HMAC(PRK, info | 0x01)
-    if (okmLen > 32) {
-        // Multiple iterations needed (not implemented for simplicity)
-        // Current use case only needs 32 bytes
-        return;
+// E-18 (HKDF hard-fail hardening): this HKDF-Expand implements exactly ONE
+// RFC-5869 block, which yields precisely 32 bytes (the SHA3-256 output width).
+// It requires okmLen == 32 and fails LOUDLY on anything else:
+//   - okmLen > 32  previously returned silently, leaving the caller's `okm`
+//                  buffer UNINITIALIZED with no error signal (a future >32
+//                  caller would then use uninitialised key material).
+//   - okmLen < 32  is a buffer-overflow landmine: HMAC_SHA3_256 unconditionally
+//                  writes 32 bytes (crypto/hmac_sha3.h), so a <32 buffer would
+//                  be overrun.
+// The `!= 32` guard closes BOTH. Returns true on success, false on a rejected
+// length. The 32-byte path is byte-identical to the pre-fix code (the guard is
+// added strictly BEFORE the unchanged HMAC computation), so no derived key
+// changes and no wallet migration is required.
+bool HKDF_Expand_SHA3_256(const uint8_t* prk, size_t prkLen,
+                          const char* info, size_t infoLen,
+                          uint8_t* okm, size_t okmLen) {
+    // Single-block HKDF-Expand: T(1) = HMAC(PRK, info | 0x01) is exactly 32 bytes.
+    if (okmLen != 32) {
+        return false;
     }
 
     // Build: info | 0x01
@@ -281,6 +293,7 @@ static void HKDF_Expand_SHA3_256(const uint8_t* prk, size_t prkLen,
 
     // T(1) = HMAC(PRK, info | 0x01)
     HMAC_SHA3_256(prk, prkLen, data.data(), data.size(), okm);
+    return true;
 }
 
 // WL-007 FIX: Derive encryption key with domain separation
@@ -297,9 +310,22 @@ void DeriveEncryptionKey(const std::vector<uint8_t>& masterKey,
     // Build info string: "dilithion-encryption-" + context
     std::string info = std::string("dilithion-encryption-") + context;
 
-    HKDF_Expand_SHA3_256(masterKey.data(), masterKey.size(),
+    bool ok = HKDF_Expand_SHA3_256(masterKey.data(), masterKey.size(),
                         info.c_str(), info.length(),
                         derivedKey.data(), 32);
+
+    // E-18: okmLen here is the compile-time literal 32, so the != 32 hard-fail
+    // path is UNREACHABLE in current code — this guard exists so that a FUTURE
+    // refactor which changes the requested length can never silently emit an
+    // uninitialised / partially-written key. assert() documents the invariant in
+    // debug builds; the explicit clear + abort makes it fail loudly in release
+    // too (where assert() is compiled out), rather than handing back bad key
+    // material for encryption.
+    assert(ok);
+    if (!ok) {
+        memory_cleanse(derivedKey.data(), derivedKey.size());
+        std::abort();
+    }
 }
 
 bool DeriveKey(const std::string& passphrase,

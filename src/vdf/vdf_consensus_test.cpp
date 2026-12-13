@@ -12,8 +12,12 @@
 #include <dfmp/mik.h>
 #include <dfmp/dfmp.h>
 #include <consensus/chain.h>
+#include <consensus/validation.h>
+#include <core/node_context.h>
+#include <net/port/sync_coordinator.h>
 #include <node/block_index.h>
 #include <node/utxo_set.h>
+#include <memory>
 #include <filesystem>
 #include <chrono>
 #include <random>
@@ -230,17 +234,37 @@ static CBlock MakeVDFBlockWithSignedMIK(
     vtxData.insert(vtxData.end(), reinterpret_cast<uint8_t*>(&seq),
                    reinterpret_cast<uint8_t*>(&seq) + 4);
 
-    vtxData.push_back(1);  // vout count
-    uint64_t value = 50ULL * 100000000ULL;
-    vtxData.insert(vtxData.end(), reinterpret_cast<uint8_t*>(&value),
-                   reinterpret_cast<uint8_t*>(&value) + 8);
-
-    std::vector<uint8_t> spk = {0x76, 0xa9, 0x14};
-    spk.insert(spk.end(), minerAddr.begin(), minerAddr.end());
-    spk.push_back(0x88);
-    spk.push_back(0xac);
-    vtxData.push_back(static_cast<uint8_t>(spk.size()));
-    vtxData.insert(vtxData.end(), spk.begin(), spk.end());
+    // RECONCILIATION 2026-09-13: the coinbase carries the CONSENSUS-REQUIRED
+    // layout — miner + Dev Fund + Dev Reward, total == subsidy(height). It was
+    // a single 50-DIL output, which CheckCoinbase rejects at connect ("Coinbase
+    // must have at least 3 outputs"). That rejection was invisible while every
+    // ConnectTip case ran with no UTXO set (the connect-path validator was
+    // skipped); r8's CON-11 fail-closed now refuses a UTXO-less connect, so the
+    // fixture attaches a real UTXO set and must therefore present a block the
+    // validator accepts, or every positive control dies before the VDF seam and
+    // every negative case passes for the wrong reason. Same repair idiom as
+    // df62add1 (connect_checks_tests). Outputs sit AFTER the scriptSig, so the
+    // layout offset ForgeMIKSignatureInPlace derives is unchanged.
+    const uint64_t subsidy = CBlockValidator::CalculateBlockSubsidy(static_cast<uint32_t>(height));
+    uint64_t devFund = 0, devReward = 0;
+    CBlockValidator::RequiredDevTax(static_cast<uint32_t>(height), devFund, devReward);
+    std::vector<uint8_t> minerSpk = {0x76, 0xa9, 0x14};
+    minerSpk.insert(minerSpk.end(), minerAddr.begin(), minerAddr.end());
+    minerSpk.push_back(0x88);
+    minerSpk.push_back(0xac);
+    const std::vector<std::pair<uint64_t, std::vector<uint8_t>>> outs = {
+        { subsidy - devFund - devReward, minerSpk },
+        { devFund,   CBlockValidator::PinnedDevFundScript() },
+        { devReward, CBlockValidator::PinnedDevRewardScript() },
+    };
+    vtxData.push_back(static_cast<uint8_t>(outs.size()));  // vout count
+    for (const auto& o : outs) {
+        const uint64_t value = o.first;
+        vtxData.insert(vtxData.end(), reinterpret_cast<const uint8_t*>(&value),
+                       reinterpret_cast<const uint8_t*>(&value) + 8);
+        vtxData.push_back(static_cast<uint8_t>(o.second.size()));
+        vtxData.insert(vtxData.end(), o.second.begin(), o.second.end());
+    }
 
     uint32_t locktime = 0;
     vtxData.insert(vtxData.end(), reinterpret_cast<uint8_t*>(&locktime),
@@ -252,14 +276,20 @@ static CBlock MakeVDFBlockWithSignedMIK(
 }
 
 // LP-10: install a DilV-like chainparams with a known VDF iteration count and
-// a controllable proof-enforcement activation height.
+// a controllable MIK-SIGNATURE enforcement height. Since D-DIL-2026-09-10-1 the
+// `enforcementHeight` argument moves vdfMIKSigEnforcementHeight only; the proof
+// seam ignores it (it reads vdfAssumeValidHeight, pinned to 0 here).
 static void InstallLP10ChainParams(uint64_t vdfIters, int enforcementHeight)
 {
     if (!Dilithion::g_chainParams) {
         Dilithion::g_chainParams = new Dilithion::ChainParams(Dilithion::ChainParams::DilV());
     }
     Dilithion::g_chainParams->vdfIterations = vdfIters;
-    Dilithion::g_chainParams->vdfProofEnforcementHeight = enforcementHeight;
+    Dilithion::g_chainParams->vdfMIKSigEnforcementHeight = enforcementHeight;
+    // The proof seam is gated by vdfAssumeValidHeight (skip at/below, and only
+    // during IBD); these cases judge every block, so they pass
+    // fInitialBlockDownload=false rather than moving that knob.
+    Dilithion::g_chainParams->vdfAssumeValidHeight = 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -406,6 +436,7 @@ static void test_tampered_proof_hash_rejected()
 // POSITIVE (load-bearing): an honestly-mined VDF block PASSES the gated
 // connect-path proof check at a height AT/ABOVE the activation height.
 // This proves the new wiring does NOT reject honest blocks.
+// NAME KEPT: "activation" now means the MIK-sig enforcement height, which the proof seam ignores.
 static void test_lp10_honest_block_accepted_above_activation()
 {
     TEST(lp10_honest_block_accepted_above_activation);
@@ -419,13 +450,14 @@ static void test_lp10_honest_block_accepted_above_activation()
     CBlock block = MakeVDFBlock(prevHash, height, addr, iters);
 
     std::string error;
-    bool ok = CheckVDFProofConnect(block, height, prevHash, error);
+    bool ok = (ConnectPathCheckVDF(block, height, prevHash, /*fInitialBlockDownload=*/false, error) == ConnectGateVerdict::PASS);
     if (!ok) { std::cout << "FAIL: honest block rejected: " << error << "\n"; ++failed; return; }
     CHECK(ok);
     PASS();
 }
 
 // NEGATIVE: a forged (corrupted output) VDF block is REJECTED at/above activation.
+// NAME KEPT: "activation" now means the MIK-sig enforcement height, which the proof seam ignores.
 static void test_lp10_forged_proof_rejected_above_activation()
 {
     TEST(lp10_forged_proof_rejected_above_activation);
@@ -442,19 +474,28 @@ static void test_lp10_forged_proof_rejected_above_activation()
     block.vdfOutput.data[0] ^= 0x01;
 
     std::string error;
-    bool ok = CheckVDFProofConnect(block, height, prevHash, error);
+    bool ok = (ConnectPathCheckVDF(block, height, prevHash, /*fInitialBlockDownload=*/false, error) == ConnectGateVerdict::PASS);
     CHECK(!ok);   // must be rejected
     PASS();
 }
 
-// GRANDFATHER: the SAME forged block is ACCEPTED BELOW the activation height.
-static void test_lp10_forged_proof_accepted_below_activation()
+// GRANDFATHER: the SAME forged block is ACCEPTED at/below the grandfather line.
+//
+// RE-POINTED 2026-09-13 under D-DIL-2026-09-10-1 — formerly
+// `lp10_forged_proof_accepted_below_activation` (86859873). What it proved:
+// "1-byte-corrupted proof REJECTED above / ACCEPTED below" the activation
+// height, i.e. existing history is grandfathered, never retroactively
+// re-verified. That purpose SURVIVES: the grandfather line is now r8's
+// vdfAssumeValidHeight, and the skip also requires IBD. LP-10's activation
+// height (vdfProofEnforcementHeight) gates nothing in this tree. The post-IBD
+// half makes the case discriminating: only the IBD flag moves between halves.
+static void test_lp10_forged_proof_grandfathered_at_or_below_assume_valid_in_ibd()
 {
-    TEST(lp10_forged_proof_accepted_below_activation);
+    TEST(lp10_forged_proof_grandfathered_at_or_below_assume_valid_in_ibd);
     const uint64_t iters = 1000;
-    const int activation = 1000;
-    const int height = 200;   // < activation -> grandfathered
-    InstallLP10ChainParams(iters, activation);
+    const int height = 200;
+    InstallLP10ChainParams(iters, 999999999);
+    Dilithion::g_chainParams->vdfAssumeValidHeight = 1000;   // height <= 1000
 
     uint256 prevHash; prevHash.data[0] = 0xDE; prevHash.data[1] = 0xAD;
     std::array<uint8_t, 20> addr{}; addr[0] = 0x42;
@@ -462,27 +503,58 @@ static void test_lp10_forged_proof_accepted_below_activation()
     block.vdfOutput.data[0] ^= 0x01;   // forged
 
     std::string error;
-    bool ok = CheckVDFProofConnect(block, height, prevHash, error);
-    CHECK(ok);   // below activation: grandfathered, accepted
+    bool okIBD = (ConnectPathCheckVDF(block, height, prevHash, /*fInitialBlockDownload=*/true, error) == ConnectGateVerdict::PASS);
+    CHECK(okIBD);    // at/below the line, in IBD: grandfathered, accepted
+    bool okTip = (ConnectPathCheckVDF(block, height, prevHash, /*fInitialBlockDownload=*/false, error) == ConnectGateVerdict::PASS);
+    CHECK(!okTip);   // same block post-IBD: verified, rejected
+    Dilithion::g_chainParams->vdfAssumeValidHeight = 0;
     PASS();
 }
 
-// SENTINEL: with enforcement OFF (sentinel 999999999), even a forged block at a
-// realistic height is accepted (build ships safe).
-static void test_lp10_disabled_sentinel_accepts_forged()
+// SHIPPED STATE, AT THE SEAM.
+//
+// RE-POINTED 2026-09-13 under D-DIL-2026-09-10-1 — formerly
+// `lp10_disabled_sentinel_accepts_forged` (86859873). What it proved:
+// "SENTINEL: enforcement OFF accepts forged (build-safe default)" — it pinned
+// the SHIPPED proof-gate configuration. That purpose SURVIVES; the shipped
+// configuration it pins is what changed. The ruling ships r8's rule: DilV
+// vdfAssumeValidHeight = 218800, checkpoint-anchored; at/below it a block is
+// skipped ONLY in IBD, above it every block verifies. So this pins the exact
+// shipped edge: 218800 grandfathered (IBD) / 218801 enforced, with an honest
+// block at 218801 as the control that the rejection is the forgery, not the
+// fixture's iteration count (the one field overridden).
+static void test_lp10_shipped_dilv_proof_boundary_is_218800()
 {
-    TEST(lp10_disabled_sentinel_accepts_forged);
+    TEST(lp10_shipped_dilv_proof_boundary_is_218800);
     const uint64_t iters = 1000;
-    InstallLP10ChainParams(iters, 999999999);  // OFF
+    const int kShippedAVH = Dilithion::ChainParams::DilV().vdfAssumeValidHeight;
+    CHECK(kShippedAVH == 218800);
+    InstallLP10ChainParams(iters, 999999999);
+    Dilithion::g_chainParams->vdfAssumeValidHeight = kShippedAVH;
 
     uint256 prevHash; prevHash.data[0] = 0xDE; prevHash.data[1] = 0xAD;
     std::array<uint8_t, 20> addr{}; addr[0] = 0x42;
-    CBlock block = MakeVDFBlock(prevHash, 50000, addr, iters);
-    block.vdfOutput.data[0] ^= 0x01;
+    const int atLine = kShippedAVH, above = kShippedAVH + 1;
 
-    std::string error;
-    bool ok = CheckVDFProofConnect(block, 50000, prevHash, error);
-    CHECK(ok);
+    CBlock forgedAt = MakeVDFBlock(prevHash, atLine, addr, iters);
+    forgedAt.vdfOutput.data[0] ^= 0x01;
+    CBlock honestAbove = MakeVDFBlock(prevHash, above, addr, iters);
+    CBlock forgedAbove = honestAbove;
+    forgedAbove.vdfOutput.data[0] ^= 0x01;
+
+    std::string e;
+    // 218800, IBD: grandfathered (`<=` — the line itself is skipped).
+    bool v1 = (ConnectPathCheckVDF(forgedAt, atLine, prevHash, true, e) == ConnectGateVerdict::PASS);
+    // 218800, post-IBD: verified.
+    bool v2 = (ConnectPathCheckVDF(forgedAt, atLine, prevHash, false, e) == ConnectGateVerdict::PASS);
+    // 218801, IBD: verified — honest passes, forged fails.
+    bool v3 = (ConnectPathCheckVDF(honestAbove, above, prevHash, true, e) == ConnectGateVerdict::PASS);
+    bool v4 = (ConnectPathCheckVDF(forgedAbove, above, prevHash, true, e) == ConnectGateVerdict::PASS);
+    Dilithion::g_chainParams->vdfAssumeValidHeight = 0;
+    if (!v1) { std::cout << "FAIL: forged block AT 218800 in IBD was verified -- the line is no longer inclusive (`<=` may have become `<`)\n"; ++failed; return; }
+    if (v2)  { std::cout << "FAIL: forged block AT 218800 POST-IBD was accepted -- the IBD conjunct is gone\n"; ++failed; return; }
+    if (!v3) { std::cout << "FAIL: honest block at 218801 rejected -- the control is broken, v4 proves nothing\n"; ++failed; return; }
+    if (v4)  { std::cout << "FAIL: forged block at 218801 in IBD was accepted -- the grandfather window extends past 218800\n"; ++failed; return; }
     PASS();
 }
 
@@ -504,7 +576,7 @@ static void test_lp10_honest_mik_signature_accepted_above_activation()
     if (block.vtx.empty()) { std::cout << "FAIL: block build/sign\n"; ++failed; return; }
 
     std::string error;
-    bool ok = CheckVDFBlockMIKSignature(block, height, error);
+    bool ok = (ConnectPathCheckVDFMIKSig(block, height, error) == ConnectGateVerdict::PASS);
     if (!ok) { std::cout << "FAIL: honest MIK sig rejected: " << error << "\n"; ++failed; return; }
     CHECK(ok);
     PASS();
@@ -548,13 +620,13 @@ static void test_lp10_forged_mik_signature_rejected_above_accepted_below()
     // Above activation: rejected.
     InstallLP10ChainParams(iters, 100);
     std::string error;
-    bool okAbove = CheckVDFBlockMIKSignature(block, height, error);
+    bool okAbove = (ConnectPathCheckVDFMIKSig(block, height, error) == ConnectGateVerdict::PASS);
     if (okAbove) { std::cout << "FAIL: forged MIK sig accepted above activation\n"; ++failed; return; }
 
     // Below activation: grandfathered, accepted.
     InstallLP10ChainParams(iters, 1000);
     std::string error2;
-    bool okBelow = CheckVDFBlockMIKSignature(block, height, error2);
+    bool okBelow = (ConnectPathCheckVDFMIKSig(block, height, error2) == ConnectGateVerdict::PASS);
     if (!okBelow) { std::cout << "FAIL: forged MIK sig rejected below activation: " << error2 << "\n"; ++failed; return; }
 
     PASS();
@@ -584,12 +656,14 @@ static void test_lp10_forged_mik_signature_rejected_above_accepted_below()
 // any of them could be the one rejecting, and the test would stay green if the
 // LP-10 wiring were deleted tomorrow. Three devices close that:
 //
-//   (a) A DISCRIMINATING control (connecttip_forged_proof_accepted_below_
-//       enforcement). The SAME forged block runs through the SAME fixture, at
-//       the SAME height, on the SAME path, with ONLY vdfProofEnforcementHeight
-//       moved above the block -- and must be ACCEPTED. No other check in
-//       ConnectTip reads that field. If any of them were doing the rejecting,
-//       this control would fail.
+//   (a) A DISCRIMINATING control (connecttip_forged_proof_accepted_at_or_below_
+//       assume_valid_in_ibd; formerly ..._accepted_below_enforcement). The SAME
+//       forged block runs through the SAME fixture, at the SAME height, on the
+//       SAME path, in the SAME IBD state, with ONLY vdfAssumeValidHeight moved
+//       across the block -- accepted on one side, rejected on the other. In
+//       ConnectTip only the VDF seam reads that field. (Until 2026-09-13 the
+//       moved knob was LP-10's vdfProofEnforcementHeight; D-DIL-2026-09-10-1
+//       replaced that gate with r8's assume-valid rule, see below.)
 //   (b) A POSITIVE control (connecttip_honest_vdf_block_accepted_both_paths):
 //       an honest block must be ACCEPTED through the whole of ConnectTip,
 //       proving the forged cases reach the LP-10 block rather than dying early.
@@ -616,29 +690,121 @@ static const int kCTHeight = 200;
 // it are the ones that must present a NON-VDF block, where that early return
 // no longer applies. Every field this fixture depends on is set explicitly on
 // every call, so no case can inherit another case's overrides.
+//
+// RECONCILIATION 2026-09-13 (D-DIL-2026-09-10-1): `enforcementHeight` now sets
+// ONLY vdfMIKSigEnforcementHeight. The PROOF gate is no longer an enforcement
+// height: it is r8's assume-valid rule, skip iff vdfAssumeValidHeight > 0 &&
+// nHeight <= vdfAssumeValidHeight && fInitialBlockDownload
+// (connect_checks.cpp ConnectPathMaySkipVDFVerify). `vdfAssumeValidHeight`
+// moves that knob; the IBD conjunct is driven per call via RunConnectTip(fIBD).
+// `vdfExclusiveHeight` is moved only by the non-VDF case (DilV ships 0, which
+// makes any legacy block fail r8's unconditional version rule first).
 static void InstallConnectTipChainParams(uint64_t vdfIters, int enforcementHeight,
-                                         int assumeValidHeight, int dfmpActivationHeight = 0)
+                                         int assumeValidHeight, int dfmpActivationHeight = 0,
+                                         int vdfExclusiveHeight = 0,
+                                         int vdfAssumeValidHeight = 0)
 {
     if (!Dilithion::g_chainParams) {
         Dilithion::g_chainParams = new Dilithion::ChainParams(Dilithion::ChainParams::DilV());
     }
     Dilithion::g_chainParams->vdfIterations             = vdfIters;
-    Dilithion::g_chainParams->vdfProofEnforcementHeight = enforcementHeight;
+    Dilithion::g_chainParams->vdfMIKSigEnforcementHeight = enforcementHeight;
+    Dilithion::g_chainParams->vdfAssumeValidHeight      = vdfAssumeValidHeight;
     Dilithion::g_chainParams->dfmpAssumeValidHeight     = assumeValidHeight;
     Dilithion::g_chainParams->dfmpActivationHeight      = dfmpActivationHeight;
+    Dilithion::g_chainParams->vdfExclusiveHeight        = vdfExclusiveHeight;
+    // DilV window rules (D-DIL-2026-09-24-4). These ConnectTip cases use a
+    // synthetic index hash and no parent chain; the chain-derived window rule
+    // would refuse them (STATE_UNAVAILABLE) before the VDF / MIK-signature /
+    // merkle gates they pin. They never ran the window rules: the tracker-based
+    // checks were skipped because no tracker is installed here. Lookback 0
+    // keeps exactly that (legacy path, no tracker). The rules' own ConnectTip
+    // arms live in vdf_window_rules_tests.
+    Dilithion::g_chainParams->vdfWindowCapLookback      = 0;
 }
 
-// Run the REAL production CChainState::ConnectTip. A default-constructed
-// CChainState leaves pdb / pUTXOSet / pMemPool all nullptr, and every DB,
-// UTXO and mempool step inside ConnectTip is guarded on those being non-null,
-// so this exercises the validation spine and nothing else.
-static bool RunConnectTip(const CBlock& block, int height, bool skipValidation,
-                          bool* outMarkedFailedValid, CUTXOSet* utxo = nullptr)
-{
-    CChainState chain;
-    if (utxo != nullptr) {
-        chain.SetUTXOSet(utxo);
+// A real CUTXOSet on a unique temp directory, closed and removed on scope exit.
+//
+// RECONCILIATION 2026-09-13: r8's CON-11 fail-closed makes ConnectTip REFUSE a
+// connect with no UTXO set attached ("no UTXO set attached ... failing
+// closed"), before any rule is consulted. Every ConnectTip case here used to
+// run UTXO-less, so after the merge all of them died at that refusal: the
+// positive controls failed loudly and the negative cases would have passed for
+// the wrong reason. The test-only escape (SetTestAllowConnectWithoutUTXOSet)
+// is NOT used: it also skips ConnectBlockChecks, i.e. it would test a connect
+// path production never runs.
+struct TempUTXOSet {
+    std::filesystem::path dir;
+    CUTXOSet set;
+    bool ok = false;
+    TempUTXOSet() {
+        // steady_clock + random_device + a process counter: random_device is a
+        // deterministic fallback on some MinGW builds (see the UTXO case below).
+        static unsigned long long counter = 0;
+        std::random_device rd;
+        std::ostringstream oss;
+        oss << "dilithion-vdfct-utxo-"
+            << static_cast<unsigned long long>(
+                   std::chrono::steady_clock::now().time_since_epoch().count())
+            << "-" << rd() << "-" << ++counter;
+        dir = std::filesystem::temp_directory_path() / oss.str();
+        std::error_code ec;
+        std::filesystem::create_directories(dir, ec);
+        ok = set.Open(dir.string(), true);
     }
+    ~TempUTXOSet() {
+        set.Close();
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+};
+
+// A sync coordinator that reports a FIXED IBD state. ConnectTip reads IBD only
+// through g_node_context.sync_coordinator; with none installed it is false.
+// Used by the cases that must drive r8's assume-valid proof gate, whose skip
+// requires fInitialBlockDownload (connect_checks.cpp ConnectPathMaySkipVDFVerify).
+class FixedIBDSyncCoordinator : public dilithion::net::port::ISyncCoordinator {
+public:
+    explicit FixedIBDSyncCoordinator(bool ibd) : m_ibd(ibd) {}
+    bool IsInitialBlockDownload() const override { return m_ibd; }
+    bool IsSynced() const override { return !m_ibd; }
+    int GetHeadersSyncPeer() const override { return -1; }
+    void OnOrphanBlockReceived() override {}
+    void OnBlockConnected() override {}
+    void Tick() override {}
+private:
+    bool m_ibd;
+};
+
+struct ScopedIBD {
+    std::unique_ptr<dilithion::net::port::ISyncCoordinator> saved;
+    explicit ScopedIBD(bool ibd) {
+        saved = std::move(g_node_context.sync_coordinator);
+        g_node_context.sync_coordinator = std::make_unique<FixedIBDSyncCoordinator>(ibd);
+    }
+    ~ScopedIBD() { g_node_context.sync_coordinator = std::move(saved); }
+};
+
+// Run the REAL production CChainState::ConnectTip, with a real UTXO set
+// attached (a fresh temp one per call unless the caller supplies its own) and
+// the connect path's IBD state fixed to `fIBD`.
+static bool RunConnectTip(const CBlock& block, int height, bool skipValidation,
+                          bool* outMarkedFailedValid, CUTXOSet* utxo = nullptr,
+                          bool fIBD = false)
+{
+    ScopedIBD ibd(fIBD);
+    std::unique_ptr<TempUTXOSet> temp;
+    if (utxo == nullptr) {
+        temp = std::make_unique<TempUTXOSet>();
+        if (!temp->ok) {
+            std::cout << "(could not open a temp UTXO set) ";
+            if (outMarkedFailedValid != nullptr) *outMarkedFailedValid = false;
+            return false;
+        }
+        utxo = &temp->set;
+    }
+    CChainState chain;
+    chain.SetUTXOSet(utxo);
     CBlockIndex idx;
     idx.nHeight  = height;
     idx.nTime    = block.nTime;
@@ -649,9 +815,15 @@ static bool RunConnectTip(const CBlock& block, int height, bool skipValidation,
     idx.nVersion = block.nVersion;
     // GetBlockHash() does not compute -- it logs an error and returns a null
     // hash unless phashBlock was set explicitly. ConnectTip calls it on entry.
+    // RECONCILIATION 2026-09-13: data[31] (the MOST significant byte for
+    // HashLessThan) is 0x00, not 0x01, so this synthetic hash sits under every
+    // valid target. r8's connect-time hash-under-target rule (legacy blocks
+    // only) would otherwise reject the non-VDF case for a reason unrelated to
+    // the VDF seam. VDF blocks are not subject to that rule, so no VDF case
+    // is affected. data[0] keeps the hash non-null.
     idx.phashBlock.data[0]  = 0xC0;
     idx.phashBlock.data[1]  = static_cast<uint8_t>(height & 0xFF);
-    idx.phashBlock.data[31] = 0x01;
+    idx.phashBlock.data[31] = 0x00;
 
     bool ok = chain.ConnectTip(&idx, block, skipValidation);
     if (outMarkedFailedValid != nullptr) {
@@ -669,6 +841,10 @@ static uint256 CTPrevHash()
 }
 
 // NOTE, load-bearing: every ConnectTip case here uses a REGISTRATION MIK.
+// ⚠️ CHANGED 2026-09-13 (reconciliation): the ported seam returns
+// STATE_UNAVAILABLE for this case instead of failing OPEN — a node-side gap is
+// no longer reported as a passing block. The note below describes the OLD
+// behaviour and is kept because the coverage gap it names is still real.
 // CheckVDFBlockMIKSignature fails OPEN for a REFERENCE MIK whose pubkey cannot
 // be resolved (vdf_validation.cpp:309-315 -- g_identityDb is always null in
 // this binary), so a reference-MIK block would be ACCEPTED however corrupt its
@@ -678,10 +854,11 @@ static uint256 CTPrevHash()
 // it has NO coverage here -- see the scope note at the bottom of this file.
 //
 // Corrupt the Dilithium signature inside the coinbase registration-MIK blob,
-// then RE-COMMIT the merkle root. ConnectTip runs LP-4's merkle recompute
-// before it reaches LP-10, so a forgery that left the header root stale would
-// be rejected by the merkle check and the test would pass for the wrong
-// reason. A real attacker forging a signature would re-commit too -- the
+// then RE-COMMIT the merkle root. With a UTXO set attached (every case here),
+// ConnectTip runs ConnectBlockChecks' merkle recompute (connect_checks.cpp:77,
+// CHECK 1) before it reaches LP-10 -- and LP-4's own recompute also sits above
+// the VDF gate -- so a forgery that left the header root stale would be
+// rejected by a merkle check and the test would pass for the wrong reason. A real attacker forging a signature would re-commit too -- the
 // header root is theirs to set.
 static bool ForgeMIKSignatureInPlace(CBlock& block)
 {
@@ -722,9 +899,10 @@ static bool ForgeMIKSignatureInPlace(CBlock& block)
         return false;
     }
     block.vtx[flipAt] ^= 0xFF;
-    // Re-commit: LP-4's merkle recompute runs BEFORE LP-10 in ConnectTip, so a
-    // forgery that left the header root stale would be rejected by the merkle
-    // check and the test would pass for entirely the wrong reason. A real
+    // Re-commit: ConnectBlockChecks' merkle recompute (connect_checks.cpp:77)
+    // runs BEFORE LP-10 in ConnectTip, so a forgery that left the header root
+    // stale would be rejected by the merkle check and the test would pass for
+    // entirely the wrong reason. A real
     // attacker re-commits too -- the header root is theirs to set.
     SHA3_256(block.vtx.data() + 1, block.vtx.size() - 1, block.hashMerkleRoot.data);
     return true;
@@ -814,46 +992,79 @@ static void test_connecttip_forged_proof_rejected_on_reorg_path()
 }
 
 // THE DISCRIMINATING CONTROL. Byte-for-byte the same forged block, the same
-// height, both the same paths -- with ONLY vdfProofEnforcementHeight moved
-// above the block. It must be ACCEPTED. No other check in ConnectTip reads
-// that field, so this is what makes the two rejections above attributable to
-// the LP-10 wiring rather than to any of the ~10 earlier rejection sites.
-static void test_connecttip_forged_proof_accepted_below_enforcement()
+// height, both the same paths, the same IBD state -- with ONLY
+// vdfAssumeValidHeight moved across the block. Accepted with the block at/below
+// the line; rejected and flagged with the line one block below it. In
+// ConnectTip only the VDF seam reads that field, so this is what makes the
+// rejections above attributable to the VDF wiring rather than to any of the
+// ~10 earlier rejection sites.
+//
+// RE-POINTED 2026-09-13 under D-DIL-2026-09-10-1 — formerly
+// `connecttip_forged_proof_accepted_below_enforcement` (1aba7857). What it
+// proved: attribution — "the same forged block ... with ONLY
+// vdfProofEnforcementHeight moved above it, which must be ACCEPTED. No other
+// check in ConnectTip reads that field." The PURPOSE survives; the knob it
+// moved is gone (LP-10's proof gate left main under the ruling), so the
+// technique moves to the one knob the surviving gate reads. Both halves now
+// sit inside the case, because the post-IBD cases above can no longer be
+// paired with an "accepted" side by moving any knob.
+static void test_connecttip_forged_proof_accepted_at_or_below_assume_valid_in_ibd()
 {
-    TEST(connecttip_forged_proof_accepted_below_enforcement);
+    TEST(connecttip_forged_proof_accepted_at_or_below_assume_valid_in_ibd);
     const uint64_t iters = 1000;
-    InstallConnectTipChainParams(iters, /*enforcement=*/1000, /*assumeValid=*/0);
 
     DFMP::CMiningIdentityKey mik;
     if (!mik.Generate()) { std::cout << "FAIL: MIK generate\n"; ++failed; return; }
+    InstallConnectTipChainParams(iters, /*enforcement=*/100, /*assumeValid=*/0);
     CBlock block = MakeVDFBlockWithSignedMIK(CTPrevHash(), kCTHeight, mik, iters);
     if (block.vtx.empty()) { std::cout << "FAIL: block build/sign\n"; ++failed; return; }
     block.vdfOutput.data[0] ^= 0x01;   // identical forgery to the two cases above
 
+    // Line ABOVE the block, IBD: skipped -> accepted on both paths.
+    InstallConnectTipChainParams(iters, 100, 0, 0, 0, /*vdfAssumeValidHeight=*/1000);
     bool flagged = true;
-    if (!RunConnectTip(block, kCTHeight, /*skipValidation=*/false, &flagged)) {
-        std::cout << "FAIL: forged block rejected BELOW enforcement -- the rejections "
-                     "above are NOT attributable to the LP-10 gate\n";
+    if (!RunConnectTip(block, kCTHeight, /*skipValidation=*/false, &flagged, nullptr, /*fIBD=*/true)) {
+        std::cout << "FAIL: forged block rejected at/below the assume-valid line in IBD -- "
+                     "the rejections above are NOT attributable to the VDF gate\n";
         ++failed; return;
     }
     CHECK(!flagged);
 
     flagged = true;
-    if (!RunConnectTip(block, kCTHeight, /*skipValidation=*/true, &flagged)) {
-        std::cout << "FAIL: forged block rejected BELOW enforcement on reorg path\n";
+    if (!RunConnectTip(block, kCTHeight, /*skipValidation=*/true, &flagged, nullptr, /*fIBD=*/true)) {
+        std::cout << "FAIL: forged block rejected at/below the assume-valid line in IBD on reorg path\n";
         ++failed; return;
     }
     CHECK(!flagged);
+
+    // SAME block, SAME IBD state, line moved BELOW the block: verified -> rejected.
+    InstallConnectTipChainParams(iters, 100, 0, 0, 0, /*vdfAssumeValidHeight=*/kCTHeight - 1);
+    flagged = false;
+    bool ok = RunConnectTip(block, kCTHeight, false, &flagged, nullptr, /*fIBD=*/true);
+    CHECK(!ok);
+    CHECK(flagged);
+    InstallConnectTipChainParams(iters, 100, 0);
     PASS();
 }
 
-// TODAY'S PRODUCTION STATE. With the shipped sentinel (999999999) nothing is
-// enforced on either path. This pins the deployed behaviour, so that the day
-// someone sets a real height, the diff to this test is the visible record of
-// what changed.
-static void test_connecttip_sentinel_accepts_forged_both_paths()
+// TODAY'S PRODUCTION STATE for the MIK-signature half. With the shipped
+// sentinel (vdfMIKSigEnforcementHeight = 999999999) a forged coinbase MIK
+// signature is not enforced on either path. This pins the deployed behaviour,
+// so that the day someone sets a real height, the diff to this test is the
+// visible record of what changed.
+//
+// RE-POINTED 2026-09-13 under D-DIL-2026-09-10-1 — formerly
+// `connecttip_sentinel_accepts_forged_both_paths` (1aba7857), which forged the
+// PROOF. What it proved: the shipped sentinel enforces nothing, "so that the
+// day someone sets a real height, the diff to this test is the visible
+// record". For the PROOF that day came: the ruling ships r8's always-verify
+// rule, and connecttip_shipped_defaults_enforce_proof_not_mik_signature below
+// is that visible record. The sentinel itself SURVIVES on the MIK-signature
+// gate (CON-24: "MIK signature verified by nothing in this release"), so the
+// purpose is re-pointed there: honest proof, forged MIK signature.
+static void test_connecttip_mik_sentinel_accepts_forged_mik_signature_both_paths()
 {
-    TEST(connecttip_sentinel_accepts_forged_both_paths);
+    TEST(connecttip_mik_sentinel_accepts_forged_mik_signature_both_paths);
     const uint64_t iters = 1000;
     InstallConnectTipChainParams(iters, /*enforcement=*/999999999, /*assumeValid=*/0);
 
@@ -861,18 +1072,21 @@ static void test_connecttip_sentinel_accepts_forged_both_paths()
     if (!mik.Generate()) { std::cout << "FAIL: MIK generate\n"; ++failed; return; }
     CBlock block = MakeVDFBlockWithSignedMIK(CTPrevHash(), kCTHeight, mik, iters);
     if (block.vtx.empty()) { std::cout << "FAIL: block build/sign\n"; ++failed; return; }
-    block.vdfOutput.data[0] ^= 0x01;
+    if (!ForgeMIKSignatureInPlace(block)) {
+        std::cout << "FAIL: could not locate the MIK signature to corrupt\n";
+        ++failed; return;
+    }
 
     bool flagged = true;
     if (!RunConnectTip(block, kCTHeight, false, &flagged)) {
-        std::cout << "FAIL: sentinel build rejected a forged block (normal path)\n";
+        std::cout << "FAIL: sentinel build rejected a forged MIK signature (normal path)\n";
         ++failed; return;
     }
     CHECK(!flagged);
 
     flagged = true;
     if (!RunConnectTip(block, kCTHeight, true, &flagged)) {
-        std::cout << "FAIL: sentinel build rejected a forged block (reorg path)\n";
+        std::cout << "FAIL: sentinel build rejected a forged MIK signature (reorg path)\n";
         ++failed; return;
     }
     CHECK(!flagged);
@@ -968,29 +1182,192 @@ static void test_connecttip_forged_mik_signature_rejected_both_paths()
     PASS();
 }
 
+// LP-4 ORDER, UNDER THE NULL-UTXO TEST FLAG.
+//
+// WHY: LP-4's merkle block in ConnectTip is the ONLY merkle guard when no UTXO
+// set is attached (ConnectBlockChecks sits inside `if (pUTXOSet != nullptr)`).
+// Its purpose is a merkle guard independent of the UTXO layer, and it belongs
+// ABOVE the ~44 ms VDF verify. Until 2026-09-13 it sat BELOW the VDF gate while
+// comments on both sides claimed the opposite, and nothing could see it: every
+// other ConnectTip case attaches a UTXO set, so ConnectBlockChecks' merkle
+// check (connect_checks.cpp:77) always ran first and masked the order.
+//
+// HOW IT DISCRIMINATES: both rejections return false and set
+// BLOCK_FAILED_VALID, so neither the return value nor the flag can say WHICH
+// check fired. The rejection reason is read from ConnectTip's std::cerr log.
+//   arm A (control): bad VDF proof, GOOD merkle -> VDF reason. Proves the VDF
+//                    gate is reachable under the flag and the capture works.
+//   arm B (control): bad merkle, GOOD VDF proof -> merkle reason.
+//   arm C (the pin): bad merkle AND bad VDF proof -> merkle reason, and the VDF
+//                    reason must NOT appear. Red if LP-4's compare is disabled
+//                    or if LP-4 is moved back below the VDF gate.
+// The merkle root is not an input to the VDF challenge or the MIK signature,
+// so flipping hashMerkleRoot leaves the VDF/MIK checks' own inputs untouched;
+// arm B is the measured check of that.
+struct ScopedCerrCapture {
+    std::ostringstream buf;
+    std::streambuf* saved;
+    ScopedCerrCapture() : saved(std::cerr.rdbuf(buf.rdbuf())) {}
+    ~ScopedCerrCapture() { std::cerr.rdbuf(saved); }
+};
+
+struct ScopedAllowNoUTXO {
+    bool saved;
+    ScopedAllowNoUTXO() : saved(CChainState::TestAllowConnectWithoutUTXOSet()) {
+        CChainState::SetTestAllowConnectWithoutUTXOSet(true);
+    }
+    ~ScopedAllowNoUTXO() { CChainState::SetTestAllowConnectWithoutUTXOSet(saved); }
+};
+
+// ConnectTip with NO UTXO set, under the test-only opt-in. Returns ConnectTip's
+// result and the captured std::cerr text.
+static bool RunConnectTipNoUTXO(const CBlock& block, int height, bool skipValidation,
+                                bool* outMarkedFailedValid, std::string& outLog)
+{
+    ScopedIBD ibd(false);
+    ScopedAllowNoUTXO allow;
+    CChainState chain;   // no SetUTXOSet: pUTXOSet stays null
+    CBlockIndex idx;
+    idx.nHeight  = height;
+    idx.nTime    = block.nTime;
+    idx.nBits    = block.nBits;
+    idx.nVersion = block.nVersion;
+    idx.phashBlock.data[0]  = 0xC0;
+    idx.phashBlock.data[1]  = static_cast<uint8_t>(height & 0xFF);
+    idx.phashBlock.data[31] = 0x00;
+
+    bool ok;
+    {
+        ScopedCerrCapture cap;
+        ok = chain.ConnectTip(&idx, block, skipValidation);
+        outLog = cap.buf.str();
+    }
+    if (outMarkedFailedValid != nullptr) {
+        *outMarkedFailedValid = (idx.nStatus & CBlockIndex::BLOCK_FAILED_VALID) != 0;
+    }
+    return ok;
+}
+
+static void test_connecttip_null_utxo_merkle_rejects_before_vdf()
+{
+    TEST(connecttip_null_utxo_merkle_rejects_before_vdf);
+    const uint64_t iters = 1000;
+    InstallConnectTipChainParams(iters, /*enforcement=*/100, /*assumeValid=*/0);
+
+    DFMP::CMiningIdentityKey mik;
+    if (!mik.Generate()) { std::cout << "FAIL: MIK generate\n"; ++failed; return; }
+    const CBlock honest = MakeVDFBlockWithSignedMIK(CTPrevHash(), kCTHeight, mik, iters);
+    if (honest.vtx.empty()) { std::cout << "FAIL: block build/sign\n"; ++failed; return; }
+
+    static const char* const kMerkleReason = "REJECTED: merkle root mismatch (CVE-2012-2459 defense)";
+    static const char* const kVDFReason    = "REJECTED: VDF proof verification failed";
+
+    CBlock badVDF = honest;
+    badVDF.vdfOutput.data[0] ^= 0x01;          // header field; merkle untouched
+    CBlock badMerkle = honest;
+    badMerkle.hashMerkleRoot.data[0] ^= 0x01;  // commitment only; vtx untouched
+    CBlock badBoth = badVDF;
+    badBoth.hashMerkleRoot.data[0] ^= 0x01;
+
+    // Every arm runs on both paths and reports its OWN failures, labelled, with
+    // no early return: a mutation's red must say WHICH arm went red, and one
+    // arm failing must not hide whether another would have.
+    int armFailures = 0;
+    auto expect = [&](bool cond, const char* arm, bool skip, const char* what) {
+        if (!cond) {
+            std::cout << "\n    FAIL [" << arm << ", skipValidation="
+                      << (skip ? "true" : "false") << "] (" << what << ")";
+            ++armFailures;
+        }
+    };
+    struct Arm {
+        const char* name;
+        const CBlock* block;
+        bool merkleMustWin;   // true: MERKLE reason present, VDF absent; false: the reverse
+    };
+    const Arm arms[] = {
+        {"arm A: bad VDF, good merkle (control)",  &badVDF,    false},
+        {"arm B: bad merkle, good VDF (control)",  &badMerkle, true},
+        {"arm C: bad merkle AND bad VDF (the pin)", &badBoth,  true},
+    };
+    for (bool skipValidation : {false, true}) {
+        for (const Arm& a : arms) {
+            std::string log;
+            bool flagged = false;
+            const bool ok = RunConnectTipNoUTXO(*a.block, kCTHeight, skipValidation, &flagged, log);
+            const bool hasMerkle = log.find(kMerkleReason) != std::string::npos;
+            const bool hasVDF    = log.find(kVDFReason)    != std::string::npos;
+            expect(!ok,     a.name, skipValidation, "!ok -- ConnectTip must reject");
+            expect(flagged, a.name, skipValidation, "flagged -- BLOCK_FAILED_VALID must be set");
+            if (a.merkleMustWin) {
+                expect(hasMerkle, a.name, skipValidation, "log carries the MERKLE rejection reason");
+                expect(!hasVDF,   a.name, skipValidation, "log does NOT carry the VDF rejection reason");
+            } else {
+                expect(hasVDF,     a.name, skipValidation, "log carries the VDF rejection reason");
+                expect(!hasMerkle, a.name, skipValidation, "log does NOT carry the MERKLE rejection reason");
+            }
+        }
+    }
+    if (armFailures > 0) {
+        std::cout << "\n";
+        ++failed;
+        return;
+    }
+    PASS();
+}
+
 // A non-VDF block (nVersion < VDF_VERSION) must not be subjected to the VDF
 // checks at all, however broken its VDF header fields are -- otherwise a chain
 // of legacy blocks would be rejected wholesale.
 //
 // ⚠️ WHAT THIS CASE DOES **NOT** DO, corrected after review: it does not pin
-// IsVDFBlock() as the entry condition, and cannot. The gate is duplicated at
-// THREE sites -- the caller (chain.cpp:1834) and both callees
-// (vdf_validation.cpp:224 and :258, each `if (!block.IsVDFBlock()) return
-// true;`). Widening the caller gate to `if (true)` leaves this case GREEN,
-// because the callees still exempt the block. The exemption is defended in
-// depth and this case asserts the OUTCOME of all three together, not any one
-// of them. Do not cite it as mutation coverage of the caller's gate.
+// IsVDFBlock() as the entry condition of any single gate. ConnectTip has NO
+// caller-side gate: it calls ConnectPathCheckVDF and ConnectPathCheckVDFMIKSig
+// unconditionally (re-measured 2026-09-13; the earlier chain.cpp:1834 citation
+// is stale). The exemption lives in the two callees, each
+// `if (!block.IsVDFBlock()) return ConnectGateVerdict::PASS;` --
+// vdf_validation.cpp:217 (proof) and :292 (MIK signature). This case asserts the
+// OUTCOME of both together. Which of the two, removed alone, turns it red is
+// NOT measured; do not cite it as mutation coverage of either gate.
 //
-// dfmpActivationHeight is moved out of range for this case ONLY: DilV ships it
-// at 0, and CheckProofOfWorkDFMP's early return for VDF blocks no longer
-// applies once nVersion drops below VDF_VERSION, so it would otherwise reject
-// this block for a reason that has nothing to do with the gate under test.
+// FIXTURE: DIL MAINNET params, not DilV. Changed 2026-09-13. The earlier setup
+// ran under DilV with vdfExclusiveHeight moved to 1000000, a configuration no
+// network ships. Nothing else reads vdfExclusiveHeight in a way this path sees
+// (pow.cpp IsBlockVersionValidAtHeight, and chainparams.h's VDF-only helper,
+// which IsDilV() short-circuits), so that override only switched DilV's version
+// rule off. Mainnet is the real population for this exemption: every DIL
+// mainnet block is non-VDF (vdfExclusiveHeight 999999999 there) and reaches
+// ConnectPathCheckVDF. The whole params object is swapped and RESTORED on scope
+// exit, because every later case edits named fields of the shared object in
+// place and would otherwise inherit Mainnet.
+//
+// Still overridden, stated: vdfIterations = 1000 (so if the exemption were
+// removed, the verify would fail on the corrupted output, not on an iteration
+// mismatch) and dfmpActivationHeight moved out of range. Mainnet ships that at
+// 0, and CheckProofOfWorkDFMP has no VDF early return for a legacy block, so
+// it would reject this fixture's block for a reason unrelated to the exemption
+// under test. vdfExclusiveHeight is Mainnet's own shipped value.
 static void test_connecttip_non_vdf_block_not_subject_to_vdf_checks()
 {
     TEST(connecttip_non_vdf_block_not_subject_to_vdf_checks);
     const uint64_t iters = 1000;
+    if (!Dilithion::g_chainParams) {
+        Dilithion::g_chainParams = new Dilithion::ChainParams(Dilithion::ChainParams::DilV());
+    }
+    struct RestoreParams {
+        const Dilithion::ChainParams saved;
+        RestoreParams() : saved(*Dilithion::g_chainParams) {}
+        ~RestoreParams() { *Dilithion::g_chainParams = saved; }
+    } restoreParams;
+    const Dilithion::ChainParams mainnet = Dilithion::ChainParams::Mainnet();
+    *Dilithion::g_chainParams = mainnet;
     InstallConnectTipChainParams(iters, /*enforcement=*/100, /*assumeValid=*/0,
-                                 /*dfmpActivationHeight=*/1000000);
+                                 /*dfmpActivationHeight=*/1000000,
+                                 /*vdfExclusiveHeight=*/mainnet.vdfExclusiveHeight);
+    // Pin the fixture, so a changed default fails here instead of re-meaning the case.
+    CHECK(!Dilithion::g_chainParams->IsDilV());
+    CHECK(Dilithion::g_chainParams->genesisNBits == 0x1e01fffeu);
+    CHECK(Dilithion::g_chainParams->vdfExclusiveHeight > kCTHeight);
 
     DFMP::CMiningIdentityKey mik;
     if (!mik.Generate()) { std::cout << "FAIL: MIK generate\n"; ++failed; return; }
@@ -1011,18 +1388,37 @@ static void test_connecttip_non_vdf_block_not_subject_to_vdf_checks()
 
 // ⛔ MEDIUM-3 (red-team, folded): THE ACTIVATION BOUNDARY ITSELF.
 //
-// The gate is `if (height < enforcementHeight) return true;` -- vdf_validation.cpp:218
-// for the proof and :252 for the MIK signature. Every other case in this file
-// sits STRICTLY above or STRICTLY below the enforcement height, so the exact
-// fork edge was untested on both checkers: flipping `<` to `<=` is a ONE-BLOCK
+// AS WRITTEN (d68614fd), for LP-10's gates: each checker's gate was
+// `if (height < enforcementHeight) return true;`, and every other case sat
+// STRICTLY above or STRICTLY below the enforcement height, so the exact fork
+// edge was untested on both checkers: flipping `<` to `<=` is a ONE-BLOCK
 // consensus split between upgraded and non-upgraded nodes, and it left this
-// entire suite green.
+// entire suite green. LP-10's proof enforcement height was then a planned hard
+// fork with no height chosen, and an off-by-one at an activation edge is
+// exactly the class of defect that cannot be found once it is live. Each half
+// uses ONE block with only the gating height moved across it, so the verdicts
+// differ in nothing but the comparison under test.
 //
-// vdfProofEnforcementHeight is a scheduled hard fork whose number is still
-// unpinned. An off-by-one at the activation edge is exactly the class of defect
-// that cannot be found once it is live. ONE block is used for both halves, with
-// only the enforcement height moved across it, so the two verdicts differ in
-// nothing but the comparison under test.
+// THE GATES NOW (re-measured 2026-09-13). The proof gate is no longer an
+// enforcement height: it is r8's assume-valid skip,
+// `vdfAssumeValidHeight > 0 && nHeight <= vdfAssumeValidHeight &&
+// fInitialBlockDownload` (connect_checks.cpp:464-466). The MIK-signature gate is
+// `nHeight < vdfMIKSigEnforcementHeight` (vdf_validation.cpp:309): present, but
+// OFF (999999999 on every network) pending a history replay.
+//
+// RE-POINTED 2026-09-13 under D-DIL-2026-09-10-1 (PROOF half only). What it
+// proved (d68614fd): "flipping `<` to `<=` is a one-block consensus split ...
+// ONE block at height == enforcement-1 (must connect) and height ==
+// enforcement (must not), for both checkers, on both paths." The purpose
+// SURVIVES — an off-by-one at the grandfather line is the same fork-edge
+// defect — but the proof checker's comparison is no longer LP-10's
+// `height < vdfProofEnforcementHeight`: it is r8's
+// `nHeight <= vdfAssumeValidHeight && fInitialBlockDownload`
+// (connect_checks.cpp ConnectPathMaySkipVDFVerify). So the proof half now pins
+// THAT edge, through ConnectTip, in IBD: line == height -> skipped (accepted);
+// line == height-1 -> verified (rejected, both paths); and line == height
+// post-IBD -> verified (the IBD conjunct). The MIK half is unchanged: its gate
+// is still `nHeight < vdfMIKSigEnforcementHeight` (vdf_validation.cpp).
 static void test_connecttip_enforcement_boundary_is_exact()
 {
     TEST(connecttip_enforcement_boundary_is_exact);
@@ -1030,27 +1426,28 @@ static void test_connecttip_enforcement_boundary_is_exact()
 
     DFMP::CMiningIdentityKey mik;
     if (!mik.Generate()) { std::cout << "FAIL: MIK generate\n"; ++failed; return; }
+    InstallConnectTipChainParams(iters, /*enforcement=*/100, /*assumeValid=*/0);
     CBlock forged = MakeVDFBlockWithSignedMIK(CTPrevHash(), kCTHeight, mik, iters);
     if (forged.vtx.empty()) { std::cout << "FAIL: block build/sign\n"; ++failed; return; }
     forged.vdfOutput.data[0] ^= 0x01;
 
-    // height == enforcement - 1  ->  strictly below  ->  GRANDFATHERED.
-    InstallConnectTipChainParams(iters, /*enforcement=*/kCTHeight + 1, /*assumeValid=*/0);
+    // height == vdfAssumeValidHeight, IBD  ->  ON the line  ->  GRANDFATHERED.
+    InstallConnectTipChainParams(iters, 100, 0, 0, 0, /*vdfAssumeValidHeight=*/kCTHeight);
     bool flagged = true;
-    if (!RunConnectTip(forged, kCTHeight, false, &flagged)) {
-        std::cout << "FAIL: rejected at height == enforcement-1; the gate is too eager "
-                     "by one block (`<` may have become `<=`)\n";
+    if (!RunConnectTip(forged, kCTHeight, false, &flagged, nullptr, /*fIBD=*/true)) {
+        std::cout << "FAIL: rejected at height == vdfAssumeValidHeight in IBD; the line is "
+                     "no longer inclusive (`<=` may have become `<`)\n";
         ++failed; return;
     }
     CHECK(!flagged);
 
-    // height == enforcement  ->  the FIRST enforced block  ->  REJECTED.
-    InstallConnectTipChainParams(iters, /*enforcement=*/kCTHeight, /*assumeValid=*/0);
+    // height == vdfAssumeValidHeight + 1, IBD  ->  the FIRST verified block  ->  REJECTED.
+    InstallConnectTipChainParams(iters, 100, 0, 0, 0, /*vdfAssumeValidHeight=*/kCTHeight - 1);
     flagged = false;
-    bool ok = RunConnectTip(forged, kCTHeight, false, &flagged);
+    bool ok = RunConnectTip(forged, kCTHeight, false, &flagged, nullptr, /*fIBD=*/true);
     if (ok) {
-        std::cout << "FAIL: accepted at height == enforcement; the fork's FIRST block is "
-                     "unenforced (`<` may have become `<=`)\n";
+        std::cout << "FAIL: accepted at height == vdfAssumeValidHeight+1 in IBD; the first "
+                     "block above the line is unverified (the skip window extends one block too far)\n";
         ++failed; return;
     }
     CHECK(!ok);
@@ -1058,12 +1455,23 @@ static void test_connecttip_enforcement_boundary_is_exact()
 
     // Same boundary, same block, on the reorg path.
     flagged = false;
-    ok = RunConnectTip(forged, kCTHeight, true, &flagged);
+    ok = RunConnectTip(forged, kCTHeight, true, &flagged, nullptr, /*fIBD=*/true);
     CHECK(!ok);
     CHECK(flagged);
 
-    // And the MIK-signature checker has its own copy of the same comparison
-    // (vdf_validation.cpp:252), so it needs its own boundary case.
+    // ON the line but POST-IBD -> verified -> REJECTED (the third conjunct).
+    InstallConnectTipChainParams(iters, 100, 0, 0, 0, /*vdfAssumeValidHeight=*/kCTHeight);
+    flagged = false;
+    ok = RunConnectTip(forged, kCTHeight, false, &flagged, nullptr, /*fIBD=*/false);
+    if (ok) {
+        std::cout << "FAIL: forged block ON the line accepted POST-IBD; the IBD conjunct is gone\n";
+        ++failed; return;
+    }
+    CHECK(flagged);
+
+    // And the MIK-signature checker has its own, different comparison
+    // (`nHeight < vdfMIKSigEnforcementHeight`, vdf_validation.cpp:309), so it
+    // needs its own boundary case.
     CBlock mikForged = MakeVDFBlockWithSignedMIK(CTPrevHash(), kCTHeight, mik, iters);
     if (mikForged.vtx.empty()) { std::cout << "FAIL: block build/sign\n"; ++failed; return; }
     if (!ForgeMIKSignatureInPlace(mikForged)) {
@@ -1092,14 +1500,18 @@ static void test_connecttip_enforcement_boundary_is_exact()
 }
 
 // ⛔ MEDIUM-2 (red-team, folded): "Runs BEFORE ApplyBlock so a forged block
-// never mutates the UTXO set" -- chain.cpp:1832-1833.
+// never mutates the UTXO set" -- quoted from LP-10's ConnectTip comment (the
+// chain.cpp:1832-1833 citation is stale).
 //
 // That ordering IS the security content of where LP-10 sits. Rejecting late
 // still returns false, but a forged block would already have hit the UTXO set.
-// Every other case here runs with pUTXOSet == nullptr, so ApplyBlock is a
-// no-op and the ordering is invisible: moving the whole LP-10 block BELOW
-// ApplyBlock leaves them all green, because order is not observable through a
-// return value.
+// AS WRITTEN, every other case here ran with pUTXOSet == nullptr, so ApplyBlock
+// was a no-op and the ordering was invisible through a return value. That is
+// no longer so: since the 2026-09-13 reconciliation (4781cb04) RunConnectTip
+// attaches a real temp CUTXOSet to every case, and the only UTXO-less case is
+// connecttip_null_utxo_merkle_rejects_before_vdf. This case is still the one
+// that asserts on the UTXO set itself, which is what makes ApplyBlock ordering
+// observable.
 //
 // This case gives the harness a REAL CUTXOSet on a temp directory so the
 // ordering becomes observable. The honest half is not decoration -- it is what
@@ -1229,16 +1641,18 @@ static void test_connecttip_forged_block_never_reaches_the_utxo_set()
 // behaviour that follows from it, so that the enforcement state of the chain
 // is something a test asserts rather than a constant nobody reads.
 //
-// ⚠️ IT IS ONE-DIRECTIONAL, corrected after review. It goes RED when
-// enforcement APPEARS. It does NOT catch the fail-open direction named above:
-// if the sentinel wins the merge and cb38afa7's always-on verification is
-// dropped, the resulting state is identical to today and this case stays
-// GREEN -- as does the whole suite, which is written to main's gate. Do not
-// treat this as a safety net for the merge itself. **The fail-open direction
-// is covered by human review at merge time and by nothing else in this file.**
-// Catching it mechanically needs the assertion run against the MERGED tree,
-// where "a forged DilV v4 block must not connect at shipped defaults" is the
-// property, and that is the inverse of what is asserted below.
+// ⚠️ AS WRITTEN (f39522c0) IT WAS ONE-DIRECTIONAL -- SUPERSEDED. The RE-POINTED
+// case below now also asserts the fail-open direction: a forged DilV v4 proof
+// must not connect at shipped defaults, post-IBD, on both paths. The original
+// note follows in the past tense, kept because it is why the re-point was
+// needed. It went RED when enforcement APPEARED. It did NOT catch the
+// fail-open direction named above: had the sentinel won the merge and
+// cb38afa7's always-on verification been dropped, the resulting state would
+// have been identical to the pre-merge one, and this case would have stayed
+// GREEN -- as would the whole suite, which was written to main's gate. **The
+// fail-open direction was covered by human review at merge time and by nothing
+// else in this file.** Catching it mechanically needed the assertion run
+// against the MERGED tree, and that is what the re-pointed case asserts.
 //
 // ⚠️ IF THIS TEST GOES RED: you have changed DilV consensus enforcement. That
 // may be exactly right — activating it is a planned hard fork — but it must be
@@ -1258,59 +1672,129 @@ static void InstallShippedDilVChainParams()
     *Dilithion::g_chainParams = shipped;
 }
 
-static void test_connecttip_shipped_defaults_are_not_enforcing()
+// ===========================================================================
+// RE-POINTED 2026-09-13 — THE MERGE THIS GUARD WAS WRITTEN FOR HAS HAPPENED.
+//
+// Formerly `connecttip_shipped_defaults_are_not_enforcing` (f39522c0). What it
+// proved: "It pins the shipped sentinel on all four networks AND the runtime
+// behaviour that follows from it ... so the enforcement state of the chain
+// becomes something a test asserts rather than a constant nobody reads." Its
+// own instruction for going red: a change in DilV enforcement "must be a
+// STATED decision in your PR, not a side-effect of a merge".
+//
+// It went red in the reconciliation, and the change IS a stated decision:
+// D-DIL-2026-09-10-1 ships r8's rule (DilV vdfAssumeValidHeight = 218800,
+// checkpoint-anchored; post-IBD every VDF block verifies at every height) and
+// removes LP-10's enforcement-height gate. So the PURPOSE survives and is
+// re-pointed at the ruled state. This also closes the hole the note above
+// admitted ("the fail-open direction is covered by human review at merge time
+// and by nothing else in this file"): the assertion now IS "a forged DilV v4
+// block must not connect at shipped defaults", run against the merged tree,
+// so it goes red if proof enforcement silently disappears — and still goes red
+// if MIK-signature enforcement silently appears.
+//
+// DROPPED FROM (1), deliberately: the four `vdfProofEnforcementHeight ==
+// 999999999` checks. That field has since been REMOVED from ChainParams (see
+// `git log -S vdfProofEnforcementHeight`). Formerly it was read by NO consensus
+// code (grep src/, 2026-09-13: chainparams.* and one tool comment only), so
+// asserting its value pinned nothing — a control that could only pass. Replaced
+// by the constants the shipped gates actually read. With the field gone, a
+// branch still carrying LP-10's readers fails to compile instead of merging.
+// ===========================================================================
+static void test_connecttip_shipped_defaults_enforce_proof_not_mik_signature()
 {
-    TEST(connecttip_shipped_defaults_are_not_enforcing);
+    TEST(connecttip_shipped_defaults_enforce_proof_not_mik_signature);
     const int kSentinel = 999999999;
 
-    // (1) The constant itself, on all four networks.
-    if (Dilithion::ChainParams::Mainnet().vdfProofEnforcementHeight != kSentinel) {
-        std::cout << "FAIL: Mainnet vdfProofEnforcementHeight is no longer the sentinel\n";
+    // (1) The constants the shipped gates read.
+    const Dilithion::ChainParams dilv = Dilithion::ChainParams::DilV();
+    if (dilv.vdfAssumeValidHeight != 218800) {
+        std::cout << "FAIL: DilV vdfAssumeValidHeight is no longer 218800 -- the proof "
+                     "grandfather line has MOVED (D-DIL-2026-09-10-1)\n";
         ++failed; return;
     }
-    if (Dilithion::ChainParams::Testnet().vdfProofEnforcementHeight != kSentinel) {
-        std::cout << "FAIL: Testnet vdfProofEnforcementHeight is no longer the sentinel\n";
+    if (!dilv.HasCheckpointAtHeight(dilv.vdfAssumeValidHeight)) {
+        std::cout << "FAIL: DilV vdfAssumeValidHeight is not checkpoint-anchored\n";
         ++failed; return;
     }
-    if (Dilithion::ChainParams::DilV().vdfProofEnforcementHeight != kSentinel) {
-        std::cout << "FAIL: DilV vdfProofEnforcementHeight is no longer the sentinel -- "
-                     "DilV VDF enforcement state has CHANGED, see the merge-guard note\n";
-        ++failed; return;
-    }
-    if (Dilithion::ChainParams::Regtest().vdfProofEnforcementHeight != kSentinel) {
-        std::cout << "FAIL: Regtest vdfProofEnforcementHeight is no longer the sentinel\n";
+    if (Dilithion::ChainParams::Mainnet().vdfMIKSigEnforcementHeight != kSentinel ||
+        Dilithion::ChainParams::Testnet().vdfMIKSigEnforcementHeight != kSentinel ||
+        dilv.vdfMIKSigEnforcementHeight != kSentinel ||
+        Dilithion::ChainParams::Regtest().vdfMIKSigEnforcementHeight != kSentinel) {
+        std::cout << "FAIL: a network's vdfMIKSigEnforcementHeight is no longer the sentinel -- "
+                     "VDF MIK-signature enforcement state has CHANGED (CON-24)\n";
         ++failed; return;
     }
 
-    // (2) The behaviour that follows from it, through the real ConnectTip, at
-    //     SHIPPED DilV parameters with nothing overridden. A forged proof is
-    //     accepted on both paths today. This half is what catches an
-    //     always-on implementation arriving via merge while the sentinel stays
-    //     in place — the constant would still read 999999999, but the block
-    //     would no longer connect.
+    // (2) The behaviour, through the real ConnectTip, at SHIPPED DilV
+    //     parameters. TWO overrides, stated: vdfIterations = 1000, the count the
+    //     fixture's proofs are computed at. Without it an honest block would
+    //     fail too and every rejection below would be vacuous — which is why
+    //     the honest positive control comes first. And vdfWindowCapLookback = 0
+    //     (D-DIL-2026-09-24-4): this harness's index has a synthetic hash and no
+    //     parent chain, which the chain-derived window rule refuses
+    //     (STATE_UNAVAILABLE) before the proof and MIK-signature gates pinned
+    //     here; the tracker checks it replaced never ran in this harness (no
+    //     tracker installed), so lookback 0 keeps the coverage identical. The
+    //     window rules at shipped params are pinned in vdf_window_rules_tests.
     InstallShippedDilVChainParams();
+    Dilithion::g_chainParams->vdfIterations = 1000;
+    Dilithion::g_chainParams->vdfWindowCapLookback = 0;
 
     DFMP::CMiningIdentityKey mik;
     if (!mik.Generate()) { std::cout << "FAIL: MIK generate\n"; ++failed; return; }
-    // iterations here only govern how this test builds its own proof; the
-    // checker never reads them, because at the sentinel it returns before
-    // verifying anything.
-    CBlock block = MakeVDFBlockWithSignedMIK(CTPrevHash(), kCTHeight, mik, 1000);
-    if (block.vtx.empty()) { std::cout << "FAIL: block build/sign\n"; ++failed; return; }
-    block.vdfOutput.data[0] ^= 0x01;
+    CBlock honest = MakeVDFBlockWithSignedMIK(CTPrevHash(), kCTHeight, mik, 1000);
+    if (honest.vtx.empty()) { std::cout << "FAIL: block build/sign\n"; ++failed; return; }
 
     bool flagged = true;
-    if (!RunConnectTip(block, kCTHeight, false, &flagged)) {
-        std::cout << "FAIL: a forged VDF block was REJECTED at shipped DilV defaults -- "
-                     "DilV IS now enforcing. See the merge-guard note above this test.\n";
+    if (!RunConnectTip(honest, kCTHeight, false, &flagged)) {
+        std::cout << "FAIL: honest block rejected at shipped DilV defaults -- control broken\n";
         ++failed; return;
     }
     CHECK(!flagged);
 
+    // Forged PROOF, post-IBD: enforced on both paths.
+    CBlock forgedProof = honest;
+    forgedProof.vdfOutput.data[0] ^= 0x01;
+    flagged = false;
+    if (RunConnectTip(forgedProof, kCTHeight, false, &flagged)) {
+        std::cout << "FAIL: a forged VDF proof CONNECTED at shipped DilV defaults (post-IBD) -- "
+                     "proof enforcement has DISAPPEARED. See the note above this test.\n";
+        ++failed; return;
+    }
+    CHECK(flagged);
+    flagged = false;
+    if (RunConnectTip(forgedProof, kCTHeight, true, &flagged)) {
+        std::cout << "FAIL: a forged VDF proof CONNECTED at shipped DilV defaults on the reorg path\n";
+        ++failed; return;
+    }
+    CHECK(flagged);
+
+    // Forged PROOF at 200 (<= 218800) IN IBD: grandfathered, as ruled.
     flagged = true;
-    if (!RunConnectTip(block, kCTHeight, true, &flagged)) {
-        std::cout << "FAIL: a forged VDF block was REJECTED at shipped DilV defaults "
-                     "on the reorg path -- DilV IS now enforcing.\n";
+    if (!RunConnectTip(forgedProof, kCTHeight, false, &flagged, nullptr, /*fIBD=*/true)) {
+        std::cout << "FAIL: buried-history forged proof rejected in IBD at shipped defaults -- "
+                     "the 218800 grandfather window is gone (fresh-sync halt at 53,870)\n";
+        ++failed; return;
+    }
+    CHECK(!flagged);
+
+    // Forged MIK SIGNATURE (honest proof): NOT enforced on either path.
+    CBlock forgedMIK = honest;
+    if (!ForgeMIKSignatureInPlace(forgedMIK)) {
+        std::cout << "FAIL: could not locate the MIK signature to corrupt\n";
+        ++failed; return;
+    }
+    flagged = true;
+    if (!RunConnectTip(forgedMIK, kCTHeight, false, &flagged)) {
+        std::cout << "FAIL: a forged MIK signature was REJECTED at shipped DilV defaults -- "
+                     "MIK-signature enforcement has APPEARED (CON-24)\n";
+        ++failed; return;
+    }
+    CHECK(!flagged);
+    flagged = true;
+    if (!RunConnectTip(forgedMIK, kCTHeight, true, &flagged)) {
+        std::cout << "FAIL: a forged MIK signature was REJECTED at shipped DilV defaults on the reorg path\n";
         ++failed; return;
     }
     CHECK(!flagged);
@@ -1338,8 +1822,14 @@ static void test_connecttip_shipped_defaults_are_not_enforcing()
 // 3. LOCK DISCIPLINE. ConnectTip takes no lock of its own and relies on
 //    callers holding cs_main. Single-threaded here by construction, so a
 //    lock-ordering regression on that path cannot be seen.
-// 4. THE FAIL-OPEN MERGE DIRECTION. See the merge-guard note above: this
-//    suite trips when enforcement APPEARS, not when it silently disappears.
+// 4. THE FAIL-OPEN MERGE DIRECTION. CLOSED 2026-09-13 for the PROOF: the
+//    re-pointed merge guard asserts a forged proof does NOT connect at shipped
+//    DilV defaults post-IBD, so silent disappearance now goes red. For the MIK
+//    signature the guard still trips only when enforcement APPEARS (there is
+//    none to disappear: CON-24).
+// 6. THE IBD FLAG. The IBD cases install a fixed-answer ISyncCoordinator; they
+//    say nothing about whether the production coordinator reports IBD
+//    correctly, which is what the 218800 window's safety rests on.
 // 5. REAL BLOCKS. Every block here is synthetic and coinbase-only, built at
 //    1000 VDF iterations. Nothing here says whether blocks being mined on
 //    DilV today would pass enforcement -- that needs a history replay over
@@ -1369,8 +1859,8 @@ int main()
     // LP-10 connect-path wiring tests (proof + MIK signature, activation-gated)
     test_lp10_honest_block_accepted_above_activation();
     test_lp10_forged_proof_rejected_above_activation();
-    test_lp10_forged_proof_accepted_below_activation();
-    test_lp10_disabled_sentinel_accepts_forged();
+    test_lp10_forged_proof_grandfathered_at_or_below_assume_valid_in_ibd();
+    test_lp10_shipped_dilv_proof_boundary_is_218800();
     test_lp10_honest_mik_signature_accepted_above_activation();
     test_lp10_forged_mik_signature_rejected_above_accepted_below();
 
@@ -1379,14 +1869,15 @@ int main()
     test_connecttip_honest_vdf_block_accepted_both_paths();
     test_connecttip_forged_proof_rejected_normal_path();
     test_connecttip_forged_proof_rejected_on_reorg_path();
-    test_connecttip_forged_proof_accepted_below_enforcement();
-    test_connecttip_sentinel_accepts_forged_both_paths();
+    test_connecttip_forged_proof_accepted_at_or_below_assume_valid_in_ibd();
+    test_connecttip_mik_sentinel_accepts_forged_mik_signature_both_paths();
     test_connecttip_forged_proof_rejected_despite_assume_valid();
     test_connecttip_forged_mik_signature_rejected_both_paths();
+    test_connecttip_null_utxo_merkle_rejects_before_vdf();
     test_connecttip_non_vdf_block_not_subject_to_vdf_checks();
     test_connecttip_enforcement_boundary_is_exact();
     test_connecttip_forged_block_never_reaches_the_utxo_set();
-    test_connecttip_shipped_defaults_are_not_enforcing();
+    test_connecttip_shipped_defaults_enforce_proof_not_mik_signature();
 
     vdf::shutdown();
 

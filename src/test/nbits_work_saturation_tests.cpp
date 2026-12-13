@@ -12,20 +12,15 @@
 // tier, against production code, with no test-only hooks.
 //
 // ---------------------------------------------------------------------------
-// THE DEFECT, measured before the fix (probe P4, COORD shell reader 2026-09-10)
+// THE RULE
 // ---------------------------------------------------------------------------
 // ComputeChainWork SATURATES to 0xFF..FF when the MANTISSA is zero
 // (chain_work.h). A zero mantissa is NOT a zero word — 0x1e000000 has a
-// non-zero nBits — so the `nBits == 0` guard that stood at
-// CHeadersManager::ValidateHeader and ::QuickValidateHeader did not catch it.
-// VDF headers skip CheckProofOfWork entirely, so nothing else constrained nBits
-// on that path, and a single fabricated sibling OVERTOOK an honest sibling as
-// best header with newWork = 0xffff...
-//
-// Block-level consensus still refuses to connect such a block, so the impact
-// was best-header DoS rather than a consensus split. It was live and
-// peer-triggerable, which is why it was fixed separately from the dormant
-// header-sync work rather than folded into it.
+// non-zero nBits — so an `nBits == 0` check alone does not cover it. VDF
+// headers skip CheckProofOfWork, so CHeadersManager::ValidateHeader and
+// ::QuickValidateHeader must constrain nBits themselves, and chain-work
+// accounting must never see a saturated value from a header. Block-level
+// consensus is a separate, additional backstop.
 //
 // ---------------------------------------------------------------------------
 // WHAT EACH ARM PROVES, and why the honest arms are not padding
@@ -45,6 +40,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <sstream>
+#include <string>
 #include <vector>
 
 namespace {
@@ -94,20 +91,29 @@ void test_zero_mantissa_saturates_and_is_rejected()
 }
 
 // ---------------------------------------------------------------------------
-// Arm 2 — THE DISCRIMINATING ARM. Real difficulty values must be ACCEPTED.
-// This is what distinguishes the fix from "reject everything".
+// Arm 2 — THE DISCRIMINATING ARM. Non-zero-mantissa ENCODINGS must be ACCEPTED by the
+// predicate and must not saturate. This is what distinguishes the fix from "reject
+// everything". These are encodings, NOT a list of honest difficulties — see per vector.
 // ---------------------------------------------------------------------------
-void test_honest_nbits_still_accepted()
+void test_nonzero_mantissa_encodings_do_not_saturate()
 {
-    std::cout << "  test_honest_nbits_still_accepted..." << std::flush;
+    std::cout << "  test_nonzero_mantissa_encodings_do_not_saturate..." << std::flush;
     using namespace dilithion::consensus;
 
-    // DilV's constant difficulty (it has never retargeted), DIL's genesis value,
-    // Bitcoin's classic minimum, and regtest.
-    const uint32_t honest[] = {0x1d00ffffu, 0x1e01fffeu, 0x1c00ffffu, 0x207fffffu};
-    for (uint32_t nb : honest) {
-        Check("honest nBits accepted by NBitsUsableForWork", NBitsUsableForWork(nb));
-        Check("honest nBits does NOT saturate", !IsSaturated(ComputeChainWork(nb)));
+    // Encodings that must not saturate. Every vector is kept: this arm pins
+    // NBitsUsableForWork / ComputeChainWork arithmetic, not reachability.
+    //   0x1d00ffff  PRODUCIBLE on testnet, regtest and DilV (genesisNBits there; DilV and
+    //               regtest VDF headers must carry exactly it) — and the clamp floor
+    //               MIN_DIFFICULTY_BITS on DIL.
+    //   0x1e01fffe  PRODUCIBLE on DIL MAINNET ONLY (mainnet genesisNBits).
+    //   0x1c00ffff  NOT PRODUCIBLE: harder than MIN_DIFFICULTY_BITS 0x1d00ffff, and every
+    //               retarget clamp raises it to the floor (consensus/pow.cpp).
+    //   0x207fffff  NOT PRODUCIBLE: easier than MAX_DIFFICULTY_BITS 0x1f0fffff (pow.h),
+    //               and every retarget clamp lowers it to that cap.
+    const uint32_t mustNotSaturate[] = {0x1d00ffffu, 0x1e01fffeu, 0x1c00ffffu, 0x207fffffu};
+    for (uint32_t nb : mustNotSaturate) {
+        Check("non-zero-mantissa encoding accepted by NBitsUsableForWork", NBitsUsableForWork(nb));
+        Check("non-zero-mantissa encoding does NOT saturate", !IsSaturated(ComputeChainWork(nb)));
     }
 
     // And the live chainparams values, so the arm tracks the chain rather than a
@@ -148,7 +154,7 @@ void test_mantissa_one_is_accepted_zero_is_not()
 
 // ---------------------------------------------------------------------------
 // ⛔ ARM 4 — THE PRODUCTION PATH. Every arm above calls the predicates DIRECTLY,
-// and an external panel found all three of them insufficient for the same reason,
+// and review found all three of them insufficient for the same reason,
 // independently: *"removing both production validator changes while retaining the
 // helper would leave these tests passing."* That is true, and it was the defect
 // this whole change exists to fix, one level up — #196 guarded a predicate on a
@@ -171,7 +177,7 @@ void test_mantissa_one_is_accepted_zero_is_not()
 
 // A threshold BETWEEN an honest header's work and the inflation class's work, so
 // the bound is live without rejecting honest values:
-//   honest 0x1d00ffff -> top set byte 9   (~2^76)
+//   honest 0x1d00ffff -> top set byte 9   (~2^72; exactly 0x1000100010001000000)
 //   inflation         -> top set byte 31  (~2^248)
 // 2^200 sits between them. Chosen by measurement, not by taste, and both sides are
 // asserted below so a wrong choice cannot pass quietly.
@@ -239,35 +245,55 @@ void test_production_validators_reject_both_classes()
               !mgr.QuickValidateHeader(HeaderWithNBits(nBits), nullptr));
     }
 
-    // ---- ⛔ ValidateHeader: ITS GUARDS SIT BELOW TWO EARLY RETURNS -----------
-    // MEASURED, and this arm is how it was found. ValidateHeader returns TRUE at
-    // `if (pprev == nullptr)` and again at `if (parent not in mapHeaders)`, BOTH of
-    // which precede its nBits guards. So for a header with no known parent it checks
-    // neither the saturation class nor the inflation class.
+    // ---- ⛔ ValidateHeader: GUARD ORDERING PIN -------------------------------
+    // ValidateHeader's nBits guards sit below its two early returns (no known
+    // parent). This arm pins the current ordering on chains without the
+    // fixed-nBits rule. It does not establish that an unknown-parent header
+    // reaches CalculateChainWork in production, or that work is accumulated
+    // for it; that reachability is untraced.
     //
-    // ⛔ THIS PIN ASSERTS MEASURED CURRENT BEHAVIOUR, NOT DESIRED BEHAVIOUR.
-    // Read it as a description, never as an endorsement. Three things must stay
-    // attached to it or it becomes the wrong kind of documentation:
+    // ⛔ THIS PIN ASSERTS CURRENT BEHAVIOUR, NOT DESIRED BEHAVIOUR.
+    // Two things must stay attached to it:
     //
     //   1. It is a PIN, not a fix. Moving the guards above those early returns
     //      changes WHICH HEADERS ARE ACCEPTED on a live path, so it is a behaviour
-    //      change that needs its own contract and its own review. It is deliberately
-    //      not done inside this change.
-    //   2. ⛔ REACHABILITY IS NOT TRACED. Whether an unknown-parent header reaches
-    //      CalculateChainWork in production is UNKNOWN. "the guard is skipped" is NOT
-    //      the same claim as "work is accumulated for it", and nobody has measured
-    //      the second. Do not upgrade this to an exploitable path without doing so.
-    //   3. The two validators DISAGREE about when nBits is checked at all —
+    //      change that needs its own contract and its own review.
+    //   2. The two validators DISAGREE about when nBits is checked at all —
     //      QuickValidateHeader unconditionally, ValidateHeader only after the parent
     //      resolves. Two paths, one predicate, different reachability. That asymmetry
     //      is the shape to recognise, not this one instance of it.
     //
     // If this assertion ever FAILS, the behaviour changed and that is good news — but
     // update the row and the reasoning rather than deleting the arm.
-    Check("PROD/Validate: MEASURED LIMITATION — a poison header with an UNKNOWN "
-          "parent is accepted, because both nBits guards sit below the "
-          "pprev/parent early returns",
-          mgr.ValidateHeader(HeaderWithNBits(0x1e000000u), nullptr));
+    //
+    // UPDATED IN PLACE (v4.5.3 parity port): the behaviour changed on the fixed-nBits
+    // chains. ValidateHeader's FIRST statement is now the fixed-nBits header rule
+    // (DilV / regtest: nBits must equal genesisNBits), ahead of both early returns, so
+    // on this fixture's chain (regtest) the same unknown-parent header is
+    // REFUSED. On a chain without that rule the ordering pinned above still holds
+    // exactly as written, so it stays pinned there (testnet: VDF from genesis, not a
+    // fixed-nBits chain).
+    Check("PROD/Validate: fixed-nBits chain (regtest) — an out-of-range-nBits header with an UNKNOWN "
+          "parent is REFUSED, because the fixed-nBits rule runs before the pprev/parent "
+          "early returns",
+          !mgr.ValidateHeader(HeaderWithNBits(0x1e000000u), nullptr, /*height=*/0));
+    {
+        // Only the rule dispatch is switched to testnet, around the one call; the
+        // manager is built under this fixture's params, so its genesis entry is the
+        // fixture's (the genesis hash is cached process-wide).
+        Dilithion::ChainParams* savedParams = Dilithion::g_chainParams;
+        Dilithion::ChainParams testnetParams = Dilithion::ChainParams::Testnet();
+        {
+            CHeadersManager tmgr(ThresholdBetweenHonestAndInflated());
+            Dilithion::g_chainParams = &testnetParams;
+            const bool accepted = tmgr.ValidateHeader(HeaderWithNBits(0x1e000000u), nullptr, /*height=*/0);
+            Dilithion::g_chainParams = savedParams;
+            Check("PROD/Validate: PINNED ORDERING (non-fixed-nBits chain, testnet) — a "
+                  "header with an UNKNOWN parent is accepted, because both nBits "
+                  "guards sit below the pprev/parent early returns", accepted);
+        }
+        Dilithion::g_chainParams = savedParams;
+    }
 
     // And with a KNOWN parent the guards ARE reached, which is what makes the fix
     // load-bearing on the path that resolves parents.
@@ -284,22 +310,22 @@ void test_production_validators_reject_both_classes()
     // constructor inserts it into mapHeaders. That makes it the cheapest — and
     // currently the only cheap — way to exercise the post-parent-resolution branch.
     Check("PROD/Validate: honest nBits accepted with a KNOWN parent",
-          mgr.ValidateHeader(ChildOf(0x1d00ffffu), &genesisHeader));
+          mgr.ValidateHeader(ChildOf(0x1d00ffffu), &genesisHeader, /*height=*/1));
     Check("PROD/Validate: zero-mantissa REJECTED with a KNOWN parent",
-          !mgr.ValidateHeader(ChildOf(0x1e000000u), &genesisHeader));
+          !mgr.ValidateHeader(ChildOf(0x1e000000u), &genesisHeader, /*height=*/1));
     Check("PROD/Validate: inflated work REJECTED with a KNOWN parent",
-          !mgr.ValidateHeader(ChildOf(0x01000001u), &genesisHeader));
+          !mgr.ValidateHeader(ChildOf(0x01000001u), &genesisHeader, /*height=*/1));
 
     // ---- ACCUMULATED WORK, the observable rather than a verdict --------------
     //
     // ⛔ THE FIRST VERSION OF THIS BLOCK COULD PASS FOR THE WRONG REASON, and review
-    // caught it. Its poison headers were PARENTLESS — hashPrevBlock was never set —
+    // caught it. Its test headers were PARENTLESS — hashPrevBlock was never set —
     // so they were liable to be dropped as unknown-parent orphans BEFORE any nBits
     // guard ran. "work did not advance" is then true because nothing was processed,
     // which is indistinguishable from "the guard rejected it".
     //
     // Two changes make the arm discriminate:
-    //   1. the poison headers are PARENTED TO GENESIS, so they transit the guarded
+    //   1. the test headers are PARENTED TO GENESIS, so they transit the guarded
     //      path rather than being discarded upstream of it;
     //   2. an HONEST control must make best-header work ADVANCE. Without it, a build
     //      in which ProcessHeaders silently did nothing at all would pass every
@@ -441,10 +467,19 @@ void test_compute_chain_work_kats()
     using ::dilithion::consensus::ComputeChainWork;
 
     static const WorkKAT kats[] = {
-        {0x1d00ffffu, "honest DIL/DilV genesis nBits",
+        // Genesis nBits on DilV, testnet and regtest (chainparams.cpp Testnet()/DilV();
+        // regtest inherits Testnet). NOT DIL mainnet's genesis, which is 0x1e01fffe
+        // (the vector below); on DIL mainnet 0x1d00ffff is the MIN_DIFFICULTY_BITS clamp floor.
+        {0x1d00ffffu, "DilV/testnet/regtest genesis nBits (DIL mainnet clamp floor)",
          {0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
           0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}},
-        {0x1b0404cbu, "a harder honest target",
+        // ⚠️ A SYNTHETIC MAGNITUDE VECTOR, NOT A REACHABLE DIFFICULTY: no Dilithion
+        // network can produce it. Every retarget clamp raises a compact below
+        // MIN_DIFFICULTY_BITS (0x1d00ffff) to it (consensus/pow.cpp, the
+        // `< MIN_DIFFICULTY_BITS` clamps), and VDF chains fix nBits at genesisNBits.
+        // Kept because it pins the ARITHMETIC: a second exponent and a non-0xffff
+        // mantissa for the quotient.
+        {0x1b0404cbu, "a synthetic magnitude vector (not a reachable difficulty)",
          {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x4c, 0x76, 0xab, 0xb3, 0x3f, 0x00, 0x00, 0x00, 0x00, 0x00,
           0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}},
         {0x1e01fffeu, "an easy honest target",
@@ -611,6 +646,14 @@ void test_property_saturation_guard_is_wired_with_inert_bound()
     const CBlock genesisBlock = Genesis::CreateGenesisBlockForChain();
     const CBlockHeader genesisHeader = genesisBlock;
 
+    // Testnet leg (added with the v4.5.3 parity port): on regtest ValidateHeader's
+    // first statement is now the fixed-nBits header rule, which refuses every
+    // zero-mantissa nBits before the saturation guard is reached, so the regtest
+    // assertion below no longer proves ValidateHeader's saturation guard. Testnet is
+    // not a fixed-nBits chain, so the same header reaches that guard there.
+    Dilithion::ChainParams testnetParams = Dilithion::ChainParams::Testnet();
+    CHeadersManager zt(zeroBound);
+
     int zeroMantissaCases = 0, honestCases = 0;
     for (uint32_t nBits : NBitsSpace()) {
         const bool zeroMantissa = (nBits & 0x00FFFFFFu) == 0;
@@ -625,7 +668,16 @@ void test_property_saturation_guard_is_wired_with_inert_bound()
             c.nTime = genesisHeader.nTime + 100;
             Check("PROPERTY/WIRED: every zero-mantissa nBits is REJECTED by "
                   "ValidateHeader with a KNOWN parent and an INERT bound",
-                  !z.ValidateHeader(c, &genesisHeader));
+                  !z.ValidateHeader(c, &genesisHeader, /*height=*/1));
+            {
+                Dilithion::ChainParams* savedParams = Dilithion::g_chainParams;
+                Dilithion::g_chainParams = &testnetParams;
+                const bool refused = !zt.ValidateHeader(c, &genesisHeader, /*height=*/1);
+                Dilithion::g_chainParams = savedParams;
+                Check("PROPERTY/WIRED: every zero-mantissa nBits is REJECTED by "
+                      "ValidateHeader on a non-fixed-nBits chain (testnet), where only the "
+                      "saturation guard can refuse it", refused);
+            }
         }
     }
     // ⛔ THE ARM MUST PROVE ITS OWN SETUP, OR MUTANT E RE-ENTERS THROUGH IT.
@@ -633,38 +685,182 @@ void test_property_saturation_guard_is_wired_with_inert_bound()
     // Everything above rejects zero-mantissa headers. If the manager IGNORED or
     // SUBSTITUTED the injected bound, they would still be rejected — BY THE BOUND — and
     // this arm would pass with the saturation guard deleted from both validators, which
-    // is the exact masking it was written to remove. Asserting "the bound I injected is
-    // zero" is not enough: the question is whether the manager USES it.
+    // is the exact masking it was written to remove (MUTANT E; MUTANT H was the
+    // substitution). What the assertions below prove, and no more:
+    //   * the manager HOLDS the bound it was given (the getter check in Drive(): a
+    //     CONSTRUCTOR substitution);
+    //   * ValidateHeader's use site treats that zero bound as inert (an inflated nBits
+    //     is accepted under it: a USE-SITE substitution on ValidateHeader);
+    //   * a non-zero injected bound moves the verdict on Quick, Validate and Process
+    //     (the three-bound sweep).
+    // NOT proven: that QuickValidateHeader's use site honours a ZERO bound. The inflated
+    // probe below is rejected by Quick's rule 2 before its bound check (80281423), and
+    // no other header here has work above a live bound.
     //
-    // An INFLATED BUT NON-SATURATING nBits settles it. Its work (~2^255) is above any
-    // real bound and below saturation, so it is accepted ONLY if the bound is genuinely
-    // inert inside the manager. This also states the exposure out loud: on a zero-bound
-    // network the inflation class IS unguarded, because the bound is what rejects it.
-    Check("PROPERTY/WIRED SETUP: an INFLATED non-saturating nBits is ACCEPTED under the "
-          "injected zero bound — proves the manager actually honours an inert bound, so "
-          "the rejections above are the saturation guard and not the bound",
-          z.QuickValidateHeader(HeaderWithNBits(0x01000001u), nullptr));
+    // ⛔ RE-TECHNIQUED 2026-09-13 (rewritten using real nbits).
+    // The previous technique drove an INFLATED nBits (0x01000001) and expected it
+    // ACCEPTED under the zero bound. Under the reconciled door no such header exists:
+    // rule 2 (IsValidPoWTarget) rejects it, and rule 2b pins a VDF header's nBits to
+    // genesisNBits on regtest/DilV. An arm whose premise no rule-conformant header can
+    // satisfy proves nothing either way. The PURPOSE is unchanged; only the input is.
+    //
+    // THE NEW TECHNIQUE uses ONLY the nBits this fixture can produce — regtest's
+    // genesisNBits — and MOVES THE VERDICT BY MOVING ONLY THE INJECTED BOUND. Same header,
+    // same parent, same height, three managers:
+    //   bound = 0                    -> ACCEPTED  (inert, the configuration above)
+    //   bound = work(genesisNBits)+1 -> ACCEPTED  (work strictly below the bound)
+    //   bound = work(genesisNBits)   -> REJECTED  (chain_work.h: rejection is
+    //                                              `work >= bound`, so EQUALITY rejects)
+    // The only input that differs between the second and third is the bound, so the
+    // third rejection is attributable to the bound and to nothing else. On
+    // QuickValidateHeader the reason is also asserted from its log line; ValidateHeader's
+    // bound rejection (headers_manager.cpp, step 3b) logs nothing, so there attribution
+    // rests on the differential alone, and MUTATION M1 below is what proves it.
+    //
+    // Driven through CHeadersManager::ProcessHeaders — the production entry reached from
+    // ProcessHeadersWithDoSProtection and QueueHeadersForValidation — which calls
+    // ValidateHeader, where a VDF header skips CheckProofOfWork and the bound is reached.
+    {
+        using ::dilithion::consensus::ComputeChainWork;
+        const uint32_t realNBits = Dilithion::g_chainParams->genesisNBits;
 
-    // The honest side, so the arm is not "reject everything with an inert bound".
-    // ⛔ BOTH VALIDATORS, not just Quick: the poison above goes through both, so a
-    // mutation rejecting every known-parent header under a zero bound would otherwise
-    // pass here — the honest controls could not see it.
-    for (uint32_t nBits : {0x1d00ffffu, 0x1e01fffeu, 0x1b0404cbu}) {
+        // PIN THE CONSTANTS, so a changed fixture fails loudly instead of re-meaning the arm.
+        // regtest inherits Testnet's genesisNBits (chainparams.cpp, Testnet(): 0x1d00ffff).
+        Check("PROPERTY/WIRED SETUP: regtest genesisNBits is 0x1d00ffff (the only nBits a "
+              "VDF header can carry in this fixture)", realNBits == 0x1d00ffffu);
+        // work(0x1d00ffff) = (0xFFFFFFFFFFFFFFFF / 0xFFFF) << 24
+        //                  = 0x1000100010001000000 = 2^72 + 2^56 + 2^40 + 2^24
+        //                  = 4722438541563211546624
+        uint256 pinned; std::memset(pinned.data, 0, 32);
+        pinned.data[3] = 0x01; pinned.data[5] = 0x01; pinned.data[7] = 0x01; pinned.data[9] = 0x01;
+        const uint256 oneHeader = ComputeChainWork(realNBits);
+        Check("PROPERTY/WIRED SETUP: work(genesisNBits) is exactly 0x1000100010001000000",
+              std::memcmp(oneHeader.data, pinned.data, 32) == 0);
+
+        uint256 above = oneHeader;                      // 0x1000100010001000001
+        for (int i = 0; i < 32; ++i) { if (++above.data[i] != 0) break; }
+        const uint256& atBound = oneHeader;             // 0x1000100010001000000
+
+        CBlockHeader child = HeaderWithNBits(realNBits);
+        child.hashPrevBlock = genesisHeader.GetHash();
+        child.nTime = genesisHeader.nTime + 100;
+
+        struct Verdict { bool quick; bool quickNamesBound; bool validate; bool processed; bool advanced; };
+        auto Drive = [&](const uint256& bound) {
+            Verdict v{};
+            {
+                CHeadersManager m(bound);
+                // The manager must hold the bound it was given (MUTANT H's constructor
+                // substitution is caught here even where no verdict could move).
+                Check("PROPERTY/WIRED SETUP: the manager reports the bound it was given",
+                      std::memcmp(m.GetMinimumChainWork().data, bound.data, 32) == 0);
+                std::ostringstream captured;
+                std::streambuf* old = std::cerr.rdbuf(captured.rdbuf());
+                v.quick = m.QuickValidateHeader(child, nullptr);
+                std::cerr.rdbuf(old);
+                v.quickNamesBound = captured.str().find(
+                    "single-header work reaches nMinimumChainWork") != std::string::npos;
+                v.validate = m.ValidateHeader(child, &genesisHeader, /*height=*/1);
+            }
+            {
+                // A fresh manager, so ProcessHeaders sees the header for the first time.
+                CHeadersManager m(bound);
+                const uint256 before = m.GetBestHeaderChainWork();
+                v.processed = m.ProcessHeaders(7, std::vector<CBlockHeader>{child});
+                const uint256 after = m.GetBestHeaderChainWork();
+                v.advanced = ::dilithion::consensus::ChainWorkGreaterOrEqual(after, before) &&
+                             std::memcmp(before.data, after.data, 32) != 0;
+            }
+            return v;
+        };
+
+        // ⛔ THE USE-SITE HALF OF MUTANT H. The getter check inside Drive() proves the
+        // manager HOLDS the injected bound; it cannot see a manager that holds zero and
+        // SUBSTITUTES a live bound where ValidateHeader READS it
+        // (`bound == 0 ? LIVE : bound`). Under that mutant every verdict above still
+        // passes: one genesisNBits header's work (2^72) sits below any live bound, and
+        // the zero-mantissa loop is rejected by the substituted bound. Combined with
+        // MUTANT E the arm went green with the saturation guard deleted.
+        //
+        // Only a header whose work exceeds every live bound can separate "inert" from
+        // "substituted". 0x01000001 has mantissa 1, so NBitsUsableForWork passes it, and
+        // its work is ~2^248. MEASURED: ValidateHeader ACCEPTS it under the zero bound
+        // with the genesis parent. ValidateHeader carries neither IsValidPoWTarget nor
+        // the nBits == genesisNBits rule, and CheckTimestamp reads no nBits. The parent
+        // hash and nTime are set as in every other known-parent case: with
+        // HeaderWithNBits' own nTime (below genesis) the header is rejected by the
+        // median-time-past check instead, which would make this assertion unable to
+        // fail for the right reason.
+        //
+        // NOT a producible nBits and not claimed as one: it is a synthetic probe whose
+        // only job is to sit above every live bound. It does not reach QuickValidateHeader,
+        // whose rule 2 rejects it before the bound (so Quick's use site is not covered here).
+        //
+        // UPDATED IN PLACE (v4.5.3 parity port): MOVED TO A NON-FIXED-nBits CHAIN. On
+        // regtest (and DilV) ValidateHeader's first statement is now the fixed-nBits
+        // header rule, which refuses 0x01000001 before the bound use site is reached, so
+        // on regtest this row could no longer tell "inert" from "substituted". Testnet is
+        // VDF from genesis (a VDF header skips CheckProofOfWork there too) and is not a
+        // fixed-nBits chain, so the question is still askable there. Only the rule
+        // dispatch is switched to testnet, around the one call: the manager is built
+        // under this fixture's params, so its genesis entry is this fixture's genesis
+        // (the genesis hash is cached process-wide), and the setup proves it holds it.
+        {
+            Dilithion::ChainParams* savedParams = Dilithion::g_chainParams;
+            Dilithion::ChainParams testnetParams = Dilithion::ChainParams::Testnet();
+            CHeadersManager zv(zeroBound);
+            Check("PROPERTY/WIRED SETUP: the manager holds this fixture's genesis header "
+                  "(the known parent below)", zv.HaveHeader(genesisHeader.GetHash()));
+            Check("PROPERTY/WIRED SETUP: testnet is not a fixed-nBits chain",
+                  !testnetParams.IsDilV() && !testnetParams.IsRegtest());
+            CBlockHeader inflatedChild = HeaderWithNBits(0x01000001u);
+            inflatedChild.hashPrevBlock = genesisHeader.GetHash();
+            inflatedChild.nTime = genesisHeader.nTime + 100;
+            Dilithion::g_chainParams = &testnetParams;
+            const bool accepted = zv.ValidateHeader(inflatedChild, &genesisHeader, /*height=*/1);
+            Dilithion::g_chainParams = savedParams;
+            Check("PROPERTY/WIRED: an INFLATED (~2^248) nBits is ACCEPTED by ValidateHeader "
+                  "under the injected zero bound on a non-fixed-nBits chain (testnet) -- "
+                  "ValidateHeader's bound use site is inert, not substituted", accepted);
+        }
+
+        const Verdict vZero  = Drive(zeroBound);
+        const Verdict vAbove = Drive(above);
+        const Verdict vAt    = Drive(atBound);
+
+        // bound = 0: inert. Also the honest control for the zero-mantissa loop above, on
+        // BOTH validators — a mutation rejecting every known-parent header under a zero
+        // bound would otherwise pass that loop.
+        Check("PROPERTY/WIRED: real nBits ACCEPTED by QuickValidateHeader under the zero bound", vZero.quick);
+        Check("PROPERTY/WIRED: real nBits ACCEPTED by ValidateHeader under the zero bound", vZero.validate);
+        Check("PROPERTY/WIRED: real nBits ACCEPTED by ProcessHeaders under the zero bound, "
+              "and best-header work ADVANCED", vZero.processed && vZero.advanced);
+
+        // bound = work + 1: live, and one header does not reach it.
+        Check("PROPERTY/WIRED: bound = work+1 -> ACCEPTED by QuickValidateHeader", vAbove.quick);
+        Check("PROPERTY/WIRED: bound = work+1 -> ACCEPTED by ValidateHeader", vAbove.validate);
+        Check("PROPERTY/WIRED: bound = work+1 -> ACCEPTED by ProcessHeaders, work ADVANCED",
+              vAbove.processed && vAbove.advanced);
+
+        // bound = work: one header reaches it exactly, and equality REJECTS.
+        Check("PROPERTY/WIRED: bound = work -> REJECTED by QuickValidateHeader", !vAt.quick);
+        Check("PROPERTY/WIRED: bound = work -> QuickValidateHeader's rejection names the "
+              "single-header work bound", vAt.quickNamesBound);
+        Check("PROPERTY/WIRED: bound = work -> REJECTED by ValidateHeader (the bound is "
+              "CONSULTED on the production validator)", !vAt.validate);
+        Check("PROPERTY/WIRED: bound = work -> REJECTED by ProcessHeaders, best-header work "
+              "did NOT advance", !vAt.processed && !vAt.advanced);
+
+        // The accepted runs must not have logged the bound reason: otherwise the string
+        // match above is not discriminating.
+        Check("PROPERTY/WIRED SETUP: accepted runs do NOT log the bound reason",
+              !vZero.quickNamesBound && !vAbove.quickNamesBound);
         ++honestCases;
-        Check("PROPERTY/WIRED: honest nBits still ACCEPTED by QuickValidateHeader with an inert bound",
-              z.QuickValidateHeader(HeaderWithNBits(nBits), nullptr));
-
-        CBlockHeader honestChild = HeaderWithNBits(nBits);
-        honestChild.hashPrevBlock = genesisHeader.GetHash();
-        honestChild.nTime = genesisHeader.nTime + 100;
-        Check("PROPERTY/WIRED: honest nBits still ACCEPTED by ValidateHeader with a KNOWN "
-              "parent and an inert bound",
-              z.ValidateHeader(honestChild, &genesisHeader));
     }
     Check("PROPERTY/WIRED: the space contained zero-mantissa cases to drive",
           zeroMantissaCases > 0);
     std::cout << " OK (" << zeroMantissaCases << " saturating, "
-              << honestCases << " honest)" << std::endl;
+              << honestCases << " real-nBits bound sweep)" << std::endl;
 }
 
 // ---------------------------------------------------------------------------
@@ -806,7 +1002,7 @@ int main()
     std::cout << "nbits_work_saturation_tests" << std::endl;
 
     test_zero_mantissa_saturates_and_is_rejected();
-    test_honest_nbits_still_accepted();
+    test_nonzero_mantissa_encodings_do_not_saturate();
     test_mantissa_one_is_accepted_zero_is_not();
     test_production_validators_reject_both_classes();
     test_mask_matches_the_producer_and_is_pinned();

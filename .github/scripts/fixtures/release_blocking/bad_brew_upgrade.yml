@@ -1,0 +1,114 @@
+# expect: runs 'brew upgrade'
+name: fixture
+on:
+  workflow_dispatch:
+    inputs:
+      build_ref:
+        required: false
+  push:
+    tags: ['v*', '!v0-rehearsal-*']
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - runner: macos-15-intel
+          - runner: macos-15
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.get_version.outputs.version }}
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v7
+      with:
+        persist-credentials: false
+    - name: Install dependencies
+      env:
+        HOMEBREW_NO_AUTO_UPDATE: '1'
+        HOMEBREW_NO_INSTALL_UPGRADE: '1'
+      run: |
+        brew install leveldb miniupnpc
+        brew upgrade cmake
+    - name: Build
+      run: make
+    - name: Give loopback the second address the RPC tests bind
+      run: sudo ifconfig lo0 alias 127.0.0.2 up
+    - name: Consensus security test suites (BLOCKING)
+      run: |
+        make test_dilithion
+        ./test_dilithion --run_test=x
+    - name: Extract version from tag
+      id: get_version
+      env:
+        BUILD_REF: ${{ inputs.build_ref }}
+      run: |
+        TAG_RE='^v[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?(-[A-Za-z0-9.]+)?$'
+        if [[ $GITHUB_REF == refs/tags/* && -n "$BUILD_REF" && "$BUILD_REF" != "$GITHUB_REF_NAME" ]]; then exit 1; fi
+        if [ -n "$BUILD_REF" ]; then VERSION=$BUILD_REF
+        elif [[ $GITHUB_REF == refs/tags/* ]]; then VERSION=$GITHUB_REF_NAME
+        else VERSION="dev-${GITHUB_SHA:0:12}"; fi
+        echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+    - name: Assert binary version stamp matches release tag (BLOCKING)
+      if: startsWith(github.ref, 'refs/tags/') || inputs.build_ref
+      run: bash assert_version_stamp.sh x v1
+    - name: Assert no tracked file is modified by the build (BLOCKING)
+      run: bash assert_clean_tree.sh
+    - name: Clean-room smoke test (BLOCKING)
+      run: |
+        bash smoke.sh || { echo "CLEAN-ROOM FAIL: smoke"; exit 1; }
+        echo "CLEAN-ROOM PASS"
+    - name: Write SHA256SUMS for this job's release asset
+      run: sha256sum y > SHA256SUMS-x.txt
+    - name: Upload artifact
+      uses: actions/upload-artifact@v7
+      with:
+        name: x-${{ steps.get_version.outputs.version }}
+        path: y
+  attest:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/') || inputs.build_ref
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+    - name: Download the build artifact
+      uses: actions/download-artifact@v8
+      with:
+        name: x-${{ needs.build.outputs.version }}
+        path: dist
+    - name: Re-check the per-job sums against the files
+      run: sha256sum -c dist/SUMS
+    - name: Attest build provenance of the release asset (keyless)
+      uses: actions/attest-build-provenance@v4
+      with:
+        subject-path: dist/x
+  upload:
+    needs: [build, attest]
+    if: github.event_name == 'push' && github.repository == 'dilithion/dilithion' && startsWith(github.ref, 'refs/tags/v') && !startsWith(github.ref_name, 'v0-rehearsal-')
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+    - name: Download the build artifact
+      uses: actions/download-artifact@v8
+      with:
+        name: x-${{ needs.build.outputs.version }}
+        path: dist
+    - name: Re-check the per-job sums against the files
+      run: sha256sum -c dist/SUMS
+    - name: Upload to release (if tag)
+      if: github.event_name == 'push' && github.repository == 'dilithion/dilithion' && startsWith(github.ref, 'refs/tags/v') && !startsWith(github.ref_name, 'v0-rehearsal-')
+      uses: softprops/action-gh-release@v3
+      with:
+        draft: true
+        fail_on_unmatched_files: true
+        overwrite_files: false
+        files: dist/x
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

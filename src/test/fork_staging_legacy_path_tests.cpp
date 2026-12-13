@@ -4,7 +4,7 @@
 // Phase 7 PR7.2 (+ PR8.5 deferred-finding cleanup) —
 // Fork-staging state-machine regression tests.
 //
-// Goal (per port_phase_7_implementation_plan.md v0.3):
+// Goal (per the port's Phase 7 implementation plan v0.3):
 //   Lock ForkManager + ForkCandidate state-machine behavior under regression
 //   test, so future port consolidation cannot silently regress the legacy
 //   block-receive path's fork-staging machinery.
@@ -21,7 +21,7 @@
 // End-to-end paths NOT covered by this unit-level suite, by design:
 //   The following are exercised AT THE INTEGRATION LEVEL by Phase 8's
 //   bash harness `scripts/four_node_local.sh` (test-of-record for the
-//   integration outcome; see queue.md PR8.2/PR8.3 + four_node_local.sh
+//   integration outcome; see the work queue's PR8.2/PR8.3 + four_node_local.sh
 //   stress scenario). Splitting this way is intentional: this file owns
 //   the state-machine; the bash harness owns the system-integration
 //   outcome surface.
@@ -47,7 +47,7 @@
 //   * block_processing::ProcessNewBlock end-to-end — exercised at
 //     outcome-level by every mined block under the harness (full
 //     NodeContext active in dilv-node binaries). 9 ProcessNewBlock call
-//     sites enumerated per `port_phase_7_implementation_plan.md` v0.3.
+//     sites enumerated per the port's Phase 7 implementation plan v0.3.
 //   * block_fetcher.cpp:109-124 fork-bias path — INDIRECTLY exercised
 //     by stress scenario outbound-request behavior between competing
 //     miners. PR8.6-RT-MEDIUM-3 explicitly flagged this as outcome-only
@@ -65,7 +65,7 @@
 //   field-set and did NOT exercise production state-machine logic.
 //   This file's PR8.5 revision drops those readbacks and restructures
 //   cases 1-3 along Case 4's pattern (load-bearing observables only).
-//   See `phase_7_deferred_findings.md` PR7.2-RT-INFO-2 for the full
+//   See the Phase 7 deferred findings, PR7.2-RT-INFO-2, for the full
 //   rationale.
 //
 //   Singleton-reset hardening (PR7.2-RT-INFO-1): ResetForkManagerState
@@ -75,7 +75,7 @@
 // Why the load-bearing-observable pattern is sufficient regression
 // protection: block_processing::ProcessNewBlock at line 457-1450 calls
 // into ForkManager's public API across 22 distinct method calls (per
-// port_phase_7_implementation_plan.md v0.3 §"ForkManager surface").
+// the port's Phase 7 implementation plan v0.3 §"ForkManager surface").
 // Every method call locked by THIS suite produces an observable side
 // effect that the suite asserts on (gate function returns, counter
 // increments, singleton state transitions). If a port-side change
@@ -114,16 +114,80 @@
 //        false -> true at the GetTimeoutSeconds threshold (60s floor
 //        for small forks); CancelFork mirrors the production Tick
 //        handler's behavior on timeout.
+//
+//   6-8. REAL PreValidateBlock, VDF PoW arm.
+//      These three cases drive the production PreValidateBlock (not a
+//      synthetic status write) with a v4 VDF block whose coinbase carries
+//      a genuine or an invalid Wesolowski proof, so the ValidatePoW VDF
+//      arm is exercised at MECHANISM level (the "PreValidateBlock end-to-
+//      end NOT covered" caveat above no longer applies to that arm).
+//      6. test_legacy_vdf_garbage_proof_rejected — invalid proof with
+//         both commitments recomputed (reaches the class-group verify) and
+//         a high-work nBits claim -> status INVALID, invalidReason "Invalid proof of
+//         work"; a zero nBits with an HONEST proof is rejected the same
+//         way (IsValidPoWTarget conjunct). Mutant `return true` -> RED.
+//      7. test_legacy_vdf_honest_proof_accepted — positive control: a real
+//         vdf::compute proof at the fixture iteration count -> PREVALIDATED,
+//         AllReceivedBlocksPrevalidated true (the check is not a
+//         constant-false either).
+//      8. test_legacy_vdf_assumevalid_gate — the historical skip is keyed to
+//         vdfAssumeValidHeight (the connect path's dedicated knob): the same
+//         invalid-proof block passes the PoW arm AT the boundary and is rejected
+//         at boundary+1.
 
 #include <node/fork_manager.h>
 #include <node/fork_candidate.h>
+#include <node/blockchain_storage.h>   // CBlockchainDB (PreValidateBlock db arg)
+#include <node/ibd_coordinator.h>      // CON-20: CIbdCoordinator::PrevalidateStagedForkBlock
+#include <consensus/chain.h>           // CChainState (CIbdCoordinator ctor arg)
+#include <consensus/validation.h>      // CBlockValidator (BuildMerkleRoot)
+#include <consensus/vdf_validation.h>  // ComputeVDFChallenge
+#include <core/chainparams.h>
+#include <core/node_context.h>         // NodeContext (CIbdCoordinator ctor arg)
+#include <crypto/sha3.h>
 #include <primitives/block.h>
+#include <primitives/transaction.h>
+#include <vdf/vdf.h>
+#include <vdf/coinbase_vdf.h>
 #include <uint256.h>
 
+// CON-20: NodeContext holds unique_ptr members whose complete types are
+// needed wherever a NodeContext is default-constructed/destructed, even
+// though this test leaves every one of them null. Mirrors the include set
+// ibd_coordinator_tests.cpp / reorg_belt_rebuild_flag_tests.cpp use for the
+// same reason.
+#include <net/block_fetcher.h>
+#include <net/block_tracker.h>
+#include <net/blockencodings.h>
+#include <net/connman.h>
+#include <net/headers_manager.h>
+#include <net/net.h>
+#include <net/orphan_manager.h>
+#include <net/peers.h>
+#include <net/socket.h>
+#include <node/block_validation_queue.h>
+
+#include <array>
 #include <cassert>
 #include <cstring>
 #include <iostream>
 #include <map>
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
+
+// TEST-ONLY (CON-20). Friended by CIbdCoordinator (see
+// `friend struct IbdForkPrevalidateTestAccess;` in ibd_coordinator.h) to call
+// the private PrevalidateStagedForkBlock cancel-on-failure path directly, the
+// same seam IbdReorgBeltTestAccess uses for AttemptForkRecovery. No
+// production code names this struct.
+struct IbdForkPrevalidateTestAccess {
+    static bool Drive(CIbdCoordinator& c, const std::shared_ptr<ForkCandidate>& fork, int32_t height,
+                      CBlockchainDB& db) {
+        return c.PrevalidateStagedForkBlock(fork, height, db);
+    }
+};
 
 // PR8.6-RT-MEDIUM-1: ForkCandidate::SetLastBlockTimeForTest is annotated
 // [[deprecated]] in production headers as a foot-gun mitigation. This test
@@ -192,7 +256,7 @@ void ResetForkManagerState()
 {
     auto& fm = ForkManager::GetInstance();
     if (fm.HasActiveFork()) {
-        fm.CancelFork("test reset");
+        fm.CancelActive(g_node_context, CancelReason::Operator, "test reset");
     }
     // Hardened singleton-reset checks (PR7.2-RT-INFO-1):
     //   - HasActiveFork() returns false.
@@ -201,6 +265,175 @@ void ResetForkManagerState()
     // corruption that no later assert in the test can catch.
     assert(!fm.HasActiveFork());
     assert(fm.GetActiveFork() == nullptr);
+}
+
+// ----------------------------------------------------------------------------
+// VDF-block helpers. Same construction as vdf_connect_tests.cpp
+// (MakeVDFBlock / ComputeHonest / FORGE-A) so the two suites agree on what an
+// honest and a forged v4 block look like.
+// ----------------------------------------------------------------------------
+
+// Small iteration count keeps each vdf::compute in the low-ms range while
+// still producing a genuine Wesolowski proof that vdf::verify accepts. The
+// fixture pins g_chainParams->vdfIterations to the SAME value so
+// CheckVDFProof verifies at the count the honest proof was computed at.
+constexpr uint64_t kTestVdfIters = 1000;
+
+// Installs a DilV ChainParams copy for the case's lifetime:
+//   * vdfIterations        = kTestVdfIters (fast honest proof)
+//   * vdfAssumeValidHeight = caller's choice (0 => verify from height 1)
+//   * dfmpActivationHeight = far above any test height, so ValidateMIK's
+//     pre-activation early-return keeps the MIK step (separately covered,
+//     needs an identity DB) out of this PoW-arm test. Nothing else changes.
+struct VDFStagingParamsFixture {
+    Dilithion::ChainParams* saved{nullptr};
+    Dilithion::ChainParams* owned{nullptr};
+    explicit VDFStagingParamsFixture(int vdfAssumeValidHeight) {
+        saved = Dilithion::g_chainParams;
+        owned = new Dilithion::ChainParams(Dilithion::ChainParams::DilV());
+        owned->vdfIterations = kTestVdfIters;
+        owned->vdfAssumeValidHeight = vdfAssumeValidHeight;
+        owned->dfmpActivationHeight = 1000000000;
+        Dilithion::g_chainParams = owned;
+        const bool vdfReady = vdf::init();
+        assert(vdfReady);
+        (void)vdfReady;
+    }
+    ~VDFStagingParamsFixture() {
+        Dilithion::g_chainParams = saved;
+        delete owned;
+    }
+};
+
+void WriteCompactSize(std::vector<uint8_t>& d, uint64_t s) {
+    if (s < 253) { d.push_back((uint8_t)s); }
+    else if (s <= 0xFFFF) { d.push_back(253); d.push_back(s & 0xFF); d.push_back((s >> 8) & 0xFF); }
+    else { d.push_back(254); for (int i = 0; i < 4; i++) d.push_back((s >> (i * 8)) & 0xFF); }
+}
+
+std::vector<uint8_t> P2PKH(const std::array<uint8_t, 20>& a) {
+    std::vector<uint8_t> spk = {0x76, 0xa9, 0x14};
+    spk.insert(spk.end(), a.begin(), a.end());
+    spk.push_back(0x88); spk.push_back(0xac);
+    return spk;
+}
+
+// Build a v4 VDF block whose coinbase pays to `minerAddr` (so
+// ExtractCoinbaseAddress recovers it and the challenge derivation is
+// symmetric) and whose coinbase scriptSig embeds `proof`. Header VDF fields
+// are caller-supplied so honest and forged variants can be modelled precisely.
+CBlock MakeVDFBlock(const uint256& prevHash,
+                    const std::array<uint8_t, 20>& minerAddr,
+                    const std::vector<uint8_t>& proof,
+                    const uint256& vdfOutput,
+                    const uint256& vdfProofHash) {
+    CTransaction cb;
+    cb.nVersion = 1; cb.nLockTime = 0;
+    std::vector<uint8_t> ss = {0x04, 0x01, 0x02, 0x03, 0x04};
+    CTxIn cbIn(COutPoint(), ss);
+    CoinbaseVDF::EmbedProof(cbIn, proof);
+    cb.vin.push_back(cbIn);
+    cb.vout.push_back(CTxOut(5000000000ULL, P2PKH(minerAddr)));
+    CTransactionRef cbRef = MakeTransactionRef(cb);
+
+    CBlock block;
+    block.nVersion = CBlockHeader::VDF_VERSION;
+    block.nTime = 1700000000;
+    block.nBits = 0x1d00ffff;
+    block.nNonce = 0;
+    block.hashPrevBlock = prevHash;
+    block.vdfOutput = vdfOutput;
+    block.vdfProofHash = vdfProofHash;
+
+    std::vector<uint8_t> vtx;
+    WriteCompactSize(vtx, 1);
+    std::vector<uint8_t> td = cbRef->Serialize();
+    vtx.insert(vtx.end(), td.begin(), td.end());
+    block.vtx = vtx;
+
+    CBlockValidator v;
+    block.hashMerkleRoot = v.BuildMerkleRoot(std::vector<CTransactionRef>{cbRef});
+    return block;
+}
+
+uint256 MakePrev(uint8_t fill) { uint256 h; std::memset(h.data, fill, 32); return h; }
+
+// Genuine VDF proof for (prevHash, height, minerAddr) at kTestVdfIters.
+vdf::VDFResult ComputeHonest(const uint256& prevHash, int height,
+                             const std::array<uint8_t, 20>& minerAddr) {
+    std::array<uint8_t, 32> challenge = ComputeVDFChallenge(prevHash, height, minerAddr);
+    return vdf::compute(challenge, kTestVdfIters);
+}
+
+CBlock MakeHonestVDFBlock(const uint256& prev, int height,
+                          const std::array<uint8_t, 20>& minerAddr) {
+    vdf::VDFResult r = ComputeHonest(prev, height, minerAddr);
+    assert(!r.proof.empty());
+    uint256 out; std::memcpy(out.data, r.output.data(), 32);
+    uint256 ph = CoinbaseVDF::ComputeProofHash(r.proof);
+    return MakeVDFBlock(prev, minerAddr, r.proof, out, ph);
+}
+
+// FORGE-A (vdf_connect_tests): fabricated proof bytes of the honest length,
+// with BOTH commitments recomputed so every cheap check passes and the block
+// reaches the class-group Wesolowski step — the only thing that can reject it.
+CBlock MakeForgedVDFBlock(const uint256& prev, int height,
+                          const std::array<uint8_t, 20>& minerAddr) {
+    vdf::VDFResult r = ComputeHonest(prev, height, minerAddr);
+    assert(!r.proof.empty());
+    const size_t proofLen = r.proof.size();
+    const size_t formSize = proofLen / 2;
+    std::vector<uint8_t> fproof(proofLen);
+    for (size_t i = 0; i < proofLen; ++i) fproof[i] = (uint8_t)((i * 7u + 1u) & 0xFF);
+    uint256 fph = CoinbaseVDF::ComputeProofHash(fproof);          // commitment OK
+    uint256 fout; SHA3_256(fproof.data(), formSize, fout.data);   // output-consistency OK
+    return MakeVDFBlock(prev, minerAddr, fproof, fout, fph);
+}
+
+// Stage exactly one block at `height` in a fresh single-block fork and run the
+// PRODUCTION PreValidateBlock on it. The caller inspects status /
+// invalidReason and cancels the fork.
+struct StagedResult {
+    std::shared_ptr<ForkCandidate> fork;
+    std::optional<ForkBlock> fb;   // R3: a VALUE COPY (re-read after the verdict), never a pointer
+    bool prevalidated{false};
+};
+
+// R3: the tests used to write `fb->status = ...` through a raw pointer. The
+// pointer accessors are gone; a synthetic verdict goes through the one writer.
+static void ForceVerdict(const std::shared_ptr<ForkCandidate>& fork, int32_t h, ForkBlockStatus st,
+                         const std::string& reason = std::string()) {
+    uint256 hh;
+    bool ok = fork->GetBlockHashAtHeight(h, hh);
+    assert(ok);
+    ok = fork->SetBlockVerdict(h, hh, st, reason);
+    assert(ok);
+    (void)ok;
+}
+
+StagedResult StageAndPrevalidate(const CBlock& block, int32_t height, uint8_t hashSeed) {
+    auto& fm = ForkManager::GetInstance();
+    ResetForkManagerState();
+    const int32_t forkPoint = height - 1;
+    std::map<int32_t, uint256> expected;
+    expected[height] = MakeHash(hashSeed);
+    StagedResult r;
+    r.fork = fm.CreateForkCandidate(g_node_context, expected[height], /*currentChainHeight=*/forkPoint,
+                                    forkPoint, /*expectedTip=*/height, expected).fork;
+    assert(r.fork != nullptr);
+    const bool added = r.fork->AddBlock(block, expected[height], height);
+    assert(added);
+    (void)added;
+    r.fb = r.fork->CopyForkBlockAtHeight(height);
+    assert(r.fb.has_value());
+    assert(r.fb->status == ForkBlockStatus::PENDING);
+    CBlockchainDB db;  // never opened: the MIK step is out of scope (see fixture)
+    uint256 stagedHash;
+    std::string stagedReason;
+    r.prevalidated = (fm.PreValidateStagedBlock(r.fork, height, db, stagedHash, stagedReason) == StagedVerdict::Passed);
+    r.fb = r.fork->CopyForkBlockAtHeight(height);   // the committed verdict
+    assert(r.fb.has_value());
+    return r;
 }
 
 }  // anonymous namespace
@@ -254,9 +487,9 @@ void test_legacy_happy_fork_path()
 
     // Create fork candidate (mirrors fork_manager.cpp:CreateForkCandidate
     // call from ibd_coordinator.cpp:2676 in production).
-    auto fork = fm.CreateForkCandidate(forkTipHash, kCurrentChainHeight,
+    auto fork = fm.CreateForkCandidate(g_node_context, forkTipHash, kCurrentChainHeight,
                                        kForkPoint, kExpectedTip,
-                                       expectedHashes);
+                                       expectedHashes).fork;
     assert(fork != nullptr);
 
     // Singleton state observable: fork is now active.
@@ -283,7 +516,7 @@ void test_legacy_happy_fork_path()
         assert(fork->IsExpectedBlock(hash, h));
 
         // Load-bearing: AddBlockToFork return + receive-count monotonic.
-        assert(fm.AddBlockToFork(blk, hash, h));
+        assert(fork->AddBlock(blk, hash, h));
         ++expected_received;
         assert(fork->GetReceivedBlockCount() == expected_received);
     }
@@ -300,9 +533,8 @@ void test_legacy_happy_fork_path()
     // produces real-PoW blocks across the fork-staging path); this unit
     // test models its successful outcome via direct status assignment.
     for (int32_t h = kForkPoint + 1; h <= kExpectedTip; ++h) {
-        ForkBlock* fb = fork->GetBlockAtHeight(h);
-        assert(fb != nullptr);
-        fb->status = ForkBlockStatus::PREVALIDATED;
+        assert(fork->HasBlockAtHeight(h));
+        ForceVerdict(fork, h, ForkBlockStatus::PREVALIDATED);
     }
 
     // Load-bearing: gate function transitions false -> true after the
@@ -320,7 +552,7 @@ void test_legacy_happy_fork_path()
     assert(fm.HasActiveFork());
 
     // Explicit cancel; mirrors block_processing.cpp:507 etc.
-    fm.CancelFork("test cleanup");
+    fm.CancelActive(g_node_context, CancelReason::Operator, "test cleanup");
 
     // Singleton-reset observables: post-cancel state fully cleared.
     assert(!fm.HasActiveFork());
@@ -364,9 +596,9 @@ void test_legacy_pre_validation_failure()
                                              /*hash_base=*/0xB0);
     uint256 forkTipHash = expectedHashes[kExpectedTip];
 
-    auto fork = fm.CreateForkCandidate(forkTipHash, kCurrentChainHeight,
+    auto fork = fm.CreateForkCandidate(g_node_context, forkTipHash, kCurrentChainHeight,
                                        kForkPoint, kExpectedTip,
-                                       expectedHashes);
+                                       expectedHashes).fork;
     assert(fork != nullptr);
     assert(fm.HasActiveFork());
 
@@ -374,10 +606,9 @@ void test_legacy_pre_validation_failure()
     {
         CBlock blk = MakeSyntheticBlock(0x00, kForkPoint + 1);
         uint256 hash = expectedHashes[kForkPoint + 1];
-        assert(fm.AddBlockToFork(blk, hash, kForkPoint + 1));
-        ForkBlock* fb = fork->GetBlockAtHeight(kForkPoint + 1);
-        assert(fb != nullptr);
-        fb->status = ForkBlockStatus::PREVALIDATED;
+        assert(fork->AddBlock(blk, hash, kForkPoint + 1));
+        assert(fork->HasBlockAtHeight(kForkPoint + 1));
+        ForceVerdict(fork, kForkPoint + 1, ForkBlockStatus::PREVALIDATED);
     }
 
     // Stage block 2 — model PreValidateBlock failure with invalidReason set
@@ -386,11 +617,9 @@ void test_legacy_pre_validation_failure()
     {
         CBlock blk = MakeSyntheticBlock(0xB1, kBadHeight);
         uint256 hash = expectedHashes[kBadHeight];
-        assert(fm.AddBlockToFork(blk, hash, kBadHeight));
-        ForkBlock* fb = fork->GetBlockAtHeight(kBadHeight);
-        assert(fb != nullptr);
-        fb->status = ForkBlockStatus::INVALID;
-        fb->invalidReason = "Invalid proof of work";
+        assert(fork->AddBlock(blk, hash, kBadHeight));
+        assert(fork->HasBlockAtHeight(kBadHeight));
+        ForceVerdict(fork, kBadHeight, ForkBlockStatus::INVALID, "Invalid proof of work");
     }
 
     // Load-bearing observable: 2 blocks received, 1 PREVALIDATED, 1 INVALID
@@ -406,7 +635,7 @@ void test_legacy_pre_validation_failure()
     assert(fork->GetHighestPrevalidatedHeight() == kForkPoint + 1);
 
     // Cancel the fork (mirrors block_processing.cpp:507).
-    fm.CancelFork("Block failed pre-validation: Invalid proof of work");
+    fm.CancelActive(g_node_context, CancelReason::Operator, "Block failed pre-validation: Invalid proof of work");
 
     // Singleton-reset observables: post-cancel state fully cleared.
     assert(!fm.HasActiveFork());
@@ -465,9 +694,9 @@ void test_legacy_out_of_order_arrival()
                                              /*hash_base=*/0xC0);
     uint256 forkTipHash = expectedHashes[kExpectedTip];
 
-    auto fork = fm.CreateForkCandidate(forkTipHash, kCurrentChainHeight,
+    auto fork = fm.CreateForkCandidate(g_node_context, forkTipHash, kCurrentChainHeight,
                                        kForkPoint, kExpectedTip,
-                                       expectedHashes);
+                                       expectedHashes).fork;
     assert(fork != nullptr);
     assert(fork->GetBlockCount() == 4);
     assert(fork->GetReceivedBlockCount() == 0);
@@ -488,7 +717,7 @@ void test_legacy_out_of_order_arrival()
         // Load-bearing: stager accepts out-of-order arrivals; counter
         // increases on each AddBlockToFork (consistent with height-
         // indexed OR arrival-order-indexed storage).
-        assert(fm.AddBlockToFork(blk, hash, h));
+        assert(fork->AddBlock(blk, hash, h));
         ++expected_received;
         assert(fork->GetReceivedBlockCount() == expected_received);
     }
@@ -503,8 +732,8 @@ void test_legacy_out_of_order_arrival()
     //   ALL [forkPoint+1 .. expectedTip] heights after out-of-order
     //   delivery is the height-indexing assertion.
     for (int32_t h = kForkPoint + 1; h <= kExpectedTip; ++h) {
-        ForkBlock* fb = fork->GetBlockAtHeight(h);
-        assert(fb != nullptr);  // height-indexed retrievability
+        auto fb = fork->CopyForkBlockAtHeight(h);
+        assert(fb.has_value());  // height-indexed retrievability
         assert(fb->height == h);  // stored height matches retrieval key
     }
 
@@ -516,9 +745,8 @@ void test_legacy_out_of_order_arrival()
     // model: each block is pre-validated when it arrives + parent is
     // present).
     for (int32_t h : delivery_order) {
-        ForkBlock* fb = fork->GetBlockAtHeight(h);
-        assert(fb != nullptr);
-        fb->status = ForkBlockStatus::PREVALIDATED;
+        assert(fork->HasBlockAtHeight(h));
+        ForceVerdict(fork, h, ForkBlockStatus::PREVALIDATED);
     }
 
     // Load-bearing: gate function transitions false -> true post-
@@ -534,7 +762,7 @@ void test_legacy_out_of_order_arrival()
     // by delivery sequence.
     assert(fork->GetHighestPrevalidatedHeight() == kExpectedTip);
 
-    fm.CancelFork("test cleanup");
+    fm.CancelActive(g_node_context, CancelReason::Operator, "test cleanup");
     assert(!fm.HasActiveFork());
     assert(fm.GetActiveFork() == nullptr);
 
@@ -567,10 +795,10 @@ void test_legacy_excessive_hash_mismatch()
     auto expectedHashes = MakeExpectedHashes(kForkPoint, kExpectedTip,
                                              /*hash_base=*/0xD0);
 
-    auto fork = fm.CreateForkCandidate(expectedHashes[kExpectedTip],
+    auto fork = fm.CreateForkCandidate(g_node_context, expectedHashes[kExpectedTip],
                                        /*currentChainHeight=*/41,
                                        kForkPoint, kExpectedTip,
-                                       expectedHashes);
+                                       expectedHashes).fork;
     assert(fork != nullptr);
 
     // Pre-threshold: HasExcessiveHashMismatches() == false.
@@ -583,7 +811,9 @@ void test_legacy_excessive_hash_mismatch()
     // threshold + verify the predicate becomes true at SOME point.
     int observed_count = 0;
     for (int i = 0; i < 50; ++i) {
-        observed_count = fork->RecordHashMismatch();
+        // R3: the no-arg back door is deleted; count through the hash overload
+        // (a distinct hash per iteration, so each one counts).
+        observed_count = fork->RecordHashMismatch(MakeHash(static_cast<uint8_t>(i + 1)));
         // Observable: counter monotonically increases (not stuck).
         assert(observed_count == i + 1);
         if (fork->HasExcessiveHashMismatches()) break;
@@ -592,7 +822,7 @@ void test_legacy_excessive_hash_mismatch()
     // Threshold was reached within 50 iterations.
     assert(fork->HasExcessiveHashMismatches());
 
-    fm.CancelFork("Excessive hash mismatches");
+    fm.CancelActive(g_node_context, CancelReason::Operator, "Excessive hash mismatches");
     assert(!fm.HasActiveFork());
 
     std::cout << " OK\n";
@@ -638,10 +868,10 @@ void test_legacy_fork_timeout()
     auto expectedHashes = MakeExpectedHashes(kForkPoint, kExpectedTip,
                                              /*hash_base=*/0xE0);
 
-    auto fork = fm.CreateForkCandidate(expectedHashes[kExpectedTip],
+    auto fork = fm.CreateForkCandidate(g_node_context, expectedHashes[kExpectedTip],
                                        kCurrentChainHeight,
                                        kForkPoint, kExpectedTip,
-                                       expectedHashes);
+                                       expectedHashes).fork;
     assert(fork != nullptr);
 
     // Load-bearing: GetTimeoutSeconds returns the floor for a small fork.
@@ -668,10 +898,247 @@ void test_legacy_fork_timeout()
 
     // Cancel as the production Tick handler would (mirrors fork_manager.cpp:757
     // "[ForkManager] Fork timed out" + CancelFork).
-    fm.CancelFork("Fork timeout");
+    fm.CancelActive(g_node_context, CancelReason::Operator, "Fork timeout");
     assert(!fm.HasActiveFork());
     assert(fm.GetActiveFork() == nullptr);
 
+    std::cout << " OK\n";
+}
+
+// ============================================================================
+// Case 6: an invalid VDF proof with a high-work nBits claim is REJECTED
+// ============================================================================
+//
+// The rule: ForkManager::ValidatePoW must verify the proof of every
+// IsVDFBlock() block (above the assume-valid height); an invalid proof must
+// never reach PREVALIDATED or drive TriggerChainSwitch.
+//
+// Load-bearing observables (all against the PRODUCTION PreValidateBlock):
+//   * PreValidateBlock returns false.
+//   * status == INVALID and invalidReason == "Invalid proof of work" — i.e.
+//     the rejection came from the PoW step, not structure (step 1) and not
+//     MIK (step 3, disabled by the fixture).
+//   * AllReceivedBlocksPrevalidated() is false (TriggerChainSwitch's gate).
+//   * Second arm: an HONEST proof with nBits == 0 is rejected with the same
+//     reason — pins the IsValidPoWTarget conjunct independently of the
+//     Wesolowski conjunct.
+// Mutation: restore `if (block.IsVDFBlock()) return true;` -> both arms RED.
+void test_legacy_vdf_garbage_proof_rejected()
+{
+    std::cout << "  test_legacy_vdf_garbage_proof_rejected..." << std::flush;
+    VDFStagingParamsFixture fx(/*vdfAssumeValidHeight=*/0);
+    auto& fm = ForkManager::GetInstance();
+
+    const uint256 prev = MakePrev(0xAB);
+    const int32_t height = 100;
+    std::array<uint8_t, 20> minerAddr; minerAddr.fill(0x11);
+
+    // Arm 1: fabricated proof (reaches the class-group verify) + inflated nBits.
+    {
+        CBlock forged = MakeForgedVDFBlock(prev, height, minerAddr);
+        forged.nBits = 0x1a00ffff;  // claims far more work than the honest block
+        StagedResult r = StageAndPrevalidate(forged, height, 0xC1);
+        assert(!r.prevalidated);
+        assert(r.fb->status == ForkBlockStatus::INVALID);
+        assert(r.fb->invalidReason == "Invalid proof of work");
+        assert(!r.fork->AllReceivedBlocksPrevalidated());
+        assert(r.fork->GetHighestPrevalidatedHeight() < height);
+        fm.CancelActive(g_node_context, CancelReason::Operator, "test cleanup");
+    }
+
+    // Arm 2: honest proof, but nBits expands to a ZERO target.
+    {
+        CBlock honest = MakeHonestVDFBlock(prev, height, minerAddr);
+        honest.nBits = 0;
+        StagedResult r = StageAndPrevalidate(honest, height, 0xC2);
+        assert(!r.prevalidated);
+        assert(r.fb->status == ForkBlockStatus::INVALID);
+        assert(r.fb->invalidReason == "Invalid proof of work");
+        fm.CancelActive(g_node_context, CancelReason::Operator, "test cleanup");
+    }
+
+    assert(!fm.HasActiveFork());
+    std::cout << " OK\n";
+}
+
+// ============================================================================
+// Case 7: positive control: honest VDF proof is ACCEPTED
+// ============================================================================
+//
+// Proves case 6 is not a constant-false: a genuine vdf::compute proof at the
+// fixture iteration count, sane nBits, passes the PoW arm and (MIK disabled
+// by the fixture) the whole PreValidateBlock pipeline -> PREVALIDATED, and
+// the TriggerChainSwitch gate opens.
+void test_legacy_vdf_honest_proof_accepted()
+{
+    std::cout << "  test_legacy_vdf_honest_proof_accepted..." << std::flush;
+    VDFStagingParamsFixture fx(/*vdfAssumeValidHeight=*/0);
+    auto& fm = ForkManager::GetInstance();
+
+    const uint256 prev = MakePrev(0xCD);
+    const int32_t height = 250;
+    std::array<uint8_t, 20> minerAddr; minerAddr.fill(0x22);
+
+    CBlock honest = MakeHonestVDFBlock(prev, height, minerAddr);
+    StagedResult r = StageAndPrevalidate(honest, height, 0xC3);
+    assert(r.prevalidated);
+    assert(r.fb->status == ForkBlockStatus::PREVALIDATED);
+    assert(r.fb->invalidReason.empty());
+    assert(r.fork->AllReceivedBlocksPrevalidated());
+    assert(r.fork->GetHighestPrevalidatedHeight() == height);
+
+    fm.CancelActive(g_node_context, CancelReason::Operator, "test cleanup");
+    assert(!fm.HasActiveFork());
+    std::cout << " OK\n";
+}
+
+// ============================================================================
+// Case 8: historical skip is keyed to vdfAssumeValidHeight
+// ============================================================================
+//
+// The staging PoW arm mirrors the connect path's dedicated VDF assume-valid
+// knob (ConnectPathVerifyVDF), not dfmpAssumeValidHeight: at/below the
+// checkpoint-pinned boundary the Wesolowski verify is skipped (pre-boundary
+// DilV blocks were never proof-verified on a fresh sync, TS-2), at boundary+1
+// it runs. Same forged block, two heights, opposite outcomes.
+void test_legacy_vdf_assumevalid_gate()
+{
+    std::cout << "  test_legacy_vdf_assumevalid_gate..." << std::flush;
+    constexpr int kAVH = 1000;
+    VDFStagingParamsFixture fx(/*vdfAssumeValidHeight=*/kAVH);
+    auto& fm = ForkManager::GetInstance();
+
+    const uint256 prev = MakePrev(0xEF);
+    std::array<uint8_t, 20> minerAddr; minerAddr.fill(0x33);
+
+    // AT the boundary: skipped (historical, checkpoint-anchored).
+    {
+        CBlock forged = MakeForgedVDFBlock(prev, kAVH, minerAddr);
+        StagedResult r = StageAndPrevalidate(forged, kAVH, 0xC4);
+        assert(r.prevalidated);
+        assert(r.fb->status == ForkBlockStatus::PREVALIDATED);
+        fm.CancelActive(g_node_context, CancelReason::Operator, "test cleanup");
+    }
+
+    // ONE above the boundary: verified and rejected.
+    {
+        CBlock forged = MakeForgedVDFBlock(prev, kAVH + 1, minerAddr);
+        StagedResult r = StageAndPrevalidate(forged, kAVH + 1, 0xC5);
+        assert(!r.prevalidated);
+        assert(r.fb->status == ForkBlockStatus::INVALID);
+        assert(r.fb->invalidReason == "Invalid proof of work");
+        fm.CancelActive(g_node_context, CancelReason::Operator, "test cleanup");
+    }
+
+    assert(!fm.HasActiveFork());
+    std::cout << " OK\n";
+}
+
+// ============================================================================
+// Case 9: CON-20 — IBD-coordinator's DB-resident-fork-block re-feed path
+//         cancels the fork on a failed pre-validation
+// ============================================================================
+//
+// The rule (register CON-20): CIbdCoordinator::FetchBlocks()'s "fork block
+// already in DB, re-stage it during the orphan re-scan" path
+// (ibd_coordinator.cpp) must act on ForkManager::PreValidateBlock's return
+// value, as the other PreValidateBlock callers (block_processing.cpp,
+// chain_selector_impl.cpp) do: on a false return the fork candidate is
+// cancelled rather than left active in staging.
+//
+// The decision is extracted into the private
+// CIbdCoordinator::PrevalidateStagedForkBlock. This test drives that REAL
+// production method end-to-end via the CON-20 test-only friend accessor
+// (IbdForkPrevalidateTestAccess — the same seam IbdReorgBeltTestAccess uses
+// for AttemptForkRecovery in reorg_belt_rebuild_flag_tests.cpp), with a real
+// ForkManager fork candidate and a real v4 VDF block (same FORGE-A / honest-
+// proof construction as cases 6-8). CIbdCoordinator needs only a default
+// CChainState + NodeContext — PrevalidateStagedForkBlock touches neither's
+// unset members beyond ClearInFlightState's null-guarded block_fetcher check.
+//
+// Load-bearing observables:
+//   * Arm 1: an invalid proof is rejected (false, INVALID) AND the fork is
+//     fully released (HasActiveFork() false, GetActiveFork() null).
+//   * Arm 2 (positive control): an honest proof is accepted (true,
+//     PREVALIDATED) and the fork stays staged (HasActiveFork() true) —
+//     proves arm 1's cancellation isn't a constant-cancel.
+//
+// Mutation: revert PrevalidateStagedForkBlock to
+// "ForkManager::GetInstance().PreValidateBlock(forkBlock, db); return true;"
+// (discarding the result) -> arm 1's
+// "!fm.HasActiveFork()" assertion goes RED (the block is still
+// rejected, but the fork is never released).
+void test_ibd_prevalidate_cancels_fork_on_failure()
+{
+    std::cout << "  test_ibd_prevalidate_cancels_fork_on_failure..." << std::flush;
+    VDFStagingParamsFixture fx(/*vdfAssumeValidHeight=*/0);
+    auto& fm = ForkManager::GetInstance();
+
+    CChainState cs;
+    NodeContext ctx;  // every component left null; PrevalidateStagedForkBlock
+                      // only touches ctx via ClearInFlightState's null-guarded
+                      // block_fetcher check.
+    CIbdCoordinator coordinator(cs, ctx);
+
+    const uint256 prev = MakePrev(0x77);
+    std::array<uint8_t, 20> minerAddr; minerAddr.fill(0x44);
+
+    // Arm 1: invalid proof -- must be rejected AND must not leave an active fork.
+    {
+        const int32_t height = 500;
+        ResetForkManagerState();
+        const int32_t forkPoint = height - 1;
+        std::map<int32_t, uint256> expected;
+        expected[height] = MakeHash(0xF1);
+        auto fork = fm.CreateForkCandidate(g_node_context, expected[height], forkPoint, forkPoint,
+                                           height, expected).fork;
+        assert(fork != nullptr);
+        assert(fm.HasActiveFork());
+
+        CBlock forged = MakeForgedVDFBlock(prev, height, minerAddr);
+        forged.nBits = 0x1a00ffff;  // claims far more work than the honest block
+        assert(fork->AddBlock(forged, expected[height], height));
+        assert(fork->GetBlockStatus(height) == ForkBlockStatus::PENDING);
+
+        CBlockchainDB db;  // never opened -- MIK step out of scope, per fixture
+        const bool prevalidated =
+            IbdForkPrevalidateTestAccess::Drive(coordinator, fork, height, db);
+
+        assert(!prevalidated);
+        assert(fork->GetBlockStatus(height) == ForkBlockStatus::INVALID);
+        // Load-bearing: the fork must be released after a failed pre-validation.
+        assert(!fm.HasActiveFork());
+        assert(fm.GetActiveFork() == nullptr);
+    }
+
+    // Arm 2 (positive control): honest proof -- accepted, fork stays staged.
+    {
+        const int32_t height = 501;
+        ResetForkManagerState();
+        const int32_t forkPoint = height - 1;
+        std::map<int32_t, uint256> expected;
+        expected[height] = MakeHash(0xF2);
+        auto fork = fm.CreateForkCandidate(g_node_context, expected[height], forkPoint, forkPoint,
+                                           height, expected).fork;
+        assert(fork != nullptr);
+
+        CBlock honest = MakeHonestVDFBlock(prev, height, minerAddr);
+        assert(fork->AddBlock(honest, expected[height], height));
+        assert(fork->GetBlockStatus(height) == ForkBlockStatus::PENDING);
+
+        CBlockchainDB db;
+        const bool prevalidated =
+            IbdForkPrevalidateTestAccess::Drive(coordinator, fork, height, db);
+
+        assert(prevalidated);
+        assert(fork->GetBlockStatus(height) == ForkBlockStatus::PREVALIDATED);
+        // Load-bearing: NOT cancelled -- still staged, proving arm 1's
+        // cancellation is conditional on failure, not unconditional.
+        assert(fm.HasActiveFork());
+        fm.CancelActive(g_node_context, CancelReason::Operator, "test cleanup");
+    }
+
+    assert(!fm.HasActiveFork());
     std::cout << " OK\n";
 }
 
@@ -690,13 +1157,19 @@ int main()
         test_legacy_out_of_order_arrival();
         test_legacy_excessive_hash_mismatch();
         test_legacy_fork_timeout();
+        test_legacy_vdf_garbage_proof_rejected();
+        test_legacy_vdf_honest_proof_accepted();
+        test_legacy_vdf_assumevalid_gate();
+        test_ibd_prevalidate_cancels_fork_on_failure();
     } catch (const std::exception& e) {
         std::cerr << "\nFAILED: " << e.what() << "\n";
         return 1;
     }
 
     std::cout << "\nAll fork-staging legacy-path regression tests passed.\n";
-    std::cout << "  5 cases: happy / failure / out-of-order / hash-mismatch / timeout.\n";
+    std::cout << "  9 cases: happy / failure / out-of-order / hash-mismatch / timeout /\n";
+    std::cout << "           vdf-garbage-proof-rejected / vdf-honest-accepted / vdf-avh-gate /\n";
+    std::cout << "           ibd-coordinator-prevalidate-cancels-fork (CON-20).\n";
     return 0;
 }
 

@@ -405,6 +405,7 @@ start_dilithion_node() {
     "$NODE_BINARY" \
         --datadir="$TEST_DATA_DIR" \
         --conf="$TEST_DATA_DIR/dilithion.conf" \
+        --no-upnp \
         > "$TEST_DATA_DIR/node.log" 2>&1 &
 
     NODE_PID=$!

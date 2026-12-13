@@ -3,6 +3,7 @@
 
 #include <consensus/validation.h>
 #include <consensus/tx_validation.h>
+#include <primitives/transaction.h>   // DeserializeCompactSize — single shared minimal decoder
 #include <consensus/pow.h>
 #include <consensus/vdf_validation.h>
 #include <consensus/params.h>
@@ -34,6 +35,94 @@ uint64_t CBlockValidator::CalculateBlockSubsidy(uint32_t nHeight) {
     nSubsidy >>= nHalvings;
 
     return nSubsidy;
+}
+
+// ---- Mining development contribution: pinned scripts + required amounts ----
+// The two scripts are built ONCE from the
+// consensus pubkey hashes; CheckCoinbase and the history-replay tool compare
+// coinbase outputs to them by byte-equality.
+namespace {
+std::vector<uint8_t> BuildPinnedP2PKH(const uint8_t hash20[20]) {
+    std::vector<uint8_t> spk;
+    spk.reserve(25);
+    spk.push_back(0x76);   // OP_DUP
+    spk.push_back(0xa9);   // OP_HASH160
+    spk.push_back(0x14);   // push 20
+    spk.insert(spk.end(), hash20, hash20 + 20);
+    spk.push_back(0x88);   // OP_EQUALVERIFY
+    spk.push_back(0xac);   // OP_CHECKSIG
+    return spk;
+}
+} // namespace
+
+const std::vector<uint8_t>& CBlockValidator::PinnedDevFundScript() {
+    static const std::vector<uint8_t> s = BuildPinnedP2PKH(Consensus::DEV_FUND_PUBKEY_HASH);
+    return s;
+}
+
+const std::vector<uint8_t>& CBlockValidator::PinnedDevRewardScript() {
+    static const std::vector<uint8_t> s = BuildPinnedP2PKH(Consensus::DEV_REWARD_PUBKEY_HASH);
+    return s;
+}
+
+void CBlockValidator::RequiredDevTax(uint32_t nHeight, uint64_t& requiredDevFund,
+                                     uint64_t& requiredDevReward) {
+    const uint64_t nSubsidy = CalculateBlockSubsidy(nHeight);
+    const uint64_t taxTotal = (nSubsidy * Consensus::MINING_TAX_PERCENT) / 100;
+    requiredDevFund   = (taxTotal * Consensus::DEV_FUND_SHARE) / 100;
+    requiredDevReward = taxTotal - requiredDevFund;
+}
+
+bool CBlockValidator::CoinbaseHasPinnedDevOutputs(const CTransaction& coinbase, uint32_t nHeight,
+                                                  std::string& error) {
+    if (nHeight == 0) return true;   // genesis: pre-funded, no tax
+
+    uint64_t requiredDevFund = 0, requiredDevReward = 0;
+    RequiredDevTax(nHeight, requiredDevFund, requiredDevReward);
+
+    // Must have at least 3 outputs (miner + dev fund + dev reward)
+    if (coinbase.vout.size() < 3) {
+        error = "Coinbase must have at least 3 outputs for mining development contribution";
+        return false;
+    }
+
+    const std::vector<uint8_t>& devFundSpk   = PinnedDevFundScript();
+    const std::vector<uint8_t>& devRewardSpk = PinnedDevRewardScript();
+    bool foundDevFund = false;
+    bool foundDevReward = false;
+
+    for (const auto& out : coinbase.vout) {
+        // BYTE-EQUALITY against the pinned 25-byte P2PKH script. A P2SH-shaped,
+        // legacy-37-byte, or any other script that merely CONTAINS the pinned
+        // 20-byte hash is not the dev-fund output. nValue is uint64_t and the
+        // required amount is uint64_t: the compare is unsigned, no promotion.
+        if (out.scriptPubKey == devFundSpk) {
+            if (out.nValue < requiredDevFund) {
+                error = "Dev Fund output insufficient: got " + std::to_string(out.nValue) +
+                        ", required " + std::to_string(requiredDevFund);
+                return false;
+            }
+            foundDevFund = true;
+        }
+        if (out.scriptPubKey == devRewardSpk) {
+            if (out.nValue < requiredDevReward) {
+                error = "Dev Reward output insufficient: got " + std::to_string(out.nValue) +
+                        ", required " + std::to_string(requiredDevReward);
+                return false;
+            }
+            foundDevReward = true;
+        }
+    }
+
+    if (!foundDevFund) {
+        error = "Missing Dev Fund output in coinbase (address: DJrywx4AsVQSPLZCKRdg8erZdPMNaRSrKq)";
+        return false;
+    }
+    if (!foundDevReward) {
+        error = "Missing Dev Reward output in coinbase (address: DRne9ygVbQJFKma1pyEMPpyRbjmVKNcbWe)";
+        return false;
+    }
+    return true;
 }
 
 uint256 CBlockValidator::BuildMerkleRoot(const std::vector<CTransactionRef>& transactions) const {
@@ -105,37 +194,22 @@ bool CBlockValidator::DeserializeBlockTransactions(
         return false;
     }
 
+    // Malleability finding #5: decode the block tx-count through the SINGLE
+    // shared CompactSize decoder (DeserializeCompactSize) instead of a third
+    // hand-rolled copy. This (a) enforces minimal encoding here too and (b)
+    // unifies the previously decoder-specific 255-prefix handling — the old
+    // inline copy special-rejected the 9-byte (255) prefix while the two other
+    // decoders accepted it. The
+    // absurd-count cap below (>100k) still rejects any genuinely large value.
     uint64_t txCount = 0;
-    uint8_t firstByte = data[offset++];
-
-    if (firstByte < 253) {
-        txCount = firstByte;
-    } else if (firstByte == 253) {
-        if (offset + 2 > dataSize) {
-            error = "Incomplete transaction count (253)";
+    {
+        const uint8_t* p = data + offset;
+        const uint8_t* endp = data + dataSize;
+        if (!DeserializeCompactSize(p, endp, txCount, &error)) {
+            // error string set by the shared decoder (truncation or non-minimal)
             return false;
         }
-        // CID 1675211 FIX: Cast to uint64_t before shifting to prevent sign extension
-        // When shifting uint8_t values, they are promoted to int (signed), which can cause
-        // sign extension if the high bit is set. Casting to uint64_t ensures unsigned behavior.
-        txCount = static_cast<uint64_t>(data[offset]) | (static_cast<uint64_t>(data[offset + 1]) << 8);
-        offset += 2;
-    } else if (firstByte == 254) {
-        if (offset + 4 > dataSize) {
-            error = "Incomplete transaction count (254)";
-            return false;
-        }
-        // CID 1675211 FIX: Cast to uint64_t before shifting to prevent sign extension
-        // When shifting uint8_t values, they are promoted to int (signed), which can cause
-        // sign extension if the high bit is set. Casting to uint64_t ensures unsigned behavior.
-        txCount = static_cast<uint64_t>(data[offset]) |
-                 (static_cast<uint64_t>(data[offset + 1]) << 8) |
-                 (static_cast<uint64_t>(data[offset + 2]) << 16) |
-                 (static_cast<uint64_t>(data[offset + 3]) << 24);
-        offset += 4;
-    } else {
-        error = "Unsupported transaction count encoding (255)";
-        return false;
+        offset = static_cast<size_t>(p - data);
     }
 
     if (txCount == 0) {
@@ -179,6 +253,24 @@ bool CBlockValidator::DeserializeBlockTransactions(
     // Verify we consumed all data
     if (offset != dataSize) {
         error = "Extra data after last transaction (" + std::to_string(dataSize - offset) + " bytes remaining)";
+        return false;
+    }
+
+    // Consensus form of the first transaction (v4.5.3 parity, every network,
+    // no height or network condition). The first transaction of a valid block
+    // is its coinbase: exactly one input with a null prevout, and at least one
+    // output. CTransaction::Deserialize accepts zero inputs and zero outputs,
+    // so the form is enforced here, in the one decoder every block-parsing
+    // caller shares; every caller that reads the first transaction then sees
+    // this form. txCount > 0 above, so transactions[0] exists. No valid block
+    // changes verdict: genesis and every mined coinbase on every network have
+    // this form, and ConnectTip's CHECK 0 already requires it at connect.
+    if (!transactions[0]->IsCoinBase()) {
+        error = "First transaction is not coinbase-form";
+        return false;
+    }
+    if (transactions[0]->vout.empty()) {
+        error = "Coinbase has no outputs";
         return false;
     }
 
@@ -239,8 +331,10 @@ bool CBlockValidator::CheckCoinbase(
         return false;
     }
 
-    // Coinbase scriptSig must be 2-20000 bytes (raised for Dilithium MIK + 3-4 attestation sigs)
-    if (coinbase.vin[0].scriptSig.size() < 2 || coinbase.vin[0].scriptSig.size() > 20000) {
+    // Coinbase scriptSig must be 2-20000 bytes (raised for Dilithium MIK + 3-4 attestation sigs).
+    // Bounds are Consensus::COINBASE_SCRIPTSIG_{MIN,MAX}_SIZE — shared with ConnectBlockChecks.
+    if (coinbase.vin[0].scriptSig.size() < Consensus::COINBASE_SCRIPTSIG_MIN_SIZE ||
+        coinbase.vin[0].scriptSig.size() > Consensus::COINBASE_SCRIPTSIG_MAX_SIZE) {
         error = "Coinbase scriptSig size invalid";
         return false;
     }
@@ -296,71 +390,13 @@ bool CBlockValidator::CheckCoinbase(
         return true;  // Testnet: no mining tax required
     }
 
-    uint64_t nSubsidy = CalculateBlockSubsidy(nHeight);
-    uint64_t taxTotal = (nSubsidy * Consensus::MINING_TAX_PERCENT) / 100;
-    uint64_t requiredDevFund = (taxTotal * Consensus::DEV_FUND_SHARE) / 100;
-    uint64_t requiredDevReward = taxTotal - requiredDevFund;
-
-    // Must have at least 3 outputs (miner + dev fund + dev reward)
-    if (coinbase.vout.size() < 3) {
-        error = "Coinbase must have at least 3 outputs for mining development contribution";
-        return false;
-    }
-
-    // Helper to extract pubkey hash from P2PKH scriptPubKey
-    auto extractPubKeyHash = [](const std::vector<uint8_t>& script) -> std::vector<uint8_t> {
-        // P2PKH format: OP_DUP(0x76) OP_HASH160(0xa9) 0x14 <20 bytes> OP_EQUALVERIFY(0x88) OP_CHECKSIG(0xac)
-        if (script.size() == 25 &&
-            script[0] == 0x76 &&
-            script[1] == 0xa9 &&
-            script[2] == 0x14 &&
-            script[23] == 0x88 &&
-            script[24] == 0xac) {
-            return std::vector<uint8_t>(script.begin() + 3, script.begin() + 23);
-        }
-        return {};
-    };
-
-    bool foundDevFund = false;
-    bool foundDevReward = false;
-
-    for (const auto& out : coinbase.vout) {
-        std::vector<uint8_t> scriptHash = extractPubKeyHash(out.scriptPubKey);
-        if (scriptHash.size() != 20) continue;
-
-        // Check Dev Fund output
-        if (std::equal(scriptHash.begin(), scriptHash.end(),
-                       Consensus::DEV_FUND_PUBKEY_HASH)) {
-            if (out.nValue < static_cast<CAmount>(requiredDevFund)) {
-                error = "Dev Fund output insufficient: got " + std::to_string(out.nValue) +
-                        ", required " + std::to_string(requiredDevFund);
-                return false;
-            }
-            foundDevFund = true;
-        }
-
-        // Check Dev Reward output
-        if (std::equal(scriptHash.begin(), scriptHash.end(),
-                       Consensus::DEV_REWARD_PUBKEY_HASH)) {
-            if (out.nValue < static_cast<CAmount>(requiredDevReward)) {
-                error = "Dev Reward output insufficient: got " + std::to_string(out.nValue) +
-                        ", required " + std::to_string(requiredDevReward);
-                return false;
-            }
-            foundDevReward = true;
-        }
-    }
-
-    if (!foundDevFund) {
-        error = "Missing Dev Fund output in coinbase (address: DJrywx4AsVQSPLZCKRdg8erZdPMNaRSrKq)";
-        return false;
-    }
-    if (!foundDevReward) {
-        error = "Missing Dev Reward output in coinbase (address: DRne9ygVbQJFKma1pyEMPpyRbjmVKNcbWe)";
-        return false;
-    }
-
-    return true;
+    // The tax outputs are recognised by BYTE-
+    // EQUALITY against the pinned 25-byte P2PKH scripts (CoinbaseHasPinnedDev-
+    // Outputs), never by extracting a 20-byte hash from a script and comparing
+    // it. The amount compare is uint64 vs uint64 (no CAmount promotion of a
+    // uint64 output value). Canonical history: 0 coinbases fail this predicate
+    // on DIL (h=1..92,630) or DilV (h=1..250,624) (A-05 walk).
+    return CoinbaseHasPinnedDevOutputs(coinbase, nHeight, error);
 }
 
 bool CBlockValidator::CheckNoDuplicateTransactions(

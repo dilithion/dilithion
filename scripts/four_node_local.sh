@@ -548,7 +548,7 @@ if [[ "$SCENARIO" = "stress" ]] || [[ "$SCENARIO" = "delay" ]] || [[ "$SCENARIO"
     elif [[ "$REORG_COUNT" -gt 0 ]] 2>/dev/null; then
         # Phase 10 PR10.5b harness softening (informed by empirical run 2026-05-01):
         # REORG_COUNT > 0 + FORK_BIAS_HITS = 0 is CONSISTENT WITH Phase 7's
-        # structural finding (cursor_phase_7_implementation_review.md
+        # structural finding (the Phase 7 implementation review,
         # §"Phase 9+ A1-vs-A2 DECISION CALLOUT") that ChainSelectorAdapter::
         # ProcessNewBlock BYPASSES fork-staging — reorgs that go through
         # chain_selector (1-block reorgs from competing miners under flag=0

@@ -6,7 +6,7 @@
 // PURPOSE: permanent CI infrastructure asserting that the legacy DilV
 // chain-selection path (DILITHION_USE_NEW_CHAIN_SELECTOR=0) and the port
 // path (=1) produce equivalent results on a representative set of inputs.
-// Modality (3) deliverable from feedback_audit_techniques_beyond_code_review.md.
+// Modality (3) deliverable (differential / equivalence testing) from the project's audit-modality catalog.
 //
 // SCOPE NOTE: full ActivateBestChain replay across both paths requires the
 // entire validation pipeline (chainparams, MIK validators, real CBlock
@@ -488,7 +488,7 @@ void test_diff_h5_equal_work_tiebreak_known_divergent()
 int main()
 {
     std::cout << "=== v4.3.3 T2 — legacy vs port differential testing ===" << std::endl;
-    std::cout << "    (modality 3, see feedback_audit_techniques_beyond_code_review.md)" << std::endl;
+    std::cout << "    (audit modality 3: differential / equivalence testing)" << std::endl;
     std::cout << "    Asserts no UNEXPECTED divergence between paths on the" << std::endl;
     std::cout << "    chain-selection helpers shared by both. Known-divergent" << std::endl;
     std::cout << "    cases (H5 equal-work tiebreak) are recorded but not" << std::endl;

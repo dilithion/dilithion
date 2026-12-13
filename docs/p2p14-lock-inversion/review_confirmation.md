@@ -1,4 +1,4 @@
-# P2P-14/15 convergence check — worktree `C:/tmp/a8-p2p15`, head `d63df3a6`
+# P2P-14/15 convergence check — worktree `<worktree>`, head `d63df3a6`
 
 Fresh context, read-only, **no Bash tool** (no `git diff`, no `git show`). Everything below is from
 reading the post-fix tree plus `.git/worktrees/a8-p2p15/logs/HEAD` (readable as a text file, which is

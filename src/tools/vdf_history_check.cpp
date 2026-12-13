@@ -3,10 +3,21 @@
 //
 // vdf-history-check — replay the LP-10 VDF consensus checks over stored blocks.
 //
-// WHY THIS EXISTS. `vdfProofEnforcementHeight` activates a consensus check every
-// DilV block must then satisfy: a verifying Wesolowski proof AND a valid
-// coinbase MIK signature. Every DilV block is a VDF block, so if blocks being
-// mined today would NOT pass, pinning any height HALTS the chain there. RPC
+// WHY THIS EXISTS. Two connect-path gates decide which DilV blocks must carry a
+// verifying Wesolowski proof and a valid coinbase MIK signature:
+//   * PROOF gate: vdfAssumeValidHeight (connect_checks.cpp
+//     ConnectPathMaySkipVDFVerify). It skips only buried history during IBD;
+//     post-IBD every VDF block is verified at every height.
+//   * MIK-SIGNATURE gate: vdfMIKSigEnforcementHeight (vdf_validation.cpp
+//     ConnectPathCheckVDFMIKSig). Present but OFF (999999999 on every network)
+//     pending a history replay. THIS is the knob that could halt DilV.
+// (This header used to name LP-10's single vdfProofEnforcementHeight. That
+// field had no reader after D-DIL-2026-09-10-1 and has been removed; see
+// `git log -S vdfProofEnforcementHeight`.)
+// Every DilV block is a VDF block, so if blocks being mined today would NOT
+// pass, turning the MIK-signature gate on at any height HALTS the chain there.
+// This tool is built only by its explicit `make vdf_history_check` target
+// (not part of `all`). RPC
 // cannot answer it — `getblock` exposes no vdfOutput, no vdfProofHash, no raw
 // hex and no coinbase scriptSig, and the proof lives in the scriptSig. It must
 // be replayed against stored blocks on a binary containing the checkers.
@@ -61,6 +72,35 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+// ---------------------------------------------------------------------------
+// Tri-state adapters (2026-09-13 reconciliation).
+//
+// This tool was written against LP-10's bool API. main's CheckVDFProofConnect /
+// CheckVDFBlockMIKSignature were superseded by the tri-state connect seam
+// (D-DIL-2026-09-10-1; the MIK half ported 2026-09-13). The adapters keep the
+// tool compiling AND make it strictly more informative: what used to be a single
+// "fail-open" bucket now separates
+//     PASS on a FORGED input      -> genuinely fail-open (the defect)
+//     STATE_UNAVAILABLE           -> could not evaluate (identity DB gap)
+// which were indistinguishable before, and the second was the dominant cause.
+// [[lesson_could_not_measure_must_never_read_as_passed]]
+enum class ReplayOutcome { Pass, Reject, Unavailable };
+
+static ReplayOutcome ReplayProof(const CBlock& b, int h, const uint256& prev, std::string& e) {
+    switch (ConnectPathCheckVDF(b, h, prev, /*fInitialBlockDownload=*/false, e)) {
+        case ConnectGateVerdict::PASS:              return ReplayOutcome::Pass;
+        case ConnectGateVerdict::REJECT:            return ReplayOutcome::Reject;
+        default:                                    return ReplayOutcome::Unavailable;
+    }
+}
+static ReplayOutcome ReplayMik(const CBlock& b, int h, std::string& e) {
+    switch (ConnectPathCheckVDFMIKSig(b, h, e)) {
+        case ConnectGateVerdict::PASS:              return ReplayOutcome::Pass;
+        case ConnectGateVerdict::REJECT:            return ReplayOutcome::Reject;
+        default:                                    return ReplayOutcome::Unavailable;
+    }
+}
 
 namespace {
 
@@ -119,7 +159,12 @@ bool InstallParams(const std::string& network)
     // FORCE THE ACTIVATION GATE OPEN so every block is truly checked. With the
     // shipped 999999999 sentinel this tool would report a flawless chain while
     // verifying nothing — the vacuous green it exists to prevent.
-    Dilithion::g_chainParams->vdfProofEnforcementHeight = 0;
+    Dilithion::g_chainParams->vdfMIKSigEnforcementHeight = 0;
+    // The VDF proof seam is gated by vdfAssumeValidHeight (skip at/below,
+    // and only during IBD). Replaying history means judging every block, so
+    // the tool passes fInitialBlockDownload=false at every call site below
+    // rather than moving the knob.
+    Dilithion::g_chainParams->vdfAssumeValidHeight = 0;
     return true;
 }
 
@@ -433,13 +478,19 @@ ScanResult ScanChain(const std::string& blocksDir, int fromHeight, int toHeight,
         }
 
         std::string e1;
-        const bool okProof = CheckVDFProofConnect(block, h, block.hashPrevBlock, e1);
+        const ReplayOutcome rProof = ReplayProof(block, h, block.hashPrevBlock, e1);
+        const bool okProof = (rProof == ReplayOutcome::Pass);
+        if (rProof == ReplayOutcome::Unavailable)
+            res.failures.push_back({h, "vdf-proof-UNEVALUATED", e1});
         if (!okProof) {
             res.failures.push_back({h, "vdf-proof", e1});
             if (verbose) std::cout << "  FAIL h=" << h << " vdf-proof: " << e1 << "\n";
         }
         std::string e2;
-        const bool okMik = CheckVDFBlockMIKSignature(block, h, e2);
+        const ReplayOutcome rMik = ReplayMik(block, h, e2);
+        const bool okMik = (rMik == ReplayOutcome::Pass);
+        if (rMik == ReplayOutcome::Unavailable)
+            res.failures.push_back({h, "mik-signature-UNEVALUATED", e2});
         if (!okMik) {
             res.failures.push_back({h, "mik-signature", e2});
             if (verbose) std::cout << "  FAIL h=" << h << " mik-signature: " << e2 << "\n";
@@ -459,7 +510,7 @@ ScanResult ScanChain(const std::string& blocksDir, int fromHeight, int toHeight,
             int pt = -1;
             if (ForgeMIKSignatureBytes(probe, &pt)) {
                 std::string ep;
-                const bool failOpen = CheckVDFBlockMIKSignature(probe, h, ep);
+                const bool failOpen = (ReplayMik(probe, h, ep) == ReplayOutcome::Pass);
                 if (failOpen) ++res.mikFailOpen; else ++res.mikEnforced;
                 const MikView mv = ParseMik(block);
                 if (mv.ok && mv.type == DFMP::MIK_TYPE_REFERENCE) {
@@ -505,21 +556,21 @@ ScanResult ScanChain(const std::string& blocksDir, int fromHeight, int toHeight,
         CBlock clean;
         if (db.ReadBlock(probeHash, clean)) {
             std::string e;
-            const bool cleanProof = CheckVDFProofConnect(clean, res.probeHeight, clean.hashPrevBlock, e);
+            const bool cleanProof = ReplayProof(clean, res.probeHeight, clean.hashPrevBlock, e) == ReplayOutcome::Pass;
             std::string e2;
-            const bool cleanMik   = CheckVDFBlockMIKSignature(clean, res.probeHeight, e2);
+            const bool cleanMik   = ReplayMik(clean, res.probeHeight, e2) == ReplayOutcome::Pass;
 
             CBlock mp = clean;
             mp.vdfOutput.data[0] ^= 0x01;
             std::string e3;
             res.proofControl = cleanProof &&
-                               !CheckVDFProofConnect(mp, res.probeHeight, mp.hashPrevBlock, e3);
+                               ReplayProof(mp, res.probeHeight, mp.hashPrevBlock, e3) != ReplayOutcome::Pass;
 
             CBlock mm = clean;
             if (cleanMik && ForgeMIKSignatureBytes(mm, &res.probeMikType)) {
                 res.mikMutApplied = true;
                 std::string e4;
-                res.mikControl = !CheckVDFBlockMIKSignature(mm, res.probeHeight, e4);
+                res.mikControl = ReplayMik(mm, res.probeHeight, e4) != ReplayOutcome::Pass;
             }
         }
         // One control per MIK type actually present in the range.
@@ -527,12 +578,14 @@ ScanResult ScanChain(const std::string& blocksDir, int fromHeight, int toHeight,
             CBlock c;
             if (!db.ReadBlock(hash, c)) return;
             std::string ea;
-            if (!CheckVDFBlockMIKSignature(c, height, ea)) return;   // must pass clean
+            if (ReplayMik(c, height, ea) != ReplayOutcome::Pass) return;   // must pass clean
             int t = -1;
             CBlock m = c;
             if (!ForgeMIKSignatureBytes(m, &t)) return;
             std::string eb;
-            out = !CheckVDFBlockMIKSignature(m, height, eb);
+            // Only a genuine REJECT means the control FIRED. STATE_UNAVAILABLE is
+            // 'could not evaluate' and must never be scored as enforcement.
+            out = (ReplayMik(m, height, eb) == ReplayOutcome::Reject);
         };
         if (res.regProbe) runTypeControl(regProbeHash, res.regProbeH, res.regControl);
         if (res.refProbe) runTypeControl(refProbeHash, res.refProbeH, res.refControl);

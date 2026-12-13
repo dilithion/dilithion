@@ -1,4 +1,22 @@
 <?php
+
+if (!function_exists('dil_rpc_pw')) {
+  function dil_rpc_pw($port) {
+    static $cache = array();
+    if (isset($cache[$port])) return $cache[$port];
+    // Optional php-readable creds file (rpc passwords only). Format: <port>=<password>.
+    $conf = '/etc/dilithion/explorer-rpc-creds';
+    $pw = 'rpc';
+    if (is_readable($conf)) {
+      foreach (file($conf) as $line) {
+        $line = trim($line); if ($line === '' || $line[0] === '#') continue;
+        $kv = explode('=', $line, 2); if (count($kv) === 2 && (int)$kv[0] === (int)$port && $kv[1] !== '') { $pw = $kv[1]; break; }
+      }
+    }
+    return $cache[$port] = $pw;
+  }
+}
+
 /**
  * Shared helpers for extended /api/stats.php metrics:
  *   - active miners (distinct MIKs in last-N blocks)
@@ -32,6 +50,14 @@ const SEED_NODES = [
 // Cache dir lives at explorer/cache (sibling of api/). PHP-FPM (www-data)
 // must be able to write here. Bootstrap on first call so a fresh deploy
 // doesn't need a manual mkdir.
+//
+// IMPORTANT operator note: if the cache dir already exists owned by root
+// (e.g. created by a manual `mkdir` or a one-off root-run script), this
+// function does NOT chown it. www-data will fail _acquireSingleFlight()
+// silently (fopen 'c' returns false), every miss falls into the contended
+// path, and the explorer appears to flap. Fix: `chown -R www-data:www-data
+// /root/dilithion/explorer/cache/`. Lesson from the 2026-05-03 explorer
+// flap incident.
 function _explorerCacheDir(): string {
     $dir = __DIR__ . "/../cache";
     if (!is_dir($dir)) @mkdir($dir, 0775, true);
@@ -169,7 +195,7 @@ function getNodesOnline(int $rpcPort, string $chain): ?array {
                 CURLOPT_HTTPHEADER     => [
                     'Content-Type: application/json',
                     'X-Dilithion-RPC: 1',
-                    'Authorization: Basic ' . base64_encode('rpc:rpc'),
+                    'Authorization: Basic ' . base64_encode('rpc:' . (($host === '127.0.0.1') ? dil_rpc_pw($rpcPort) : 'rpc')),  // local node uses the configured credential; other hosts use the default
                 ],
             ]);
             curl_multi_add_handle($multi, $ch);

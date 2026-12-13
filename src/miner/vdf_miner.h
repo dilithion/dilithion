@@ -11,14 +11,115 @@
 #include <primitives/block.h>
 #include <uint256.h>
 
+#include <algorithm>
 #include <atomic>
+#include <cstdint>
 #include <chrono>
 #include <thread>
 #include <mutex>
 #include <functional>
 #include <condition_variable>
 #include <array>
+#include <optional>
 #include <utility>
+
+/**
+ * VDF block timing from the PARENT's timestamp (v4.6.0 activation proposal,
+ * section 3.6). The consensus rule is block.nTime >= prev.nTime + minGap. The
+ * miner used to wait minGap from LOCAL RECEIPT of the parent and then stamp
+ * GetTime(), so a miner whose clock lagged, or whose parent arrived late,
+ * produced a block every synced peer rejects.
+ *
+ * VDFMinerGraceSeconds: seconds still to wait = the larger of the local grace
+ *   window (collects competing VDF outputs) and the time until now reaches
+ *   prev.nTime + minGap. With no parent time known, the local window alone.
+ * VDFMinerStampTime: the nTime to stamp = max(now, prev.nTime + minGap), or
+ *   std::nullopt, and the miner drops the round, when (a) the parent's time
+ *   is unknown: the validator judges the gap from the parent, so a miner that
+ *   cannot read it must not guess (fold round 3, P6; it used to stamp
+ *   GetTime()), or (b) the stamp does not fit the header's uint32 nTime (a
+ *   wrapped stamp would be a small time every peer rejects).
+ * VDFMinerSignatureCovers: whether a template's MIK signature, made over the
+ *   template's own nTime, still verifies at the stamped nTime. The validator
+ *   accepts the signature only when 0 <= stamp - templateTime <= window
+ *   (DFMP::VerifyMIKSignature: the exact time, then back
+ *   kMIKVerifyBackwardWindowSeconds). Waiting for a parent stamped ahead of our
+ *   clock can push the stamp past that window; the miner then re-signs (a fresh
+ *   template, same VDF result) instead of producing a block whose signature
+ *   fork staging refuses.
+ */
+inline int VDFMinerGraceSeconds(int64_t sinceHeightSec, int64_t now,
+                                bool havePrevTime, uint32_t prevTime, int minGap)
+{
+    int64_t wait = static_cast<int64_t>(minGap) - sinceHeightSec;
+    if (havePrevTime) {
+        wait = std::max<int64_t>(wait, static_cast<int64_t>(prevTime) + minGap - now);
+    }
+    if (wait < 0) wait = 0;
+    if (wait > 0x7fffffff) wait = 0x7fffffff;
+    return static_cast<int>(wait);
+}
+inline std::optional<uint32_t> VDFMinerStampTime(int64_t now, bool havePrevTime, uint32_t prevTime, int minGap)
+{
+    if (!havePrevTime) {
+        return std::nullopt;
+    }
+    const int64_t t = std::max<int64_t>(now, static_cast<int64_t>(prevTime) + minGap);
+    if (t < 0 || t > static_cast<int64_t>(UINT32_MAX)) {
+        return std::nullopt;
+    }
+    return static_cast<uint32_t>(t);
+}
+inline bool VDFMinerSignatureCovers(uint32_t templateTime, uint32_t stamp, uint32_t window)
+{
+    return stamp >= templateTime && stamp - templateTime <= window;
+}
+
+/**
+ * The block the VDF miner stamps (the H-1 re-sign step, extracted so it can
+ * be tested without a mining loop). `finalized` is the template the VDF was
+ * computed for, already finalised; `stamp` is the nTime the miner wants.
+ *  - The template's MIK signature covers the stamp: returns `finalized`.
+ *  - Otherwise takes ONE fresh template from `provider` (signed now). If it is
+ *    for the SAME parent, height and payout address, finalises it with
+ *    `finalize` (the same VDF result: the challenge binds only those three),
+ *    raises `stamp` to the fresh template's nTime if the clock ticked past the
+ *    original stamp, and returns it if its signature covers that stamp.
+ *  - Anything else (no provider, no template, different work, finalize
+ *    failure, still not covered): std::nullopt; the caller drops the round.
+ * `stamp` is only ever raised, and only to the re-signed template's nTime.
+ */
+std::optional<CBlock> VDFMinerBlockForStamp(
+    const CBlock& finalized, uint32_t& stamp, uint32_t window,
+    const std::function<std::optional<CBlockTemplate>()>& provider,
+    const uint256& prevHash, uint32_t height, const std::array<uint8_t, 20>& minerAddr,
+    const std::function<bool(CBlock&)>& finalize);
+
+/**
+ * VDFMinerCoinbaseIdInRange: whether the coinbase of a FINALISED block has an id in the
+ * reserved range (IsUndoRangeTxid). Finalising embeds the VDF proof in the coinbase
+ * scriptSig, so the id the template builder tested is not the id that is mined.
+ * It reads the coinbase from the front of the block's transaction bytes, whatever follows it.
+ * The transaction count is decoded by the same shared decoder the block validator uses
+ * (DeserializeCompactSize), so every count width is read as the validator reads it.
+ * It FAILS CLOSED: an empty block, a count that is truncated or not minimally encoded, a count
+ * of 0, or a coinbase that does not parse returns true (treated as in the range), never false.
+ *
+ * VDFMinerKeepCoinbaseOutOfRange: the block the VDF miner submits, with that id out of the
+ * range. `finalized` is the block as finalised. If `inRange` is false for it, it is returned.
+ * Otherwise, at most 3 extra times: take a fresh template from `provider` (a new MIK
+ * signature, so a different coinbase) for the SAME parent, height and payout address,
+ * finalise it with `finalize` (the same VDF result) and test it again. Anything else
+ * changed, or every turn lands in the range: std::nullopt; the caller drops the round.
+ * A block whose id is in the range is never returned.
+ */
+bool VDFMinerCoinbaseIdInRange(const CBlock& block);
+std::optional<CBlock> VDFMinerKeepCoinbaseOutOfRange(
+    const CBlock& finalized,
+    const std::function<std::optional<CBlockTemplate>()>& provider,
+    const uint256& prevHash, uint32_t height, const std::array<uint8_t, 20>& minerAddr,
+    const std::function<bool(CBlock&)>& finalize,
+    const std::function<bool(const CBlock&)>& inRange);
 
 /**
  * VDF Mining Controller

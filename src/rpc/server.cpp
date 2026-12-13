@@ -2,14 +2,19 @@
 // Distributed under the MIT software license
 
 #include <rpc/server.h>
+#include <rpc/csrf_header.h>  // header-block-only CSRF check, SSoT
 #include <rpc/auth.h>
 #include <node/block_processing.h>  // BanMIK/UnbanMIK/ListBannedMIKs
+#include <node/fork_manager.h>  // NETH-4 fold R5: OperatorReset
 #include <node/registration_manager.h>  // v4.0.18: CRegistrationManager snapshot accessor
 #include <net/sock.h>
 #include <net/dns.h>
+#include <util/fdset_guard.h>  // ShouldLogRefusal
 #include <core/version.h>
 #include <rpc/json_util.h>  // RPC-007 FIX: Proper JSON parsing
 #include <rpc/logger.h>  // Phase 1: Request logging
+#include <util/logging.h>  // v4.6.0 lane E: Stop()'s completion marker
+#include <util/live_thread_count.h>  // v4.6.0 lane E: worker liveness in that marker
 #include <rpc/ssl_wrapper.h>  // Phase 3: SSL/TLS support
 #include <rpc/websocket.h>  // Phase 4: WebSocket support
 #include <api/wallet_html.h>  // Web wallet UI
@@ -54,6 +59,7 @@
 #include <amount.h>
 #include <net/peers.h>  // For CPeerManager
 #include <core/node_context.h>  // For g_node_context
+#include <node/sync_stall_snapshot.h>  // HOSTLOOP C4: sync_stall in getblockchaininfo
 #include <net/port/sync_coordinator.h>  // Phase 6 PR6.5a: IsInitialBlockDownload via adapter
 #include <node/peer_mik_tracker.h>  // Sybil defense Phase 1
 #include <vdf/cooldown_tracker.h>   // Sybil defense Phase 4
@@ -67,6 +73,7 @@
 #include <net/serialize.h>  // T1.B: CDataStream for partial-Merkle-tree serialization
 
 #include <array>
+#include <cassert>
 #include <sstream>
 #include <cstring>
 #include <cctype>  // CID 1675176: For std::isxdigit
@@ -136,30 +143,12 @@ static std::string GetClientIP(int clientSocket) {
 }
 
 /**
- * Safely parse string to double with validation
- * Prevents RPC server crashes from malformed numeric inputs
- */
-static double SafeParseDouble(const std::string& str, double min_val, double max_val) {
-    try {
-        double result = std::stod(str);
-        if (result < min_val || result > max_val) {
-            throw std::runtime_error("Value out of valid range");
-        }
-        return result;
-    } catch (const std::invalid_argument&) {
-        throw std::runtime_error("Invalid number format");
-    } catch (const std::out_of_range&) {
-        throw std::runtime_error("Number out of range");
-    }
-}
-
-/**
  * Safely parse string to int64_t with validation
  * Prevents RPC server crashes from malformed numeric inputs
  */
 static int64_t SafeParseInt64(const std::string& str, int64_t min_val, int64_t max_val) {
     try {
-        int64_t result = std::stoll(str);
+        int64_t result = std::stoll(str); // amount-guard: not-an-amount: bounded integer for a block count (generatetoaddress nblocks, 1 to 1000)
         if (result < min_val || result > max_val) {
             throw std::runtime_error("Value out of valid range");
         }
@@ -290,6 +279,7 @@ CRPCServer::CRPCServer(uint16_t port)
 
     // Network and general
     m_handlers["getnetworkinfo"] = [this](const std::string& p) { return RPC_GetNetworkInfo(p); };
+    m_handlers["getrpcinfo"] = [this](const std::string& p) { return RPC_GetRPCInfo(p); };
     m_handlers["getpeerinfo"] = [this](const std::string& p) { return RPC_GetPeerInfo(p); };
     // Phase 9 PR9.3: --usenewpeerman burn-in telemetry (read-only views).
     m_handlers["getsyncstatus"] = [this](const std::string& p) { return RPC_GetSyncStatus(p); };
@@ -357,8 +347,14 @@ CRPCServer::CRPCServer(uint16_t port)
     m_handlers["acceptswap"] = [this](const std::string& p) { return RPC_AcceptSwap(p); };
     m_handlers["listswaps"] = [this](const std::string& p) { return RPC_ListSwaps(p); };
 
-    // Seed attestation (Phase 2+3)
-    m_handlers["getmikattestation"] = [this](const std::string& p) { return RPC_GetMIKAttestation(p); };
+    // Seed attestation (Phase 2+3). ExecuteRPC dispatches this one with the
+    // request's peerAddr (see there); this params-only entry is what the
+    // handler table, `help` and the permission census see, and anything that
+    // calls it without a request (InvokeRPCForTest) has no caller address and
+    // is refused by the handler.
+    m_handlers["getmikattestation"] = [this](const std::string& p) {
+        return RPC_GetMIKAttestation(p, std::string());
+    };
 
     // T1.B: small RPCs cluster (Bitcoin Core port v28.0).
     // gettxoutproof is an instance method (needs m_blockchain access). The
@@ -376,14 +372,80 @@ CRPCServer::CRPCServer(uint16_t port)
     m_handlers["waitforblockheight"] = [](const std::string& p) { return RPC_WaitForBlockHeight(p); };
     m_handlers["gettxoutproof"]      = [this](const std::string& p) { return RPC_GetTxOutProof(p); };
     m_handlers["verifytxoutproof"]   = [](const std::string& p) { return RPC_VerifyTxOutProof(p); };
+
+    RebuildKnownMethods();
+}
+
+// The lock-free m_knownMethods read in HandleClient is safe only while no
+// handler write happens during serving. That was a convention; this makes it a
+// check at every write point (RebuildKnownMethods and the RegisterDNARpc
+// handler writes). A debug build asserts; a release build logs and refuses.
+bool CRPCServer::RefuseHandlerWriteWhileServing(const char* where) const {
+    if (!m_running.load()) return false;
+    std::cerr << "[RPC] " << where << " refused: the handler table is frozen while the server is running"
+              << std::endl;
+    assert(false && "RPC handler table written while the server is running");
+    return true;
+}
+
+// Copy the handler names into m_knownMethods (see server.h). Runs only while
+// the server is not serving: at the end of the constructor and at the end of
+// RegisterDNARpc, both of which precede Start().
+void CRPCServer::RebuildKnownMethods() {
+    if (RefuseHandlerWriteWhileServing("RebuildKnownMethods")) return;
+    m_knownMethods.clear();
+    for (const auto& entry : m_handlers) {
+        m_knownMethods.insert(entry.first);
+    }
+}
+
+// The chain database for the STATIC handlers (verifytxoutproof's legacy
+// merkle-root fallback, panel pack 1): they have no `this`, so the last
+// server to register a chain DB publishes it here. The node runs one server;
+// tests register per fixture. A server withdraws its own in Stop() (panel
+// 16b8b807 R1: a stopped server serves nothing, and the node closes the
+// chain DB after stopping the server) and again in its destructor (the
+// backstop for a server that is destroyed without Stop()).
+static std::atomic<CBlockchainDB*> s_static_rpc_blockchain{nullptr};
+
+void CRPCServer::RegisterBlockchain(CBlockchainDB* blockchain) {
+    m_blockchain = blockchain;
+    s_static_rpc_blockchain.store(blockchain);
 }
 
 CRPCServer::~CRPCServer() {
     Stop();
+    // Never leave the static handlers pointing at a chain DB this server
+    // registered and may outlive.
+    CBlockchainDB* mine = m_blockchain;
+    s_static_rpc_blockchain.compare_exchange_strong(mine, nullptr);
 }
 
 void CRPCServer::RegisterDNARpc(digital_dna::DigitalDNARpc* dna_rpc) {
     if (!dna_rpc) return;
+
+    // The handler table and the known-method set are written only while the
+    // server is not serving (m_knownMethods is read without a lock). Both node
+    // mains register before Start(); refuse a late call rather than race.
+    //
+    // The guard check, the handler-table writes and RebuildKnownMethods() all
+    // run under m_lifecycleMutex, the mutex Start() and Stop() hold for their
+    // whole bodies. A registration therefore cannot overlap a Start() that is
+    // about to spawn workers, nor a Stop() that is still joining them: it sees
+    // either "not yet started" (and finishes before Start() can begin) or
+    // "running / draining" (and is refused).
+    //
+    // WebSocket workers need no counter of their own. The WebSocket listener is
+    // started only by Start() (under this mutex) or by InitializeWebSocket()
+    // while m_running is true, and Stop() stops it under this mutex; so
+    // "m_running is false and the mutex is held" means no WebSocket worker can
+    // be live either.
+    std::lock_guard<std::mutex> lifecycle(m_lifecycleMutex);
+    if (m_running.load() || m_live_workers.load() > 0) {  // workers may still be draining after Stop() clears m_running
+        std::cerr << "[RPC] RegisterDNARpc ignored: the server is already running" << std::endl;
+        return;
+    }
+    if (RefuseHandlerWriteWhileServing("RegisterDNARpc")) return;
 
     // Bridge DNA RPC commands into the main RPC handler dispatch.
     // DNA RPC uses map<string,string>, main RPC uses string -> string.
@@ -430,18 +492,30 @@ void CRPCServer::RegisterDNARpc(digital_dna::DigitalDNARpc* dna_rpc) {
 
             auto result = dna_rpc->execute(cmd, dna_params);
 
-            // Convert result map<string,string> to JSON string
+            // Convert result map<string,string> to JSON string.
+            // RPC-ERROR-ENVELOPE-CONCATENATES-CLIENT-BYTES-RAW: the DNA
+            // commands echo client parameters into their values ("mik",
+            // "address", "Identity not registered: <param>"), and the params
+            // they see are cut out of the re-serialized JSON by quote-hunting,
+            // so a value can hold '"', a trailing '\', or a fragment like
+            // `{"a":"b`. A value goes out RAW only when it looks like a JSON
+            // literal (the original sniff) AND is one complete, valid JSON
+            // text; everything else -- including a sniffed value that does
+            // not parse, such as "12.5%" -- goes out as an escaped string.
+            // Keys are escaped as well. For every value that was valid JSON
+            // before, the output is unchanged.
             std::ostringstream oss;
             oss << "{";
             bool first = true;
             for (const auto& [k, v] : result) {
                 if (!first) oss << ",";
-                oss << "\"" << k << "\":";
+                oss << "\"" << EscapeJSON(k) << "\":";
                 if (!v.empty() && (v[0] == '[' || v[0] == '{' || v == "true" || v == "false" ||
-                    (v[0] >= '0' && v[0] <= '9') || v[0] == '-')) {
+                    (v[0] >= '0' && v[0] <= '9') || v[0] == '-') &&
+                    nlohmann::json::accept(v)) {
                     oss << v;
                 } else {
-                    oss << "\"" << v << "\"";
+                    oss << "\"" << EscapeJSON(v) << "\"";
                 }
                 first = false;
             }
@@ -450,10 +524,14 @@ void CRPCServer::RegisterDNARpc(digital_dna::DigitalDNARpc* dna_rpc) {
         };
     }
 
+    RebuildKnownMethods();
     std::cout << "[RPC] Registered " << commands.size() << " Digital DNA RPC commands" << std::endl;
 }
 
 bool CRPCServer::Start() {
+    // E5: a Start() never interleaves with a Stop() still joining (see
+    // m_lifecycleMutex in server.h).
+    std::lock_guard<std::mutex> lifecycle(m_lifecycleMutex);
     if (m_running) {
         return false;
     }
@@ -567,13 +645,13 @@ bool CRPCServer::Start() {
         }
         std::cout << std::endl;
         if (m_publicAPI) {
-            std::cout << "[RPC] Wallet UI (GET / and GET /wallet) is DISABLED on this "
-                         "--public-api node (no page, no admin-token minting). "
-                         "SSH-tunnel to a loopback RPC to use the wallet."
+            std::cout << "[RPC] Wallet UI (GET / and GET /wallet) and miner dashboard (GET /miner) are "
+                         "DISABLED on this --public-api node (no page, no admin-token minting). "
+                         "SSH-tunnel to a loopback RPC to use them."
                       << std::endl;
         } else {
-            std::cout << "[RPC] Wallet UI (GET / and GET /wallet) is served to LOOPBACK "
-                         "SOCKET PEERS ONLY (127.0.0.0/8, ::1); the Host header is not "
+            std::cout << "[RPC] Wallet UI (GET / and GET /wallet) and miner dashboard (GET /miner) are "
+                         "served to LOOPBACK SOCKET PEERS ONLY (127.0.0.0/8, ::1); the Host header is not "
                          "trusted for this decision."
                       << std::endl;
         }
@@ -619,13 +697,47 @@ bool CRPCServer::Start() {
     // Start cleanup thread (rate limiter maintenance)
     m_cleanupThread = std::thread(&CRPCServer::CleanupThread, this);
 
+    // WebSocket transport (if InitializeWebSocket configured it). Started here,
+    // not in InitializeWebSocket, so its handshake policy -- Host allowlist,
+    // credentials, permissions -- is fully configured before its listener
+    // thread exists. A bind failure is reported and the node continues without
+    // WebSocket, as before.
+    StartWebSocketListener();
+
     return true;
 }
 
 void CRPCServer::Stop() {
+    // Panel 16b8b807 (R1): withdraw the static handlers' chain DB FIRST, and
+    // unconditionally (a server that registered a chain DB but never
+    // started still published it). Only this server's own registration is
+    // withdrawn (compare-exchange). A static handler already holding the
+    // pointer finishes on it -- the worker joins below wait for it -- and
+    // one arriving after this line sees null and fails closed (`[]`).
+    {
+        CBlockchainDB* mine = m_blockchain;
+        s_static_rpc_blockchain.compare_exchange_strong(mine, nullptr);
+    }
+
+    // v4.6.0 lane E, item E5 (the RPC-lifecycle Stop() re-entrancy row):
+    // IDEMPOTENT WITH WAIT. The whole teardown below runs under m_lifecycleMutex, so a second
+    // caller blocks here until the first caller's joins are done, and then
+    // reads m_running == false and returns. Before this, the check below ran
+    // unlocked: the loser of the race returned at once while the winner was
+    // still joining the workers, and main's shutdown walked on into
+    // ReleaseNodeIndexes / database close with a request in flight. The
+    // remaining early return is reached only when the server never started or
+    // a previous Stop() has COMPLETED -- so a Stop() that returns means no
+    // worker is running, whoever called it. Arm: rpc_tests
+    // TestConcurrentStopWaitsForFirstCallersJoins.
+    std::lock_guard<std::mutex> lifecycle(m_lifecycleMutex);
     if (!m_running) {
         return;
     }
+
+    // v4.6.0 lane E: how many workers were still running when this stop
+    // began (read BEFORE m_running is cleared), for the marker below.
+    const int workers_running_at_stop = m_live_workers.load();
 
     m_running = false;
 
@@ -642,17 +754,6 @@ void CRPCServer::Stop() {
         m_websocket_server->Stop();
     }
 
-    // Phase 3: Clean up all SSL connections
-    if (m_ssl_wrapper) {
-        std::lock_guard<std::mutex> lock(m_ssl_mutex);
-        for (auto& pair : m_ssl_connections) {
-            m_ssl_wrapper->SSLShutdown(pair.second);
-            m_ssl_wrapper->SSLFree(pair.second);
-            closesocket(pair.first);
-        }
-        m_ssl_connections.clear();
-    }
-
     // Shutdown and close server socket.
     //
     // EXCHANGE, not load-then-close-the-local. Claiming the fd and publishing
@@ -667,36 +768,26 @@ void CRPCServer::Stop() {
     // concurrent caller could re-read INVALID_SOCKET at the close and skip it,
     // so a double close needed an unlucky interleaving. Loading ONCE into a
     // local and closing THAT makes it certain: both callers hold the same live
-    // fd in their own frame and both close it. Reachable -- Stop() runs from
-    // main (node/dilithion-node.cpp:8862), from a POSIX signal handler
-    // (:2366 -> :529) and from SetConsoleCtrlHandler (:2386), on separate
-    // threads, and `if (!m_running)` above is check-then-act so both get past it.
+    // fd in their own frame and both close it. That was reachable when Stop()
+    // ran from main AND from the signal handler on another thread, both past an
+    // unlocked `if (!m_running)`.
     //
-    // This does NOT reintroduce the early-return regression that an earlier
-    // revision of this PR was reverted for. That one came from exchanging
-    // m_running and returning bool, which let the LOSER return before the
-    // teardown and allowed ~CRPCServer to destroy thread objects under a live
-    // join(). Stop() is void and there is no early return after the m_running
-    // check, so both callers still traverse the whole teardown. This exchange
-    // is on the SOCKET only and changes nothing about the joins.
+    // v4.6.0 lane E (E5): since m_lifecycleMutex serialises Stop(), only ONE
+    // caller ever reaches this block per Start(). The exchange stays -- it is
+    // also what ServerThread's concurrent load of the fd pairs with (see the
+    // ordering note below), and that pairing is not about Stop() callers.
     //
-    // ⚠️ DO NOT read that as "the joins are therefore safe". An earlier draft
-    // of this comment said joinable() makes the second pass a no-op. THAT IS
-    // FALSE and it blessed UB as safe: joinable() at the join below stays TRUE
-    // for the entire duration of the first caller's join(), so both threads
-    // enter it -- and concurrent join() on one std::thread is a data race on
-    // the thread object, while m_workerThreads.clear() destroys objects the
-    // other caller is holding by reference in its range-for.
-    //
-    // That hazard is PRE-EXISTING and this PR neither causes nor fixes it. It
-    // belongs to the RPC-lifecycle register row with Stop() re-entrancy. The
-    // point of writing it here is that the three blocks in this function are
-    // NOT equally safe and a reader should not generalise from one to another:
+    // The JOIN block further down is what the mutex actually fixed. Before it,
+    // joinable() stayed TRUE for the entire duration of the first caller's
+    // join(), so two callers could both enter it -- concurrent join() on one
+    // std::thread is a data race on the thread object, and
+    // m_workerThreads.clear() destroyed objects the other caller was holding by
+    // reference in its range-for. And the caller that LOST the m_running check
+    // returned without waiting for those joins at all (lane E, item E5). Both
+    // are closed by the mutex, not by joinable():
     //   SSL block     idempotent -- mutex + clear
     //   socket block  idempotent -- this exchange
-    //   join block    NOT idempotent
-    // A comment claiming otherwise is how the original hole in this file
-    // survived review, so it does not get to happen twice.
+    //   join block    single caller -- m_lifecycleMutex (E5)
     //
     // Ordering: m_running = false above is sequenced-before this release
     // exchange, so any thread observing INVALID_SOCKET here must also observe
@@ -719,18 +810,51 @@ void CRPCServer::Stop() {
         // to destroy.
     }
 
-    // RPC-002: Wake up all worker threads so they can exit
-    m_queueCV.notify_all();
-
-    // Wait for server thread
+    // Wait for the accept thread: after this nothing pushes to m_clientQueue.
     if (m_serverThread.joinable()) {
         m_serverThread.join();
     }
 
+    // Close every connection still queued, unserved. A socket
+    // that already completed its SSL handshake belongs to m_ssl_connections
+    // and is closed by the SSL cleanup below - exactly one close per
+    // descriptor. Lock order queue -> ssl is not taken anywhere else.
+    {
+        std::lock_guard<std::mutex> qlock(m_queueMutex);
+        std::lock_guard<std::mutex> slock(m_ssl_mutex);
+        while (!m_clientQueue.empty()) {
+            const int s = m_clientQueue.front();
+            m_clientQueue.pop();
+            if (m_ssl_connections.count(s)) continue;
+            #ifdef _WIN32
+            shutdown(s, SD_BOTH);
+            #else
+            shutdown(s, SHUT_RDWR);
+            #endif
+            closesocket(s);
+        }
+    }
+
+    // Phase 3: Clean up all SSL connections
+    if (m_ssl_wrapper) {
+        std::lock_guard<std::mutex> lock(m_ssl_mutex);
+        for (auto& pair : m_ssl_connections) {
+            m_ssl_wrapper->SSLShutdown(pair.second);
+            m_ssl_wrapper->SSLFree(pair.second);
+            closesocket(pair.first);
+        }
+        m_ssl_connections.clear();
+    }
+
+    // RPC-002: Wake up all worker threads so they can exit
+    m_queueCV.notify_all();
+
     // RPC-002: Wait for all worker threads to finish
+    int workers_joined = 0;
     for (auto& thread : m_workerThreads) {
         if (thread.joinable()) {
             thread.join();
+            ++workers_joined;
         }
     }
     m_workerThreads.clear();
@@ -738,6 +862,18 @@ void CRPCServer::Stop() {
     // Wait for cleanup thread
     if (m_cleanupThread.joinable()) {
         m_cleanupThread.join();
+    }
+    // v4.6.0 lane E: a COMPLETION marker -- the accept thread, every worker
+    // (a handler can hold a CNode*) and the cleanup thread have exited.
+    // Logged only when a worker join ran, with the live-worker count read
+    // at the start. The unwind-order arm
+    // (scripts/shutdown_unwind_order_test.sh) asserts it precedes the CNode
+    // free and that the live count is at least 1.
+    if (workers_joined > 0) {
+        try {
+            LogPrintf(ALL, INFO, "[Shutdown] joined: RPC server threads (%d joined, %d running when the stop began)",
+                      workers_joined, workers_running_at_stop);
+        } catch (...) {}
     }
 
 #ifdef _WIN32
@@ -764,6 +900,41 @@ bool CRPCServer::InitializePermissions(const std::string& configPath,
     if (!m_permissions->InitializeLegacyMode(legacyUser, legacyPassword)) {
         std::cerr << "[RPC-PERMISSIONS] ERROR: Failed to initialize permissions" << std::endl;
         return false;
+    }
+
+    // C-15 part 2 — WITHOUT THIS, ROTATING A SEED BREAKS THE NETWORK.
+    //
+    // Legacy mode registers exactly ONE user: whatever is in dilithion.conf.
+    // Miner MIK registration is COMPILED INTO already-shipped binaries and
+    // authenticates as `rpc:rpc`; the attestation quorum is 3-of-4. So the
+    // moment an operator sets a real rpcpassword, `rpc:rpc` ceases to EXIST as
+    // a user, every miner's attestation request 401s, and MIK registration
+    // dies network-wide on both chains — unrepairable by any config change,
+    // because we do not control those binaries.
+    //
+    // Demoting the default (InitializeLegacyMode above) is therefore not
+    // sufficient on its own: the attestation identity must SURVIVE the
+    // rotation. On a --public-api node (i.e. a seed, which is the only place
+    // miners fetch attestations) we register it as a SEPARATE, permanently
+    // least-privileged user so a real admin credential and the attestation
+    // identity coexist. On a non-public node it is NOT registered — a home
+    // miner's node serves no attestations and should not carry a
+    // publicly-known identity at all.
+    //
+    // This is what makes Phase B (rotation) safe: set a real rpcpassword for
+    // admin, and miners keep working through this identity.
+    if (m_publicAPI &&
+        !CRPCPermissions::IsKnownDefaultCredential(legacyUser, legacyPassword)) {
+        if (m_permissions->RegisterPublicServiceIdentity("rpc", "rpc")) {
+            std::cout << "[RPC-PERMISSIONS] Registered least-privilege attestation "
+                         "identity 'rpc' (public-service mask; no admin, no wallet) "
+                         "so miner MIK registration survives credential rotation"
+                      << std::endl;
+        } else {
+            std::cerr << "[RPC-PERMISSIONS] WARNING: failed to register the "
+                         "attestation identity — miner MIK registration may fail "
+                         "against this seed" << std::endl;
+        }
     }
 
     return true;
@@ -818,6 +989,34 @@ void CRPCServer::ServerThread() {
             } else {
                 // Server stopped
                 break;
+            }
+        }
+
+        // Bound the accept queue. This thread is the queue's
+        // only producer, so a size read here can only shrink before the push
+        // below: m_clientQueue.size() <= MAX_PENDING_RPC_CLIENTS always holds.
+        // Checked before the SSL handshake so a flood never earns that work.
+        {
+            bool over_cap = false;
+            {
+                std::lock_guard<std::mutex> lock(m_queueMutex);
+                over_cap = m_clientQueue.size() >= MAX_PENDING_RPC_CLIENTS;
+            }
+            if (over_cap) {
+                const uint64_t n = ++m_droppedAccepts;
+                if (ShouldLogRefusal(n)) {   // 1st, 2nd, 4th, ... : bounded log volume under a flood
+                    std::cerr << "[RPC] accept queue full (" << MAX_PENDING_RPC_CLIENTS
+                              << " pending, " << m_threadPoolSize
+                              << " workers); dropping new connection (dropped_accepts="
+                              << n << ")" << std::endl;
+                }
+                #ifdef _WIN32
+                shutdown(clientSocket, SD_BOTH);
+                #else
+                shutdown(clientSocket, SHUT_RDWR);
+                #endif
+                closesocket(clientSocket);
+                continue;
             }
         }
 
@@ -882,6 +1081,7 @@ void CRPCServer::ServerThread() {
 
 // RPC-002: Worker Thread Implementation
 void CRPCServer::WorkerThread() {
+    LiveThreadScope live_scope(m_live_workers);  // v4.6.0 lane E: see Stop()
     // Phase 1.1: Wrap thread entry point in try/catch to prevent silent crashes
     try {
         while (m_running) {
@@ -923,8 +1123,10 @@ void CRPCServer::WorkerThread() {
                 });
             }
 
-            // Check if we're shutting down
-            if (!m_running && m_clientQueue.empty()) {
+            // Shutting down: leave whatever is still queued to Stop(), which
+            // closes it unserved. Serving it here would stall shutdown
+            // by up to 10 s per idle connection.
+            if (!m_running) {
                 return;
             }
 
@@ -938,6 +1140,13 @@ void CRPCServer::WorkerThread() {
         // Handle client connection (outside the lock)
         // NOTE: HandleClient closes the socket internally in all code paths
         if (clientSocket != INVALID_SOCKET) {
+            // E5 observability: counted for the whole of HandleClient, and
+            // uncounted on an exception too (the catch below ends the thread).
+            struct InFlight {
+                std::atomic<size_t>& n;
+                explicit InFlight(std::atomic<size_t>& c) : n(c) { n.fetch_add(1); }
+                ~InFlight() { n.fetch_sub(1); }
+            } in_flight(m_requestsInFlight);
             HandleClient(clientSocket);
             // Socket is already closed by HandleClient - do NOT close again here
             // Double-close was causing ERR_CONNECTION_ABORTED for subsequent connections
@@ -984,6 +1193,44 @@ void CRPCServer::CleanupThread() {
     }
 }
 
+// The response headers every page that carries a session token sends: the page
+// holds a credential, so it is hardened against framing, referrer and cache leaks.
+// One definition, used by GET /wallet and GET /miner, so the two cannot drift.
+static const char* TokenPageSecurityHeaders() {
+    return
+        // wallet-rpc-login-restore: the page now embeds a session token,
+        // so harden it against framing / referrer / cache leaks.
+        "Cache-Control: no-store, no-cache, must-revalidate\r\n"
+        "Pragma: no-cache\r\n"
+        "X-Frame-Options: DENY\r\n"
+        "X-Content-Type-Options: nosniff\r\n"
+        "Referrer-Policy: no-referrer\r\n"
+        // node-wallet-selfcontained: 'wasm-unsafe-eval' is added to
+        // script-src, and NOTHING else about this policy changes. The
+        // wallet's post-quantum signing module is a WebAssembly build
+        // (js/dilithium.wasm), and WebAssembly.instantiate() is gated
+        // by script-src: without this keyword the module cannot be
+        // compiled at all, so the browser-side wallet has no ML-DSA.
+        //
+        // This is deliberately NOT the same as relaxing the policy:
+        //   - it admits NO new origin. The .wasm is still subject to
+        //     default-src 'self', so only WASM this node served can be
+        //     compiled — a third-party CDN remains blocked, which is
+        //     the whole point of keeping script-src at 'self'.
+        //   - it does NOT enable eval()/new Function() for JavaScript.
+        //     'wasm-unsafe-eval' exists precisely so a page can run
+        //     WASM without opening the JS eval hole that the older
+        //     'unsafe-eval' would.
+        // Browsers too old to know the keyword ignore it and keep
+        // blocking WASM — i.e. they degrade to today's behaviour.
+        "Content-Security-Policy: default-src 'self'; "
+           "script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; "
+           "style-src 'self' 'unsafe-inline'; "
+           "img-src 'self' data:; connect-src 'self'; "
+           "frame-ancestors 'none'; base-uri 'none'; form-action 'none'\r\n"
+        ;
+}
+
 void CRPCServer::HandleClient(int clientSocket) {
     // Phase 3: Get SSL connection if SSL is enabled
     SSL* ssl = nullptr;
@@ -1014,8 +1261,17 @@ void CRPCServer::HandleClient(int clientSocket) {
     #endif
 
     // Get client IP for rate limiting
-    std::string clientIP = GetClientIP(clientSocket);
-    
+    // (m_peerIPOverrideForTest is empty in production; see server.h.)
+    // Copied once per request under its own mutex (R2-3).
+    std::string peerOverride;
+    {
+        std::lock_guard<std::mutex> overrideLock(m_peerIPOverrideMutex);
+        peerOverride = m_peerIPOverrideForTest;
+    }
+    const std::string clientIP = peerOverride.empty()
+                                     ? GetClientIP(clientSocket)
+                                     : peerOverride;
+
     // Phase 3: Helper lambda for reading (works with both plain and SSL sockets)
     auto socket_read = [this, ssl](int socket_fd, void* buffer, int size) -> int {
         // OFFLINE ACROSS THE READ (round-8 F47, found by the guard's one-hop pass).
@@ -1294,7 +1550,7 @@ void CRPCServer::HandleClient(int clientSocket) {
 
     // Null-terminate and convert to string
     buffer.push_back('\0');
-    std::string request(buffer.data());
+    const std::string request(buffer.data());
 
     // ========================================================================
     // wallet-rpc-login-restore — ANTI-DNS-REBINDING HOST-HEADER ALLOWLIST.
@@ -1344,13 +1600,41 @@ void CRPCServer::HandleClient(int clientSocket) {
 
     // Serve miner dashboard at GET /miner
     if (request.find("GET /miner") == 0) {
-        const std::string& miner_html = GetMinerHTML();
+        // The page carries a session token, which stands for the node's
+        // configured RPC credential, so it follows the wallet page's rule
+        // exactly: the same gate, answered the same way.
+        const rpc::TokenPageGate gate = rpc::CheckTokenPageGate(
+            m_publicAPI, clientIP, m_hostValidatorReady, m_hostValidator, request);
+        if (gate != rpc::TokenPageGate::Allowed) {
+            const std::string refusal = TokenPageRefusal(gate, clientIP, "miner dashboard",
+                                                         "miner dashboard", "MINER_HTML_REJECTED", "Miner");
+            send_response_and_cleanup(refusal);
+            return;
+        }
+        // C-18 (2026-08-20): mint + inject a session token, as the wallet page
+        // does. Replace the FIRST occurrence only (the page's own sentinel
+        // comparison must survive), and blank the placeholder when no token can
+        // be minted so the literal sentinel never reaches the browser.
+        std::string miner_html = GetMinerHTML();
+        {
+            const std::string placeholder = "__DILITHION_RPC_SESSION_TOKEN__";
+            std::string token;
+            if (RPCAuth::IsAuthConfigured() && !m_sessionAuthPass.empty() && m_sessionTokens) {
+                token = MintPageToken();
+            }
+            size_t ph = miner_html.find(placeholder);
+            if (ph != std::string::npos) {
+                miner_html.replace(ph, placeholder.size(), token);
+            }
+        }
         std::ostringstream response;
         response << "HTTP/1.1 200 OK\r\n"
                  << "Content-Type: text/html; charset=utf-8\r\n"
                  << "Content-Length: " << miner_html.length() << "\r\n"
                  << "Connection: close\r\n"
-                 << "Cache-Control: no-cache\r\n"
+                 // Same protective headers as the wallet page: this page also
+                 // holds a session token.
+                 << TokenPageSecurityHeaders()
                  << "\r\n"
                  << miner_html;
         std::string resp_str = response.str();
@@ -1360,108 +1644,22 @@ void CRPCServer::HandleClient(int clientSocket) {
 
     // Serve web wallet at GET /wallet or GET /wallet.html (or GET /).
     if (request.find("GET /wallet") == 0 || request.find("GET / HTTP") == 0) {
-        // ====================================================================
-        // C-01b (F-003) — HARD SAFETY NET: the wallet UI is a desktop affordance,
-        // not a seed feature. On a --public-api node (all-interfaces bind) it is
-        // DISABLED ENTIRELY — no page, no token minting — REGARDLESS of socket
-        // peer. This structurally removes the entire remote-admin-token class on
-        // network-bound nodes (belt-and-suspenders with the socket-peer gate
-        // below). Operators who need the wallet on such a node SSH-tunnel to a
-        // loopback RPC. Checked FIRST so a public-API node never even classifies
-        // the peer.
-        // ====================================================================
-        if (m_publicAPI) {
-            if (m_logger) {
-                m_logger->LogSecurityEvent("WALLET_HTML_REJECTED", clientIP, "",
-                    "Wallet UI disabled on a --public-api node (token-minting page "
-                    "not served on a network-bound bind)");
+        // C-01b (F-003) / C-01 (F-002): the wallet HTML mints an ADMIN-bearing
+        // session token, so it goes through the one gate every token page uses:
+        // a public-API node refuses outright (checked FIRST, so it never
+        // classifies the peer), then the REAL socket peer must be loopback (the
+        // load-bearing origin decision; never the Host header), then the Host
+        // must be a loopback name (anti-rebinding, fail-closed if the validator
+        // is unready).
+        {
+            const rpc::TokenPageGate gate = rpc::CheckTokenPageGate(
+                m_publicAPI, clientIP, m_hostValidatorReady, m_hostValidator, request);
+            if (gate != rpc::TokenPageGate::Allowed) {
+                const std::string refusal = TokenPageRefusal(gate, clientIP, "wallet UI", "wallet",
+                                                             "WALLET_HTML_REJECTED", "Wallet");
+                send_response_and_cleanup(refusal);
+                return;
             }
-            const std::string body =
-                "{\"error\":\"Forbidden: the wallet UI is disabled on a public-API node. "
-                "SSH-tunnel to a loopback RPC to use the wallet.\",\"code\":-32600}";
-            std::ostringstream oss;
-            oss << "HTTP/1.1 403 Forbidden\r\n"
-                << "Content-Type: application/json\r\n"
-                << "Content-Length: " << body.size() << "\r\n"
-                << "Connection: close\r\n"
-                << "X-Content-Type-Options: nosniff\r\n"
-                << "X-Frame-Options: DENY\r\n"
-                << "\r\n"
-                << body;
-            std::string resp_str = oss.str();
-            send_response_and_cleanup(resp_str);
-            return;
-        }
-
-        // ====================================================================
-        // C-01b (F-003) — the ORIGIN decision rests on the KERNEL-REPORTED SOCKET
-        // PEER, never on the Host header. The wallet HTML mints an ADMIN-bearing
-        // session token; it MUST be served ONLY to a genuine loopback origin.
-        //
-        // The previous fold (C-01/F-002) gated on IsRequestLoopbackHost, which
-        // parses the **Host header** — attacker-controlled on a --public-api
-        // (all-interfaces) bind. A remote attacker sending `Host: localhost`
-        // defeated that gate and scraped a remote ROLE_ADMIN token. The fix:
-        // require the REAL peer (clientIP, from getpeername at GetClientIP above)
-        // to be a loopback IP literal (127.0.0.0/8 / ::1 / IPv4-mapped loopback)
-        // via IsLoopbackIP — which takes NO header and accepts NO names.
-        //
-        // Defense-in-depth: we ALSO keep the Host gate (IsRequestLoopbackHost)
-        // for anti-rebinding, but the loopback ORIGIN decision is the socket
-        // peer. Both must pass; either failing rejects, fail-closed if the
-        // validator is unready.
-        // ====================================================================
-        if (!rpc::HostValidator::IsLoopbackIP(clientIP)) {
-            if (m_logger) {
-                m_logger->LogSecurityEvent("WALLET_HTML_REJECTED", clientIP, "",
-                    "Wallet HTML (token-minting) requested from a NON-LOOPBACK socket "
-                    "peer; served to loopback peers only (Host header is not trusted "
-                    "for this decision)");
-            }
-            const std::string body =
-                "{\"error\":\"Forbidden: the wallet UI is served to loopback connections "
-                "only. Use an SSH tunnel for remote access.\",\"code\":-32600}";
-            std::ostringstream oss;
-            oss << "HTTP/1.1 403 Forbidden\r\n"
-                << "Content-Type: application/json\r\n"
-                << "Content-Length: " << body.size() << "\r\n"
-                << "Connection: close\r\n"
-                << "X-Content-Type-Options: nosniff\r\n"
-                << "X-Frame-Options: DENY\r\n"
-                << "\r\n"
-                << body;
-            std::string resp_str = oss.str();
-            send_response_and_cleanup(resp_str);
-            return;
-        }
-
-        // ====================================================================
-        // C-01 (F-002): the wallet HTML mints an ADMIN-bearing session token.
-        // The Host header is ALSO checked (anti-DNS-rebinding) — but this is now
-        // SECONDARY to the socket-peer gate above, which is the load-bearing
-        // loopback-origin assertion. Fail-closed if validator unready.
-        // ====================================================================
-        if (!m_hostValidatorReady || !m_hostValidator.IsRequestLoopbackHost(request)) {
-            if (m_logger) {
-                m_logger->LogSecurityEvent("WALLET_HTML_REJECTED", clientIP, "",
-                    "Wallet HTML (token-minting) requested with non-loopback Host; "
-                    "served loopback-only regardless of --rpcallowhost");
-            }
-            const std::string body =
-                "{\"error\":\"Forbidden: the wallet UI is served on loopback only "
-                "(127.0.0.1/localhost). Use an SSH tunnel for remote access.\",\"code\":-32600}";
-            std::ostringstream oss;
-            oss << "HTTP/1.1 403 Forbidden\r\n"
-                << "Content-Type: application/json\r\n"
-                << "Content-Length: " << body.size() << "\r\n"
-                << "Connection: close\r\n"
-                << "X-Content-Type-Options: nosniff\r\n"
-                << "X-Frame-Options: DENY\r\n"
-                << "\r\n"
-                << body;
-            std::string resp_str = oss.str();
-            send_response_and_cleanup(resp_str);
-            return;
         }
         // wallet-rpc-login-restore: mint a fresh same-origin session token and
         // inject it into the served HTML, replacing the hardcoded rpc:rpc creds.
@@ -1473,12 +1671,7 @@ void CRPCServer::HandleClient(int clientSocket) {
         // manifest/service worker + Google Fonts) — see StripNodeOnlyBlocks().
         std::string wallet_html = StripNodeOnlyBlocks(GetWalletHTML());
         if (RPCAuth::IsAuthConfigured() && !m_sessionAuthPass.empty() && m_sessionTokens) {
-            extern bool GetStrongRandBytes(uint8_t* buf, size_t len);
-            std::vector<uint8_t> tok_bytes(32);
-            std::string token;
-            if (GetStrongRandBytes(tok_bytes.data(), tok_bytes.size())) {
-                token = m_sessionTokens->Mint(tok_bytes, static_cast<int64_t>(time(nullptr)));
-            }
+            const std::string token = MintPageToken();
             // Replace the placeholder regardless: if minting failed, the empty
             // string leaves the wallet to fall back to manual credentials rather
             // than shipping a guessable default.
@@ -1516,36 +1709,7 @@ void CRPCServer::HandleClient(int clientSocket) {
                  << "Content-Type: text/html; charset=utf-8\r\n"
                  << "Content-Length: " << wallet_html.length() << "\r\n"
                  << "Connection: close\r\n"
-                 // wallet-rpc-login-restore: the page now embeds a session token,
-                 // so harden it against framing / referrer / cache leaks.
-                 << "Cache-Control: no-store, no-cache, must-revalidate\r\n"
-                 << "Pragma: no-cache\r\n"
-                 << "X-Frame-Options: DENY\r\n"
-                 << "X-Content-Type-Options: nosniff\r\n"
-                 << "Referrer-Policy: no-referrer\r\n"
-                 // node-wallet-selfcontained: 'wasm-unsafe-eval' is added to
-                 // script-src, and NOTHING else about this policy changes. The
-                 // wallet's post-quantum signing module is a WebAssembly build
-                 // (js/dilithium.wasm), and WebAssembly.instantiate() is gated
-                 // by script-src: without this keyword the module cannot be
-                 // compiled at all, so the browser-side wallet has no ML-DSA.
-                 //
-                 // This is deliberately NOT the same as relaxing the policy:
-                 //   - it admits NO new origin. The .wasm is still subject to
-                 //     default-src 'self', so only WASM this node served can be
-                 //     compiled — a third-party CDN remains blocked, which is
-                 //     the whole point of keeping script-src at 'self'.
-                 //   - it does NOT enable eval()/new Function() for JavaScript.
-                 //     'wasm-unsafe-eval' exists precisely so a page can run
-                 //     WASM without opening the JS eval hole that the older
-                 //     'unsafe-eval' would.
-                 // Browsers too old to know the keyword ignore it and keep
-                 // blocking WASM — i.e. they degrade to today's behaviour.
-                 << "Content-Security-Policy: default-src 'self'; "
-                    "script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; "
-                    "style-src 'self' 'unsafe-inline'; "
-                    "img-src 'self' data:; connect-src 'self'; "
-                    "frame-ancestors 'none'; base-uri 'none'; form-action 'none'\r\n"
+                 << TokenPageSecurityHeaders()
                  << "\r\n"
                  << wallet_html;
         std::string resp_str = response.str();
@@ -1683,25 +1847,15 @@ void CRPCServer::HandleClient(int clientSocket) {
     // Require X-Dilithion-RPC header to prevent Cross-Site Request Forgery
     // Browsers block custom headers in simple CORS requests, preventing CSRF attacks
     // This is the recommended approach for JSON-RPC APIs (simpler than CSRF tokens)
-    std::string csrfHeader;
-    bool hasCSRFHeader = false;
-
-    // Search for X-Dilithion-RPC header
-    size_t headerPos = request.find("X-Dilithion-RPC:");
-    if (headerPos == std::string::npos) {
-        // Try lowercase variant
-        headerPos = request.find("x-dilithion-rpc:");
-    }
-
-    if (headerPos != std::string::npos) {
-        // Extract header value (anything is acceptable, just needs to be present)
-        size_t valueStart = headerPos + 16;  // Length of "x-dilithion-rpc:"
-        while (valueStart < request.size() && (request[valueStart] == ' ' || request[valueStart] == '\t')) {
-            valueStart++;
-        }
-        // Header exists and has some value - CSRF check passes
-        hasCSRFHeader = true;
-    }
+    //
+    // The header is matched in the header block only (never the body), and
+    // case-insensitively: a fixed-case match would
+    // reject other casing (e.g. Python urllib's title-cased
+    // "X-Dilithion-Rpc"), even though HTTP header names are case-insensitive
+    // per RFC 9110 SS5.1. HasCSRFHeader() fixes both: it scans only the
+    // header block (before the first blank line) and matches the header
+    // name case-insensitively.
+    const bool hasCSRFHeader = rpc::HasCSRFHeader(request);
 
     if (!hasCSRFHeader) {
         // CSRF block is logged to audit file only (not console) to avoid
@@ -1731,9 +1885,8 @@ void CRPCServer::HandleClient(int clientSocket) {
         return;
     }
 
-    // FIX-014: Declare username/password outside auth block for permission checking
+    // FIX-014: Declare username outside auth block for permission checking
     std::string username = "";
-    std::string password = "";
     // CVE-2026-RPC-AUTH: previously defaulted to ROLE_ADMIN when the auth
     // block was skipped (which it always was, because InitializeAuth was
     // never wired in production). Defense in depth: default to 0 permissions
@@ -1752,182 +1905,22 @@ void CRPCServer::HandleClient(int clientSocket) {
             return;
         }
 
-        // Parse credentials
-        if (!RPCAuth::ParseAuthHeader(authHeader, username, password)) {
-            // Malformed Authorization header
+        // The credential check itself -- session-token alias, credential
+        // cache, PBKDF2, permissions store -- is CheckCredentials, shared with
+        // the WebSocket handshake so the two transports cannot drift apart.
+        // The responses below are the ones this block always sent.
+        const CredentialCheck cred =
+            CheckCredentials(authHeader, clientIP, username, userPermissions, nullptr);
+        if (cred == CredentialCheck::STORE_DIVERGENCE || cred == CredentialCheck::NOT_INITIALIZED) {
+            std::string response = BuildCredentialServerError(cred);
+            send_response_and_cleanup(response);
+            return;
+        }
+        if (cred != CredentialCheck::OK) {
             std::string response = BuildHTTPUnauthorized();
             send_response_and_cleanup(response);
             return;
         }
-
-        // wallet-rpc-login-restore: same-origin session-token credential.
-        // The bundled wallet sends Authorization: Basic base64("__token__:<tok>").
-        // If the username is the sentinel and the token validates server-side
-        // (constant-time, TTL-bounded), substitute the REAL configured
-        // credentials and let the rest of the auth path (cache, PBKDF2,
-        // permissions) run UNCHANGED. The token is a credential ALIAS, never a
-        // skip-auth bypass — defense in depth from F-001 HIGH-2 is preserved:
-        // sendtoaddress/dumpprivkey still flow through RPCAuth + permissions.
-        if (username == "__token__") {
-            bool tokenOk = false;
-            if (m_sessionTokens && !m_sessionAuthPass.empty()) {
-                tokenOk = m_sessionTokens->Validate(password,
-                                                    static_cast<int64_t>(time(nullptr)));
-            }
-            if (!tokenOk) {
-                // Invalid/expired session token. Treat exactly like bad creds:
-                // record the failure and return 401. Never log the token value.
-                m_rateLimiter.RecordAuthFailure(clientIP);
-                if (m_logger) {
-                    m_logger->LogSecurityEvent("AUTH_FAILURE", clientIP, "__token__",
-                        "Invalid or expired session token");
-                }
-                std::string response = BuildHTTPUnauthorized();
-                send_response_and_cleanup(response);
-                return;
-            }
-            // Resolve to the real configured credentials. Downstream auth +
-            // permissions validate these — the token is never the auth secret
-            // for the credential store itself.
-            username = m_sessionAuthUser;
-            password = m_sessionAuthPass;
-        }
-
-        // v4.4.2 NYC socket-leak fix: short-TTL credential cache. Sustained
-        // same-credential traffic (Explorer + bridge relayer + miners all
-        // hitting 127.0.0.1:8332 with the same rpc:rpc creds) would otherwise
-        // run PBKDF2-HMAC-SHA3 100k iterations TWICE per request (~200 ms CPU
-        // on a 2-vCPU host), saturate the worker pool, and produce CLOSE-WAIT
-        // accumulation as clients FIN'd before responses landed. The cache
-        // bypass is keyed on SHA3-256(user || 0x00 || pass), TTL 60 s on
-        // success / 5 s on failure, bounded at 256 entries.
-        //
-        // IMPORTANT ordering: lockout/rate-limit checks already ran above
-        // (lines for IsLockedOut and AllowRequest), so a cache hit cannot
-        // bypass them. Cache hits also intentionally bypass the
-        // RecordAuthSuccess / RecordAuthFailure counters — the original
-        // outcome was already recorded when the entry was inserted on miss.
-        uint32_t cachedPermissions = 0;
-        RPCAuth::CachedAuthResult cacheRes =
-            RPCAuth::TryCachedAuth(username, password, cachedPermissions);
-
-        if (cacheRes == RPCAuth::CachedAuthResult::HitFail) {
-            // Cached known-bad creds. Same response as a live failure, and
-            // also increment the per-IP failure counter so the rate-limiter
-            // lockout reflects sustained-bad-credentials traffic — without
-            // this, a same-bad-cred flood would desync the lockout count
-            // from reality (red-team M-1).
-            m_rateLimiter.RecordAuthFailure(clientIP);
-            if (m_logger) {
-                m_logger->LogSecurityEvent("AUTH_FAILURE", clientIP, username,
-                    "Invalid credentials (cache hit)");
-            }
-            std::string response = BuildHTTPUnauthorized();
-            send_response_and_cleanup(response);
-            return;
-        }
-
-        if (cacheRes == RPCAuth::CachedAuthResult::HitSuccess) {
-            // Fast path: skip BOTH PBKDF2 calls. permissions resolved from cache.
-            userPermissions = cachedPermissions;
-        } else {
-            // Cache miss — full PBKDF2 path.
-            if (!RPCAuth::AuthenticateRequest(username, password)) {
-                // RPC-016 FIX: Audit log failed authentication attempt
-                std::cout << "[RPC-SECURITY] Failed authentication from " << clientIP
-                          << " (user: " << username << ")" << std::endl;
-
-                // Phase 1: Log security event
-                if (m_logger) {
-                    m_logger->LogSecurityEvent("AUTH_FAILURE", clientIP, username,
-                        "Invalid credentials provided");
-                }
-
-                // Invalid credentials - record failure + cache the failure to
-                // prevent flooding the PBKDF2 path with the same bad creds.
-                m_rateLimiter.RecordAuthFailure(clientIP);
-                RPCAuth::CacheAuthFail(username, password);
-                std::string response = BuildHTTPUnauthorized();
-                send_response_and_cleanup(response);
-                return;
-            }
-
-            // RPC-016 FIX: Audit log successful authentication
-            std::cout << "[RPC-AUDIT] Successful authentication from " << clientIP
-                      << " (user: " << username << ")" << std::endl;
-
-            // Phase 1: Log security event
-            if (m_logger) {
-                m_logger->LogSecurityEvent("AUTH_SUCCESS", clientIP, username, "Authentication successful");
-            }
-
-            // Authentication successful - reset failure counter
-            m_rateLimiter.RecordAuthSuccess(clientIP);
-
-            // FIX-014: Get user permissions for authorization checking
-            if (m_permissions) {
-                if (!m_permissions->AuthenticateUser(username, password, userPermissions)) {
-                // CVE-2026-RPC-AUTH (H-A5): RPCAuth said yes, permissions
-                // store says no. This is NOT an auth failure — both stores
-                // are supposed to agree (port_review row #17). Return 503
-                // so operators investigating a 401 spike don't dismiss it
-                // as bad creds when the real cause is a permissions-store
-                // divergence (the kind of bug that only surfaces during
-                // incidents).
-                std::cerr << "[RPC-PERMISSIONS] CRITICAL: Auth/permissions store divergence for user: "
-                          << username << " (RPCAuth accepted, CRPCPermissions rejected). "
-                          << "Investigate immediately." << std::endl;
-                if (m_logger) {
-                    m_logger->LogSecurityEvent("AUTH_STORE_DIVERGENCE", clientIP, username,
-                        "RPCAuth and CRPCPermissions disagree on credentials");
-                }
-                const std::string body = "{\"error\":\"Server misconfiguration: RPC permissions store inconsistent. See server log.\",\"code\":-32603}";
-                std::ostringstream oss;
-                oss << "HTTP/1.1 503 Service Unavailable\r\n"
-                    << "Content-Type: application/json\r\n"
-                    << "Content-Length: " << body.size() << "\r\n"
-                    << "Connection: close\r\n"
-                    << "\r\n"
-                    << body;
-                std::string response = oss.str();
-                send_response_and_cleanup(response);
-                return;
-            }
-
-                std::cout << "[RPC-PERMISSIONS] User '" << username << "' has role: "
-                          << CRPCPermissions::GetRoleName(userPermissions) << std::endl;
-
-                // Cache the resolved permissions for subsequent same-credential
-                // requests within the success TTL (60 s). Bypass-safe: lockout
-                // and rate-limit checks ran above this block, and divergence
-                // (H-A5) is NEVER cached (we don't reach this point on
-                // divergence; the 503 branch returns earlier).
-                RPCAuth::CacheAuthSuccess(username, password, userPermissions);
-            } else {
-                // CVE-2026-RPC-AUTH (H-A5): m_permissions==nullptr means startup
-                // skipped permissions init — an init-invariant violation. Post-H1
-                // startup aborts if init fails, so this branch is dead under
-                // normal conditions. Return 503 (not 401) so an operator sees the
-                // real cause if the invariant is ever broken.
-                std::cerr << "[RPC-PERMISSIONS] CRITICAL: Permissions subsystem not initialized "
-                          << "but request reached permission check. Init invariant violated." << std::endl;
-                if (m_logger) {
-                    m_logger->LogSecurityEvent("AUTH_INIT_INVARIANT", clientIP, username,
-                        "m_permissions==nullptr after successful auth — init order broken");
-                }
-                const std::string body = "{\"error\":\"Server misconfiguration: RPC permissions not initialized. See server log.\",\"code\":-32603}";
-                std::ostringstream oss;
-                oss << "HTTP/1.1 503 Service Unavailable\r\n"
-                    << "Content-Type: application/json\r\n"
-                    << "Content-Length: " << body.size() << "\r\n"
-                    << "Connection: close\r\n"
-                    << "\r\n"
-                    << body;
-                std::string response = oss.str();
-                send_response_and_cleanup(response);
-                return;
-            }
-        }  // end cache-miss (full PBKDF2) branch
     }
 
     // Parse HTTP request
@@ -2147,7 +2140,16 @@ void CRPCServer::HandleClient(int clientSocket) {
     // FIX-013 (RPC-002): Per-method rate limiting
     // Check method-specific rate limit after parsing but before execution
     // This prevents abuse of resource-intensive methods (walletpassphrase, sendtoaddress, etc.)
-    if (!m_rateLimiter.AllowMethodRequest(clientIP, rpcReq.method)) {
+    // A name with no handler never reaches the limiter: it would store a
+    // bucket for any string a caller sends. The request still goes on to the
+    // permission check and ExecuteRPC, which answer it as before.
+    // The question is answered from the frozen set, not the handler table:
+    // every handler runs under m_handlersMutex, so asking the table would make a
+    // request the limiter refuses wait for whatever handler is running.
+    // Known limit (R2-4, no behaviour change): on this HTTP single path an
+    // UNKNOWN method skips the limiter and still waits in ExecuteRPC behind
+    // m_handlersMutex before it is answered "method not found".
+    if (IsKnownMethod(rpcReq.method) && !m_rateLimiter.AllowMethodRequest(clientIP, rpcReq.method)) {
         // HTTP 429 Too Many Requests (method-specific limit exceeded)
         std::string response = "HTTP/1.1 429 Too Many Requests\r\n"
                                "Content-Type: application/json\r\n"
@@ -2175,7 +2177,7 @@ void CRPCServer::HandleClient(int clientSocket) {
 
         // Audit log rate limit violations for sensitive methods
         std::cout << "[RPC-RATE-LIMIT] " << clientIP << " exceeded rate limit for method: "
-                  << rpcReq.method << std::endl;
+                  << LogEscape(rpcReq.method) << std::endl;
         return;
     }
 
@@ -2205,9 +2207,9 @@ void CRPCServer::HandleClient(int clientSocket) {
         response += SerializeResponse(rpcResp);
 
         // Audit log authorization failure
-        std::cout << "[RPC-AUTHORIZATION-DENIED] " << clientIP << " user '" << username
+        std::cout << "[RPC-AUTHORIZATION-DENIED] " << clientIP << " user '" << LogEscape(username)
                   << "' (role: " << CRPCPermissions::GetRoleName(userPermissions)
-                  << ") attempted to call " << rpcReq.method << " - DENIED" << std::endl;
+                  << ") attempted to call " << LogEscape(rpcReq.method) << " - DENIED" << std::endl;
         send_response_and_cleanup(response);
         return;
     }
@@ -2215,8 +2217,8 @@ void CRPCServer::HandleClient(int clientSocket) {
     // Phase 1: Log request start time
     auto request_start = std::chrono::steady_clock::now();
 
-    // Store client IP for handlers that need it (e.g., getmikattestation)
-    m_currentClientIP = clientIP;
+    // The caller's address travels with the request (RPCRequest::peerAddr).
+    rpcReq.peerAddr = clientIP;
 
     // Execute RPC
     RPCResponse rpcResp = ExecuteRPC(rpcReq);
@@ -2272,14 +2274,14 @@ void CRPCServer::HandleClient(int clientSocket) {
 
     // RPC-016 FIX: Legacy audit log (console output) - keep for backward compatibility
     if (!rpcResp.error.empty()) {
-        std::cout << "[RPC-AUDIT] " << clientIP << " called " << rpcReq.method
-                  << " - ERROR: " << rpcResp.error.substr(0, 100) << std::endl;
+        std::cout << "[RPC-AUDIT] " << clientIP << " called " << LogEscape(rpcReq.method)
+                  << " - ERROR: " << LogEscape(rpcResp.error.substr(0, 100)) << std::endl;
     } else if (rpcReq.method == "sendtoaddress" || rpcReq.method == "encryptwallet" ||
                rpcReq.method == "walletpassphrase" || rpcReq.method == "exportmnemonic" ||
                rpcReq.method == "dumpprivkey" || rpcReq.method == "importprivkey" ||
                rpcReq.method == "stop" || rpcReq.method == "forcerebuild") {
         // Log sensitive operations
-        std::cout << "[RPC-AUDIT] " << clientIP << " called " << rpcReq.method
+        std::cout << "[RPC-AUDIT] " << clientIP << " called " << LogEscape(rpcReq.method)
                   << " - SUCCESS" << std::endl;
     }
 
@@ -2462,6 +2464,240 @@ bool CRPCServer::ExtractAuthHeader(const std::string& request, std::string& auth
     return false;  // No Authorization header found
 }
 
+// ============================================================================
+// The credential check, shared by every transport.
+//
+// This is the body HandleClient's auth block had inline, moved verbatim apart
+// from its exits: each `send_response_and_cleanup(...); return;` became a
+// `return CredentialCheck::...`, and HandleClient maps those back to the same
+// responses (401, or the two 503 bodies in BuildCredentialServerError). The
+// WebSocket handshake calls it too, which is the point: there is ONE place that
+// decides whether a credential is good, so the transports cannot drift apart.
+// ============================================================================
+CRPCServer::CredentialCheck CRPCServer::CheckCredentials(const std::string& authHeader,
+                                                         const std::string& clientIP,
+                                                         std::string& username,
+                                                         uint32_t& userPermissions,
+                                                         std::string* sessionTokenOut) {
+    std::string password;
+
+    // Parse credentials
+    if (!RPCAuth::ParseAuthHeader(authHeader, username, password)) {
+        // Malformed Authorization header
+        return CredentialCheck::MALFORMED;
+    }
+
+    // wallet-rpc-login-restore: same-origin session-token credential.
+    // The bundled wallet sends Authorization: Basic base64("__token__:<tok>").
+    // If the username is the sentinel and the token validates server-side
+    // (constant-time, TTL-bounded), substitute the REAL configured
+    // credentials and let the rest of the auth path (cache, PBKDF2,
+    // permissions) run UNCHANGED. The token is a credential ALIAS, never a
+    // skip-auth bypass — defense in depth from F-001 HIGH-2 is preserved:
+    // sendtoaddress/dumpprivkey still flow through RPCAuth + permissions.
+    if (username == "__token__") {
+        bool tokenOk = false;
+        if (m_sessionTokens && !m_sessionAuthPass.empty()) {
+            tokenOk = m_sessionTokens->Validate(password,
+                                                static_cast<int64_t>(time(nullptr)));
+        }
+        if (!tokenOk) {
+            // Invalid/expired session token. Treat exactly like bad creds:
+            // record the failure and return 401. Never log the token value.
+            m_rateLimiter.RecordAuthFailure(clientIP);
+            if (m_logger) {
+                m_logger->LogSecurityEvent("AUTH_FAILURE", clientIP, "__token__",
+                    "Invalid or expired session token");
+            }
+            return CredentialCheck::BAD_TOKEN;
+        }
+        // A caller that holds a connection open past this one request (the
+        // WebSocket transport) needs the token to re-validate it later.
+        if (sessionTokenOut) {
+            *sessionTokenOut = password;
+        }
+        // Resolve to the real configured credentials. Downstream auth +
+        // permissions validate these — the token is never the auth secret
+        // for the credential store itself.
+        username = m_sessionAuthUser;
+        password = m_sessionAuthPass;
+    }
+
+    // v4.4.2 NYC socket-leak fix: short-TTL credential cache. Sustained
+    // same-credential traffic (Explorer + bridge relayer + miners all
+    // hitting 127.0.0.1:8332 with the same rpc:rpc creds) would otherwise
+    // run PBKDF2-HMAC-SHA3 100k iterations TWICE per request (~200 ms CPU
+    // on a 2-vCPU host), saturate the worker pool, and produce CLOSE-WAIT
+    // accumulation as clients FIN'd before responses landed. The cache
+    // bypass is keyed on SHA3-256(user || 0x00 || pass), TTL 60 s on
+    // success / 5 s on failure, bounded at 256 entries.
+    //
+    // IMPORTANT ordering: every caller runs the lockout/rate-limit checks
+    // (IsLockedOut and AllowRequest) BEFORE calling this, so a cache hit
+    // cannot bypass them. Cache hits also intentionally bypass the
+    // RecordAuthSuccess / RecordAuthFailure counters — the original
+    // outcome was already recorded when the entry was inserted on miss.
+    uint32_t cachedPermissions = 0;
+    RPCAuth::CachedAuthResult cacheRes =
+        RPCAuth::TryCachedAuth(username, password, cachedPermissions);
+
+    if (cacheRes == RPCAuth::CachedAuthResult::HitFail) {
+        // Cached known-bad creds. Same response as a live failure, and
+        // also increment the per-IP failure counter so the rate-limiter
+        // lockout reflects sustained-bad-credentials traffic — without
+        // this, a same-bad-cred flood would desync the lockout count
+        // from reality (rate-limit accounting).
+        m_rateLimiter.RecordAuthFailure(clientIP);
+        if (m_logger) {
+            m_logger->LogSecurityEvent("AUTH_FAILURE", clientIP, username,
+                "Invalid credentials (cache hit)");
+        }
+        return CredentialCheck::BAD_CREDENTIALS;
+    }
+
+    if (cacheRes == RPCAuth::CachedAuthResult::HitSuccess) {
+        // Fast path: skip BOTH PBKDF2 calls. permissions resolved from cache.
+        userPermissions = cachedPermissions;
+        return CredentialCheck::OK;
+    }
+
+    // Cache miss — full PBKDF2 path.
+    if (!RPCAuth::AuthenticateRequest(username, password)) {
+        // RPC-016 FIX: Audit log failed authentication attempt
+        std::cout << "[RPC-SECURITY] Failed authentication from " << clientIP
+                  << " (user: " << LogEscape(username) << ")" << std::endl;
+
+        // Phase 1: Log security event
+        if (m_logger) {
+            m_logger->LogSecurityEvent("AUTH_FAILURE", clientIP, username,
+                "Invalid credentials provided");
+        }
+
+        // Invalid credentials - record failure + cache the failure to
+        // prevent flooding the PBKDF2 path with the same bad creds.
+        m_rateLimiter.RecordAuthFailure(clientIP);
+        RPCAuth::CacheAuthFail(username, password);
+        return CredentialCheck::BAD_CREDENTIALS;
+    }
+
+    // RPC-016 FIX: Audit log successful authentication
+    std::cout << "[RPC-AUDIT] Successful authentication from " << clientIP
+              << " (user: " << LogEscape(username) << ")" << std::endl;
+
+    // Phase 1: Log security event
+    if (m_logger) {
+        m_logger->LogSecurityEvent("AUTH_SUCCESS", clientIP, username, "Authentication successful");
+    }
+
+    // Authentication successful - reset failure counter
+    m_rateLimiter.RecordAuthSuccess(clientIP);
+
+    // FIX-014: Get user permissions for authorization checking
+    if (!m_permissions) {
+        // RPC auth invariant: m_permissions==nullptr means startup
+        // skipped permissions init — an init-invariant violation. Post-H1
+        // startup aborts if init fails, so this branch is dead under
+        // normal conditions. Return 503 (not 401) so an operator sees the
+        // real cause if the invariant is ever broken.
+        std::cerr << "[RPC-PERMISSIONS] CRITICAL: Permissions subsystem not initialized "
+                  << "but request reached permission check. Init invariant violated." << std::endl;
+        if (m_logger) {
+            m_logger->LogSecurityEvent("AUTH_INIT_INVARIANT", clientIP, username,
+                "m_permissions==nullptr after successful auth — init order broken");
+        }
+        return CredentialCheck::NOT_INITIALIZED;
+    }
+    if (!m_permissions->AuthenticateUser(username, password, userPermissions)) {
+        // RPC auth invariant: RPCAuth said yes, permissions
+        // store says no. This is NOT an auth failure — both stores
+        // are supposed to agree (port_review row #17). Return 503
+        // so operators investigating a 401 spike don't dismiss it
+        // as bad creds when the real cause is a permissions-store
+        // divergence (the kind of bug that only surfaces during
+        // incidents).
+        std::cerr << "[RPC-PERMISSIONS] CRITICAL: Auth/permissions store divergence for user: "
+                  << LogEscape(username) << " (RPCAuth accepted, CRPCPermissions rejected). "
+                  << "Investigate immediately." << std::endl;
+        if (m_logger) {
+            m_logger->LogSecurityEvent("AUTH_STORE_DIVERGENCE", clientIP, username,
+                "RPCAuth and CRPCPermissions disagree on credentials");
+        }
+        return CredentialCheck::STORE_DIVERGENCE;
+    }
+
+    std::cout << "[RPC-PERMISSIONS] User '" << LogEscape(username) << "' has role: "
+              << CRPCPermissions::GetRoleName(userPermissions) << std::endl;
+
+    // Cache the resolved permissions for subsequent same-credential
+    // requests within the success TTL (60 s). Bypass-safe: lockout
+    // and rate-limit checks ran before this function, and divergence
+    // is NEVER cached (we don't reach this point on
+    // divergence; the 503 branch returns earlier).
+    RPCAuth::CacheAuthSuccess(username, password, userPermissions);
+    return CredentialCheck::OK;
+}
+
+std::string CRPCServer::BuildCredentialServerError(CredentialCheck result) {
+    const std::string body = (result == CredentialCheck::STORE_DIVERGENCE)
+        ? "{\"error\":\"Server misconfiguration: RPC permissions store inconsistent. See server log.\",\"code\":-32603}"
+        : "{\"error\":\"Server misconfiguration: RPC permissions not initialized. See server log.\",\"code\":-32603}";
+    std::ostringstream oss;
+    oss << "HTTP/1.1 503 Service Unavailable\r\n"
+        << "Content-Type: application/json\r\n"
+        << "Content-Length: " << body.size() << "\r\n"
+        << "Connection: close\r\n"
+        << "\r\n"
+        << body;
+    return oss.str();
+}
+
+namespace {
+// JSON-RPC 2.0 section 4: an id "MUST contain a String, Number, or NULL
+// value". Writes the id's JSON TEXT to `out` (the form RPCRequest::id holds)
+// and returns nullptr, or returns the rejection reason and leaves `out` alone.
+//   * string  -- at most 128 characters; serialized by the JSON library,
+//                quoted and escaped, so it round-trips as the SAME string
+//                whatever bytes it carries ('"', '\', control characters).
+//   * integer -- signed or unsigned 64-bit, serialized as its exact decimal.
+//                (The old path read every integer as int64_t, so an id above
+//                INT64_MAX came back negative.)
+//   * null    -- "null".
+//   * a number with a fraction or an exponent is REJECTED, exactly as before.
+//     The spec says ids SHOULD NOT carry fractional parts, and echoing one
+//     means a trip through a binary double (1.10 comes back as 1.1), so the
+//     id a client matches on would not be the id it sent. Rejecting keeps the
+//     invariant "the id we emit is the id you sent". Booleans, arrays and
+//     objects are not ids at all.
+const char* EncodeRequestId(const nlohmann::json& id_field, std::string& out) {
+    if (id_field.is_string()) {
+        if (id_field.get_ref<const std::string&>().length() > 128) {
+            return "Request ID too long (max 128 characters)";
+        }
+    } else if (!id_field.is_number_integer() && !id_field.is_null()) {
+        return "'id' field must be string, number, or null";
+    }
+    out = id_field.dump(-1, ' ', /*ensure_ascii=*/false,
+                        nlohmann::json::error_handler_t::replace);
+    return nullptr;
+}
+
+// The "id" member of a response: `id` verbatim when it is exactly one JSON
+// string, number or null (what EncodeRequestId produces), "null" when the
+// request had no id, and otherwise -- a caller that stored raw bytes instead
+// of JSON text -- those bytes as an escaped JSON string. Never anything that
+// can end the envelope early or add a member to it.
+std::string ResponseIdJSON(const std::string& id) {
+    if (id.empty()) return "null";
+    const nlohmann::json parsed =
+        nlohmann::json::parse(id, nullptr, /*allow_exceptions=*/false);
+    if (!parsed.is_discarded() &&
+        (parsed.is_string() || parsed.is_number() || parsed.is_null())) {
+        return id;
+    }
+    return "\"" + CRPCServer::EscapeJSON(id) + "\"";
+}
+}  // namespace
+
 /**
  * RPC-007 FIX: Replace manual string parsing with proper JSON library
  *
@@ -2559,29 +2795,37 @@ RPCRequest CRPCServer::ParseRPCRequest(const std::string& json_str) {
         throw std::runtime_error("Method name too long (max 64 characters)");
     }
 
-    // Validate method contains only allowed characters (alphanumeric + underscore)
-    for (char c : req.method) {
-        if (!isalnum(c) && c != '_') {
-            throw std::runtime_error("Invalid character in method name: '" + std::string(1, c) + "'");
+    // Validate method contains only allowed characters: ASCII letters, digits
+    // and underscore. RPC-ERROR-ENVELOPE-CONCATENATES-CLIENT-BYTES-RAW: the old
+    // test was isalnum(char), which hands isalnum a NEGATIVE value for every
+    // byte >= 0x80 -- undefined behaviour, and on a C runtime that indexes a
+    // ctype table with it, a read in front of the table -- so whether a
+    // non-ASCII method name got through depended on the platform. The
+    // predicate is now explicit and platform-independent, and accepts exactly
+    // the ASCII set isalnum accepted in the C locale.
+    // The rejection quotes the offending CHARACTER, not a lone byte: `method`
+    // is valid UTF-8 (the JSON parser rejects anything else), so the whole
+    // sequence starting at the bad lead byte is quoted. The error builders
+    // escape the message, so a '"' or '\' in the name cannot end it early.
+    for (size_t i = 0; i < req.method.size(); ++i) {
+        const unsigned char c = static_cast<unsigned char>(req.method[i]);
+        const bool allowed = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                             (c >= '0' && c <= '9') || c == '_';
+        if (!allowed) {
+            const size_t seq_len = (c >= 0xF0) ? 4 : (c >= 0xE0) ? 3 : (c >= 0xC0) ? 2 : 1;
+            throw std::runtime_error("Invalid character in method name: '" +
+                                     req.method.substr(i, seq_len) + "'");
         }
     }
 
-    // Extract id (OPTIONAL field per JSON-RPC 2.0 spec)
+    // Extract id (OPTIONAL field per JSON-RPC 2.0 spec). Held as JSON TEXT of
+    // the same JSON type (RPCRequest::id), so the response echoes a string id
+    // as a string -- "1" stays "1", "null" stays "null" -- and escapes
+    // whatever bytes it carries. The old path stored a string id's raw bytes
+    // and SerializeResponse re-guessed the type from its first character.
     if (j.contains("id")) {
-        const auto& id_field = j["id"];
-        if (id_field.is_string()) {
-            const std::string id_str = id_field.get<std::string>();
-            const size_t MAX_ID_LEN = 128;
-            if (id_str.length() > MAX_ID_LEN) {
-                throw std::runtime_error("Request ID too long (max 128 characters)");
-            }
-            req.id = id_str;
-        } else if (id_field.is_number_integer()) {
-            req.id = std::to_string(id_field.get<int64_t>());
-        } else if (id_field.is_null()) {
-            req.id = "null";
-        } else {
-            throw std::runtime_error("'id' field must be string, number, or null");
+        if (const char* rejected = EncodeRequestId(j["id"], req.id)) {
+            throw std::runtime_error(rejected);
         }
     }
 
@@ -2603,6 +2847,17 @@ RPCRequest CRPCServer::ParseRPCRequest(const std::string& json_str) {
 
 RPCResponse CRPCServer::ExecuteRPC(const RPCRequest& request) {
     std::lock_guard<std::mutex> lock(m_handlersMutex);
+    m_handlerDispatchesForTest.fetch_add(1, std::memory_order_relaxed);
+
+    // Sweep the wallet's unlock timeout on every RPC dispatch, not just
+    // on the spend path, so a wallet unlocked with `walletpassphrase <timeout>`
+    // re-locks on the wall clock. Exports (dumpprivkey/exportmnemonic) gate on
+    // the raw unlocked flag, so the sweep must run first. Doing it
+    // here, before any handler runs, means every RPC call (not just wallet ones)
+    // opportunistically re-locks an expired wallet before its guard is consulted.
+    if (m_wallet) {
+        m_wallet->CheckUnlockTimeout();
+    }
 
     // Find handler
     auto it = m_handlers.find(request.method);
@@ -2618,9 +2873,13 @@ RPCResponse CRPCServer::ExecuteRPC(const RPCRequest& request) {
             "RPC-METHOD-NOT-FOUND", recovery);
     }
 
-    // Execute handler
+    // Execute handler. The handler table takes params only; the one handler
+    // that decides on WHO is calling gets the request's own address, which
+    // every dispatch path sets from its socket (RPCRequest::peerAddr).
     try {
-        std::string result = it->second(request.params);
+        std::string result = (request.method == "getmikattestation")
+                                  ? RPC_GetMIKAttestation(request.params, request.peerAddr)
+                                  : it->second(request.params);
         return RPCResponse::Success(result, request.id);
     } catch (const std::exception& e) {
         return RPCResponse::Error(-32603, e.what(), request.id);
@@ -2653,6 +2912,23 @@ std::vector<RPCRequest> CRPCServer::ParseBatchRPCRequest(const std::string& json
         throw std::runtime_error("Batch request array cannot be empty");
     }
 
+    // The id an INVALID element is answered with. JSON-RPC 2.0 section 5: the
+    // id of the request it answers, or null when that id cannot be determined.
+    // It goes through the SAME encoder as a valid request's id, so it is JSON
+    // text of the same type. The old code stored item["id"].dump() -- already
+    // JSON, quotes included -- and SerializeResponse then wrapped a string id
+    // in a second pair of quotes ("id":""abc""), which is not JSON at all.
+    // An id that is not an acceptable id (bool, array, object, fraction, a
+    // string over 128 characters) is answered with null.
+    auto invalid_element_id = [](const nlohmann::json& item) -> std::string {
+        std::string id_text;
+        if (item.is_object() && item.contains("id") &&
+            EncodeRequestId(item.at("id"), id_text) == nullptr) {
+            return id_text;
+        }
+        return "null";
+    };
+
     // Parse each request in the batch
     for (const auto& item : j) {
         // Each item must be an object
@@ -2661,7 +2937,7 @@ std::vector<RPCRequest> CRPCServer::ParseBatchRPCRequest(const std::string& json
             // We'll create a request with error flag
             RPCRequest req;
             req.method = "";  // Invalid request marker
-            req.id = item.contains("id") ? item["id"].dump() : "null";
+            req.id = invalid_element_id(item);
             requests.push_back(req);
             continue;
         }
@@ -2675,7 +2951,7 @@ std::vector<RPCRequest> CRPCServer::ParseBatchRPCRequest(const std::string& json
             // Invalid request in batch - create error request
             RPCRequest req;
             req.method = "";  // Invalid request marker
-            req.id = item.contains("id") ? item["id"].dump() : "null";
+            req.id = invalid_element_id(item);
             requests.push_back(req);
         }
     }
@@ -2688,7 +2964,6 @@ std::vector<RPCResponse> CRPCServer::ExecuteBatchRPC(const std::vector<RPCReques
                                                       const std::string& username,
                                                       uint32_t userPermissions) {
     std::vector<RPCResponse> responses;
-    (void)clientIP;
     (void)username;
 
     for (const auto& request : requests) {
@@ -2698,6 +2973,55 @@ std::vector<RPCResponse> CRPCServer::ExecuteBatchRPC(const std::vector<RPCReques
                 "Invalid Request", request.id, "RPC-INVALID-REQUEST",
                 {"Check JSON-RPC 2.0 format", "Verify request is a valid object"});
             responses.push_back(std::move(error_resp));
+            continue;
+        }
+
+        // Reject unknown method names BEFORE they ever reach the rate
+        // limiter. AllowMethodRequest() below creates a per-method bucket
+        // entry for any string it is given, so per-IP bucket state must stay
+        // bounded. Asking first whether the name is known means a method
+        // that will never execute never allocates a bucket. The single-request
+        // HTTP path and the WebSocket path ask the same question (IsKnownMethod)
+        // before their own limiter call; all three read the frozen set, never
+        // the handler table, so none of them waits for a running handler.
+        if (!IsKnownMethod(request.method)) {
+            std::vector<std::string> recovery = {
+                "Check method name spelling",
+                "Verify method is available in this version",
+                "Use 'help' method to list available methods"
+            };
+            RPCResponse notFound = RPCResponse::ErrorStructured(-32601,
+                "Method not found: " + request.method, request.id,
+                "RPC-METHOD-NOT-FOUND", recovery);
+            responses.push_back(std::move(notFound));
+            continue;
+        }
+
+        // Per-method rate limiting inside the batch loop. Each batch element
+        // is charged against its method's limit. HandleClient only applies
+        // the coarse per-IP AllowRequest() bucket to a batch as a whole
+        // ("count as single request" for the batch gate) before calling us.
+        // Apply the SAME AllowMethodRequest()
+        // gate the single-request path uses (see the FIX-013 call in the
+        // non-batch branch of HandleClient, and HandleWebSocketRPCMessage), per
+        // element, so batching can never buy more throughput from the PER-METHOD
+        // bucket than N single calls would: calls-per-window(M) via batch <=
+        // calls-per-window(M) via singles, for that bucket. The per-address
+        // bucket is a different matter: it is charged once per connection and
+        // once per batch, not per element, so for a method on the default
+        // limit a batch is bounded by the per-method bucket while single calls
+        // are bounded by the per-address bucket.
+        if (!m_rateLimiter.AllowMethodRequest(clientIP, request.method)) {
+            std::vector<std::string> recovery = {
+                "Wait before retrying this method",
+                "Reduce request frequency",
+                "Avoid batching high-cost methods"
+            };
+            RPCResponse limited = RPCResponse::ErrorStructured(-32000,
+                std::string("Rate limit exceeded for method '") + request.method +
+                    "'. Please slow down your requests.",
+                request.id, "RPC-RATE-LIMIT", recovery);
+            responses.push_back(std::move(limited));
             continue;
         }
 
@@ -2718,8 +3042,11 @@ std::vector<RPCResponse> CRPCServer::ExecuteBatchRPC(const std::vector<RPCReques
             continue;
         }
 
-        // Execute request
-        RPCResponse resp = ExecuteRPC(request);
+        // Execute request, as the connection that sent the batch: each
+        // element carries that connection's address (RPCRequest::peerAddr).
+        RPCRequest addressed = request;
+        addressed.peerAddr = clientIP;
+        RPCResponse resp = ExecuteRPC(addressed);
         responses.push_back(std::move(resp));
     }
 
@@ -2750,14 +3077,13 @@ std::string CRPCServer::SerializeResponse(const RPCResponse& response) {
     } else {
         oss << "\"result\":" << response.result << ",";
     }
-    oss << "\"id\":";
-    if (response.id.empty() || response.id == "null") {
-        oss << "null";
-    } else if (isdigit(response.id[0]) || response.id[0] == '-') {
-        oss << response.id;
-    } else {
-        oss << "\"" << response.id << "\"";
-    }
+    // The id is JSON text (RPCRequest::id); ResponseIdJSON emits it only as one
+    // JSON scalar. The old branch sniffed the first character: a string id
+    // starting with a digit or '-' went out UNQUOTED ("12ab" -> 12ab, not
+    // JSON), "1" came back as the number 1, and any other string id went out
+    // between quotes with its '"' and '\' raw -- the injection point
+    // (RPC-ERROR-ENVELOPE-CONCATENATES-CLIENT-BYTES-RAW).
+    oss << "\"id\":" << ResponseIdJSON(response.id);
     oss << "}";
     return oss.str();
 }
@@ -2807,28 +3133,58 @@ bool CRPCServer::ValidateAddress(const std::string& addressStr, CDilithiumAddres
 }
 
 /**
- * Escape special characters for JSON strings
+ * Escape a PLAIN-TEXT string for embedding between the quotes of a JSON string.
+ *
+ * Delegates to the JSON library's own string serializer instead of a
+ * hand-rolled byte loop (RPC-ERROR-ENVELOPE-CONCATENATES-CLIENT-BYTES-RAW).
+ * For valid UTF-8 the output is byte-identical to the loop this replaced:
+ * '"' and '\' and \b \f \n \r \t get their short escapes, every other byte
+ * below 0x20 becomes \u00xx (lowercase hex), and everything else -- '/', DEL,
+ * multi-byte UTF-8 -- passes through unchanged. What the loop could NOT do is
+ * keep its output valid when the input is not valid UTF-8: it copied a stray
+ * byte >= 0x80 straight into the JSON text, which a strict parser rejects.
+ * Such bytes are client-reachable (the JSON parser's own error text quotes
+ * the offending request bytes; a peer's user agent is arbitrary), so each
+ * ill-formed sequence becomes U+FFFD, the Unicode replacement character, and
+ * the result is always a valid JSON string body.
  */
-std::string CRPCServer::EscapeJSON(const std::string& str) const {
+std::string CRPCServer::EscapeJSON(const std::string& str) {
+    const std::string quoted = nlohmann::json(str).dump(
+        -1, ' ', /*ensure_ascii=*/false, nlohmann::json::error_handler_t::replace);
+    // dump() of a JSON string is always "<escaped>": strip the two quotes.
+    return quoted.substr(1, quoted.size() - 2);
+}
+
+RPCResponse RPCResponse::Error(int code, const std::string& message, const std::string& id) {
+    RPCResponse resp;
+    resp.error = "{\"code\":" + std::to_string(code) +
+                 ",\"message\":\"" + CRPCServer::EscapeJSON(message) + "\"}";
+    resp.id = id;
+    return resp;
+}
+
+RPCResponse RPCResponse::ErrorStructured(int code, const std::string& message,
+                                         const std::string& id,
+                                         const std::string& error_code,
+                                         const std::vector<std::string>& recovery_steps) {
+    RPCResponse resp;
     std::ostringstream oss;
-    for (char c : str) {
-        switch (c) {
-            case '"':  oss << "\\\""; break;
-            case '\\': oss << "\\\\"; break;
-            case '\b': oss << "\\b";  break;
-            case '\f': oss << "\\f";  break;
-            case '\n': oss << "\\n";  break;
-            case '\r': oss << "\\r";  break;
-            case '\t': oss << "\\t";  break;
-            default:
-                if ('\x00' <= c && c <= '\x1f') {
-                    oss << "\\u" << std::hex << std::setw(4) << std::setfill('0') << (int)c;
-                } else {
-                    oss << c;
-                }
-        }
+    oss << "{\"code\":" << code << ",\"message\":\"" << CRPCServer::EscapeJSON(message) << "\"";
+    if (!error_code.empty()) {
+        oss << ",\"error_code\":\"" << CRPCServer::EscapeJSON(error_code) << "\"";
     }
-    return oss.str();
+    if (!recovery_steps.empty()) {
+        oss << ",\"recovery_steps\":[";
+        for (size_t i = 0; i < recovery_steps.size(); ++i) {
+            if (i > 0) oss << ",";
+            oss << "\"" << CRPCServer::EscapeJSON(recovery_steps[i]) << "\"";
+        }
+        oss << "]";
+    }
+    oss << "}";
+    resp.error = oss.str();
+    resp.id = id;
+    return resp;
 }
 
 // ============================================================================
@@ -2878,7 +3234,7 @@ std::string CRPCServer::RPC_GetBalance(const std::string& params) {
     // Get available balance (excludes immature coinbase)
     CAmount balance = m_wallet->GetAvailableBalance(*m_utxo_set, currentHeight);
 
-    // Get immature coinbase balance (not yet 100 confirmations)
+    // Get immature coinbase balance (not yet at the maturity of the coin)
     CAmount immatureBalance = m_wallet->GetImmatureBalance(*m_utxo_set, currentHeight);
 
     // For future: transactions with 0 confirmations
@@ -2992,16 +3348,8 @@ std::string CRPCServer::RPC_SendToAddress(const std::string& params) {
                 if (arr[0].is_string()) {
                     address_str = arr[0].get<std::string>();
                 }
-                if (arr[1].is_number()) {
-                    double amt_dbl = arr[1].get<double>();
-                    if (amt_dbl > 0.0 && amt_dbl <= 21000000.0) {
-                        amount = static_cast<CAmount>(amt_dbl * 100000000);
-                    }
-                } else if (arr[1].is_string()) {
-                    // Handle amount as string: ["addr", "1.5"]
-                    double amt_dbl = SafeParseDouble(arr[1].get<std::string>(), 0.0, 21000000.0);
-                    amount = static_cast<CAmount>(amt_dbl * 100000000);
-                }
+                // Number or text, read exactly (a refusal throws "Invalid amount for 'amount': ...").
+                amount = RPCUtil::AmountFromJson(arr[1], "amount");
             }
         } catch (const nlohmann::json::parse_error&) {
             // Fall through to object format
@@ -3021,22 +3369,15 @@ std::string CRPCServer::RPC_SendToAddress(const std::string& params) {
         }
 
         if (amount == 0) {
-            size_t amt_pos = params.find("\"amount\"");
-            if (amt_pos != std::string::npos) {
-                size_t colon = params.find(":", amt_pos);
-                size_t num_start = colon + 1;
-                while (num_start < params.length() && isspace(params[num_start])) num_start++;
-                size_t num_end = num_start;
-                while (num_end < params.length() &&
-                       (isdigit(params[num_end]) || params[num_end] == '.' || params[num_end] == '-')) {
-                    num_end++;
+            // The request body was parsed and re-written by nlohmann before this
+            // handler ran, so read the key by value, never by scanning the text.
+            try {
+                const nlohmann::json obj = nlohmann::json::parse(params);
+                if (obj.is_object() && obj.contains("amount")) {
+                    amount = RPCUtil::AmountFromJson(obj["amount"], "amount");
                 }
-                if (num_end > num_start) {
-                    // MEDIUM-004: Use SafeParseDouble to prevent RPC crashes from malformed input
-                    // Max supply is 21 million DIL, so 21000000.0 is a reasonable upper bound
-                    double amt_dbl = SafeParseDouble(params.substr(num_start, num_end - num_start), 0.0, 21000000.0);
-                    amount = static_cast<CAmount>(amt_dbl * 100000000);  // Convert to smallest unit (ions/volts)
-                }
+            } catch (const nlohmann::json::exception&) {
+                // Not JSON: no amount, refused below
             }
         }
     }
@@ -3110,6 +3451,17 @@ std::string CRPCServer::RPC_SendToAddress(const std::string& params) {
     return oss.str();
 }
 
+// Largest input count whose one-output consolidation transaction still fits the mempool size
+// limit (TxValidation::MAX_TRANSACTION_SIZE). Used by consolidateutxos and by its help line, so the
+// limit the help states is the limit the RPC enforces.
+static size_t MaxConsolidateInputs() {
+    size_t n = 2;
+    while (Consensus::EstimateDilithiumTxSize(n + 1, 1) <= TxValidation::MAX_TRANSACTION_SIZE) {
+        ++n;
+    }
+    return n;
+}
+
 std::string CRPCServer::RPC_ConsolidateUTXOs(const std::string& params) {
     if (!m_wallet) {
         throw std::runtime_error("Wallet not initialized");
@@ -3127,7 +3479,11 @@ std::string CRPCServer::RPC_ConsolidateUTXOs(const std::string& params) {
         throw std::runtime_error("Wallet is locked. Use walletpassphrase first.");
     }
 
-    // Parse optional parameters: max_inputs (default 50, max 200), address (destination)
+    // Parse optional parameters: max_inputs (default 50), address (destination).
+    // max_inputs is clamped to the largest count whose one-output transaction still fits
+    // the mempool size limit (TxValidation::MAX_TRANSACTION_SIZE): 188 at today's sizes.
+    // It is computed from EstimateDilithiumTxSize, so a change to the size constants moves it.
+    const size_t max_consolidate_inputs = MaxConsolidateInputs();
     size_t max_inputs = 50;
     std::string dest_address;
     if (!params.empty()) {
@@ -3146,13 +3502,13 @@ std::string CRPCServer::RPC_ConsolidateUTXOs(const std::string& params) {
         } catch (...) {}
     }
     if (max_inputs < 2) max_inputs = 2;
-    if (max_inputs > 200) max_inputs = 200;
+    if (max_inputs > max_consolidate_inputs) max_inputs = max_consolidate_inputs;
 
     unsigned int currentHeight = m_chainstate->GetHeight();
     std::vector<CWalletTx> utxos = m_wallet->ListUnspentOutputs(*m_utxo_set, currentHeight);
 
     // Filter out UTXOs already locked by in-flight mempool txs. Without this,
-    // back-to-back consolidateutxos calls select the same "smallest 200" and
+    // back-to-back consolidateutxos calls select the same smallest inputs and
     // the second tx is rejected as a double-spend. The lock-filter lets a
     // batch of consolidations run rapidly without waiting for confirmations.
     utxos.erase(
@@ -3273,15 +3629,27 @@ std::string CRPCServer::RPC_ConsolidateUTXOs(const std::string& params) {
 
     uint256 txid = txref->GetHash();
 
+    return ConsolidateUTXOsResult(txid.GetHex(), count, utxos.size(), utxos.size() - count + 1,
+                                  FormatAmount(output_value), FormatAmount(fee), dest_label, actual_size);
+}
+
+std::string CRPCServer::ConsolidateUTXOsResult(const std::string& txidHex, size_t inputs, size_t before,
+                                               size_t after, const std::string& amount, const std::string& fee,
+                                               const std::string& destination, size_t txSize) {
     std::ostringstream oss;
-    oss << "{\"txid\":\"" << txid.GetHex() << "\","
-        << "\"inputs_consolidated\":" << count << ","
-        << "\"total_utxos_before\":" << utxos.size() << ","
-        << "\"total_utxos_after\":" << (utxos.size() - count + 1) << ","
-        << "\"amount\":" << FormatAmount(output_value) << ","
-        << "\"fee\":" << FormatAmount(fee) << ","
-        << "\"destination\":\"" << dest_label << "\","
-        << "\"tx_size\":" << actual_size << "}";
+    oss << "{\"txid\":\"" << txidHex << "\","
+        << "\"inputs_consolidated\":" << inputs << ","
+        << "\"total_utxos_before\":" << before << ","
+        << "\"total_utxos_after\":" << after << ","
+        << "\"amount\":" << amount << ","
+        << "\"fee\":" << fee << ","
+        // The destination is the client's `address` parameter, or the mining
+        // address a client set with setminingaddress: client bytes either way.
+        // Passing address validation is not a reason to echo them raw -- the
+        // base58 decoder accepted an embedded NUL until v4.6.0
+        // (RPC-ERROR-ENVELOPE-CONCATENATES-CLIENT-BYTES-RAW, result path).
+        << "\"destination\":\"" << EscapeJSON(destination) << "\","
+        << "\"tx_size\":" << txSize << "}";
     return oss.str();
 }
 
@@ -3302,11 +3670,7 @@ std::string CRPCServer::RPC_EstimateSendFee(const std::string& params) {
             nlohmann::json arr = nlohmann::json::parse(params);
             if (arr.is_array() && arr.size() >= 2) {
                 if (arr[0].is_string()) address_str = arr[0].get<std::string>();
-                if (arr[1].is_number()) {
-                    double amt_dbl = arr[1].get<double>();
-                    if (amt_dbl > 0.0 && amt_dbl <= 21000000.0)
-                        amount = static_cast<CAmount>(amt_dbl * 100000000);
-                }
+                amount = RPCUtil::AmountFromJson(arr[1], "amount");
             }
         } catch (const nlohmann::json::parse_error&) {}
     }
@@ -3321,23 +3685,29 @@ std::string CRPCServer::RPC_EstimateSendFee(const std::string& params) {
                 address_str = params.substr(q1 + 1, q2 - q1 - 1);
         }
         if (amount == 0) {
-            size_t amt_pos = params.find("\"amount\"");
-            if (amt_pos != std::string::npos) {
-                size_t colon = params.find(":", amt_pos);
-                size_t ns = colon + 1;
-                while (ns < params.length() && isspace(params[ns])) ns++;
-                size_t ne = ns;
-                while (ne < params.length() && (isdigit(params[ne]) || params[ne] == '.' || params[ne] == '-')) ne++;
-                if (ne > ns) {
-                    double amt_dbl = SafeParseDouble(params.substr(ns, ne - ns), 0.0, 21000000.0);
-                    amount = static_cast<CAmount>(amt_dbl * 100000000);
+            // Read the key by value from the parsed body, never by scanning text.
+            try {
+                const nlohmann::json obj = nlohmann::json::parse(params);
+                if (obj.is_object() && obj.contains("amount")) {
+                    amount = RPCUtil::AmountFromJson(obj["amount"], "amount");
                 }
+            } catch (const nlohmann::json::exception&) {
+                // Not JSON: no amount, refused below
             }
         }
     }
 
     if (address_str.empty()) throw std::runtime_error("Missing or invalid address parameter");
     if (amount <= 0) throw std::runtime_error("Invalid amount (must be positive)");
+    // Same minimum as sendtoaddress: an estimate for an amount the send refuses is a wrong answer.
+    if (amount < DUST_THRESHOLD) {
+        char msg[256];
+        snprintf(msg, sizeof(msg),
+                 "Amount below dust threshold (%.8f DIL minimum, got %.8f DIL). "
+                 "Dust outputs are uneconomical to spend.",
+                 DUST_THRESHOLD / 100000000.0, amount / 100000000.0);
+        throw std::runtime_error(msg);
+    }
 
     CDilithiumAddress recipient_address;
     if (!ValidateAddress(address_str, recipient_address)) {
@@ -3385,10 +3755,17 @@ std::string CRPCServer::RPC_EstimateSendFee(const std::string& params) {
             std::to_string(total / 100000000.0) + " DIL (amount + fee)");
     }
 
+    return EstimateSendFeeResult(address_str, amount, fee, total, balance);
+}
+
+std::string CRPCServer::EstimateSendFeeResult(const std::string& address, CAmount amount, CAmount fee,
+                                              CAmount total, CAmount balance) {
     std::ostringstream oss;
     oss << std::fixed << std::setprecision(8);
     oss << "{"
-        << "\"address\":\"" << address_str << "\","
+        // Client bytes: escaped whatever ValidateAddress said about them (see
+        // consolidateutxos' "destination").
+        << "\"address\":\"" << EscapeJSON(address) << "\","
         << "\"amount\":" << (amount / 100000000.0) << ","
         << "\"fee\":" << (fee / 100000000.0) << ","
         << "\"total\":" << (total / 100000000.0) << ","
@@ -3514,7 +3891,8 @@ std::string CRPCServer::RPC_SendRawTransaction(const std::string& params) {
         throw std::runtime_error("Failed to add to mempool: " + mempool_error);
     }
 
-    // Transaction will be relayed to network via normal P2P mempool propagation
+    // Announce to peers now, as the wallet send does; the rebroadcast loop is only the backstop.
+    AnnounceLocalTransaction(txid);
 
     // Return txid
     std::ostringstream oss;
@@ -3540,6 +3918,367 @@ static std::string DecodeScriptPubKeyToAddress(const std::vector<uint8_t>& scrip
     return "";
 }
 
+// ----------------------------------------------------------------------------
+// Active-chain membership for the tx RPCs (gettransaction / getrawtransaction).
+// ----------------------------------------------------------------------------
+// Port of Bitcoin Core's rule (src/rpc/rawtransaction.cpp TxToJSON, master
+// 0e9018e8, read 2026-09-18): a transaction whose block the active chain does
+// not Contain() reports confirmations 0, and getrawtransaction reports
+// "in_active_chain". Core's Contains(pindex) is "(*this)[pindex->nHeight] ==
+// pindex". Dilithion has no CChain vector; its active-chain primitive is
+// CBlockIndex::pnext. Production writers, censused 2026-09-18 by grep for
+// "->pnext = " over src/ excluding tests and tools (re-measured 2026-09-19;
+// line numbers drift, so the writers are named by function):
+//   * CChainState::ConnectTip (sets the parent's pnext) and
+//     CChainState::DisconnectTip (clears the parent's and its own) in
+//     src/consensus/chain.cpp — both under cs_main; DisconnectTip clears pnext
+//     for EVERY block a reorg disconnects;
+//   * the single-threaded startup block-index load in both node binaries
+//     (dilithion-node.cpp:3438/:3535, dilv-node.cpp:3318/:3415, plus the
+//     genesis "pnext = nullptr" at dilithion-node.cpp:3203 / dilv-node.cpp:3074)
+//     — takes NO lock, and is safe only because it runs strictly before the
+//     RPC worker pool exists (rpc_server is registered/started later in the
+//     same main);
+//   * the CBlockIndex copy constructor (block_index.cpp:56), which copies
+//     pnext verbatim into a fresh index on that same DB-load path (a copy
+//     made anywhere else would carry a live pnext into a new object).
+//   A further writer, or a load path that runs while RPC workers are live,
+//   invalidates this read.
+// So membership is read under cs_main — the same hold that resolves the tip it
+// is compared against (resolve-then-consume share one snapshot) — as: this
+// block IS the tip (the tip's own pnext is null), or its pnext is set AND it
+// sits strictly below the tip. The height conjunct is a belt on the pnext
+// invariant and the ONLY carrier of SEC-MD-1's orphan-above-tip clamp: a
+// fixture (or a bug) that leaves pnext set on a block above the tip would
+// otherwise read as active with a NEGATIVE confirmation count. Arms:
+// tx_index_integration_tests tc3 probe (c) and
+// rpc_orphan_above_tip_with_pnext_set_never_negative; mutant m5 (term deleted)
+// reads active in both and yields confirmations -1 in the latter (tc3's
+// 1-block rewind gives 2 - 3 + 1 = 0, so there m5 dies on the field flip
+// alone).
+//
+// GetAncestor() is not used because pskip is inert repo-wide (block_index.cpp
+// GetSkipHeight comment): an ancestor lookup is O(tip - height) under cs_main,
+// which is the hottest lock in the node, for a query the fast path exists to
+// make O(1).
+//
+// Divergence from Core, recorded (mission tx-index-pnext-race, COORD ruling):
+// the field is emitted whenever the block is known, not only with an explicit
+// "blockhash" argument (Core marks it optional for that reason).
+//
+// Every field of pIdx the callers need (nHeight) is read INSIDE the guard and
+// handed back by value, so no CBlockIndex* is dereferenced after cs_main is
+// released (chain.h GetBlockIndex contract, PR #129 HIGH-1). pIdx itself is
+// a GetBlockIndex() result valid until the worker's next EpochCheckpoint;
+// the callers only compare it, never deref it, outside this hold.
+static bool ResolveActiveChainMembership(CChainState& chainstate,
+                                         const CBlockIndex* pIdx,
+                                         int& tipHeight,
+                                         int& blockHeight) {
+    CChainState::MainLockGuard main_lock(chainstate);
+    if (pIdx == nullptr) {                 // caller-guarded; never reached today
+        tipHeight = -1;
+        blockHeight = -1;
+        return false;
+    }
+    blockHeight = pIdx->nHeight;          // read under the same hold; always real
+    const CBlockIndex* pTipNow = chainstate.GetTip();   // recursive; same hold
+    if (pTipNow == nullptr) {              // no tip (pre-startup only): true height, not active, 0 confirmations
+        tipHeight = -1;
+        return false;
+    }
+    tipHeight = pTipNow->nHeight;
+    if (pIdx == pTipNow) return true;
+    return pIdx->IsOnMainChain() && pIdx->nHeight < pTipNow->nHeight;
+}
+
+namespace rpc_test_hooks {
+std::atomic<void (*)()> g_tipwalk_hit_hook{nullptr};   // see server.h
+std::atomic<void (*)()> g_lookup_index_miss_hook{nullptr};   // see server.h
+std::atomic<uint64_t> g_lookup_block_reads{0};                // see server.h
+}
+
+// Hash-keyed form, for a caller that holds a block HASH, not a pointer
+// (verifytxoutproof: the proof names its block by hash). The lookup and the
+// membership read share ONE cs_main hold -- the outer guard below; the
+// helper's own guard re-enters the recursive mutex inside it -- so the
+// pointer GetBlockIndex returns is never used after the lock is released
+// (chain.h GetBlockIndex contract, PR #129 HIGH-1). `known` is false when
+// the hash is not in the block index at all; the result is then false.
+// `headerMerkleRoot` is the block's header-committed merkle root, copied out
+// BY VALUE under the same hold (null when the block is unknown).
+static bool ResolveActiveChainMembershipByHash(CChainState& chainstate,
+                                               const uint256& blockHash,
+                                               bool& known,
+                                               int& tipHeight,
+                                               int& blockHeight,
+                                               uint256& headerMerkleRoot) {
+    CChainState::MainLockGuard main_lock(chainstate);
+    const CBlockIndex* pIdx = chainstate.GetBlockIndex(blockHash);   // recursive; same hold
+    known = (pIdx != nullptr);
+    if (!known) {
+        tipHeight = -1;
+        blockHeight = -1;
+        headerMerkleRoot = uint256();
+        return false;
+    }
+    headerMerkleRoot = pIdx->header.hashMerkleRoot;
+    return ResolveActiveChainMembership(chainstate, pIdx, tipHeight, blockHeight);
+}
+
+// Optional "blockhash" parameter of getrawtransaction / gettransaction
+// (Core's getrawtransaction parameter 3), read with the JSON parser the rest
+// of the handlers use. An object is read by key; an array is read at
+// `positional_index` (2 for getrawtransaction, Core's order; -1 = named only,
+// for gettransaction, which takes the key only). Returns false when absent or
+// null; throws on a value that is not a 64-character hex string.
+static bool ParseOptionalBlockhashParam(const std::string& params, uint256& out,
+                                        int positional_index) {
+    nlohmann::json j;
+    try {
+        j = nlohmann::json::parse(params);
+    } catch (const std::exception&) {
+        throw std::runtime_error("Invalid parameters");
+    }
+    const nlohmann::json* v = nullptr;
+    if (j.is_object()) {
+        auto it = j.find("blockhash");
+        if (it != j.end()) v = &*it;
+    } else if (j.is_array() && positional_index >= 0
+               && j.size() > static_cast<size_t>(positional_index)) {
+        v = &j[static_cast<size_t>(positional_index)];
+    }
+    if (v == nullptr || v->is_null()) return false;
+    if (!v->is_string()) {
+        throw std::runtime_error("blockhash must be a 64-character hexadecimal string");
+    }
+    const std::string hex = v->get<std::string>();
+    if (hex.size() != 64) {
+        throw std::runtime_error("blockhash must be a 64-character hexadecimal string");
+    }
+    for (char c : hex) {
+        if (!isxdigit(static_cast<unsigned char>(c))) {
+            throw std::runtime_error("blockhash must be a 64-character hexadecimal string");
+        }
+    }
+    out.SetHex(hex);
+    return true;
+}
+
+// The txid of getrawtransaction / gettransaction, read with the JSON parser:
+// the "txid" key of an object, or the first element of an array. A string that
+// merely contains the text "txid" inside another value is not the parameter.
+static std::string ParseTxidParam(const std::string& params)
+{
+    nlohmann::json j;
+    try {
+        j = nlohmann::json::parse(params);
+    } catch (const std::exception&) {
+        throw std::runtime_error("Invalid parameters");
+    }
+    const nlohmann::json* v = nullptr;
+    if (j.is_object()) {
+        auto it = j.find("txid");
+        if (it != j.end())
+            v = &*it;
+    } else if (j.is_array() && !j.empty()) {
+        v = &j[0];
+    }
+    if (v == nullptr) {
+        throw std::runtime_error("Missing txid parameter");
+    }
+    if (!v->is_string()) {
+        throw std::runtime_error("Invalid txid parameter format");
+    }
+    return v->get<std::string>();
+}
+
+// ----------------------------------------------------------------------------
+// LookupTransaction: the one transaction lookup behind getrawtransaction,
+// gettransaction and REST /api/v1/tx (RPCH PR-1, finding L353).
+// ----------------------------------------------------------------------------
+// Port of Bitcoin Core v28.0 node/transaction.cpp GetTransaction() together
+// with the error selection in rpc/rawtransaction.cpp getrawtransaction:
+//   * no block hash: mempool, then the transaction index;
+//   * block hash given: that ONE block only (Core skips the mempool then);
+//   * nothing else. Core has no chain walk, and neither does this: the old
+//     tip-to-genesis ReadBlock loop ran inside ExecuteRPC's global handler
+//     mutex and froze every RPC on the node for the length of the chain.
+// A healthy-index miss is definitive. A corrupted index (an EraseBlock failure
+// left it stale) is treated as no index and the error says so.
+// Divergences from Core, recorded: the "still being indexed" wording is chosen
+// from CTxIndex::IsSynced(); the txindex entry is verified against the block
+// body (paranoia check kept from PR-5) and a failed verification is refused
+// rather than falling through to a scan.
+bool CRPCServer::LookupTransaction(CTxMemPool* mempool,
+                                   CBlockchainDB* chain_db,
+                                   CChainState* chainstate,
+                                   const uint256& txid,
+                                   const uint256* block_hash,
+                                   TxLookupResult& out,
+                                   std::string& err,
+                                   const TxLookupBlockReader& read_block) {
+    out = TxLookupResult();
+    err.clear();
+    const auto notInitialized = [&]() {
+        out.status = TxLookupStatus::NOT_INITIALIZED;
+        err = "Blockchain not initialized";
+        return false;
+    };
+    // The caller-supplied-block path needs the chain state and a reader.
+    if (block_hash != nullptr && (chainstate == nullptr || (chain_db == nullptr && !read_block))) {
+        return notInitialized();
+    }
+    auto readBlock = [&](const uint256& h, CBlock& b) -> bool {
+        rpc_test_hooks::g_lookup_block_reads.fetch_add(1, std::memory_order_relaxed);
+        return read_block ? read_block(h, b) : chain_db->ReadBlock(h, b);
+    };
+
+    // ---- Caller-supplied block: read that one block, search it, nothing else.
+    if (block_hash != nullptr) {
+        {
+            bool known = false;
+            int tipH = -1, h = -1;
+            uint256 merkle;
+            ResolveActiveChainMembershipByHash(*chainstate, *block_hash, known, tipH, h, merkle);
+            if (!known) {
+                out.status = TxLookupStatus::BLOCK_UNAVAILABLE;
+                err = "Block hash not found";
+                return false;
+            }
+        }
+        CBlock block;
+        if (!readBlock(*block_hash, block)) {
+            out.status = TxLookupStatus::BLOCK_UNAVAILABLE;
+            err = "Block not available";
+            return false;
+        }
+        std::vector<CTransactionRef> txs;
+        std::string derr;
+        CBlockValidator validator;
+        if (!validator.DeserializeBlockTransactions(block, txs, derr)) {
+            out.status = TxLookupStatus::BLOCK_UNAVAILABLE;
+            err = "Block not available";
+            return false;
+        }
+        for (const auto& t : txs) {
+            if (t->GetHash() != txid) continue;
+            if (auto hook = rpc_test_hooks::g_tipwalk_hit_hook.load(std::memory_order_relaxed)) {
+                hook();
+            }
+            bool known = false;
+            int tipH = -1, h = -1;
+            uint256 merkle;
+            const bool active = ResolveActiveChainMembershipByHash(*chainstate, *block_hash, known, tipH, h, merkle);
+            out.tx = t;
+            out.block_hash = *block_hash;
+            out.height = h;
+            out.in_active_chain = active;
+            out.confirmations = active ? (tipH - h + 1) : 0;
+            return true;
+        }
+        out.status = TxLookupStatus::MISS;
+        err = "No such transaction found in the provided block";
+        return false;
+    }
+
+    // ---- 1. Mempool.
+    if (mempool != nullptr) {
+        auto entry = mempool->GetTxIfExists(txid);
+        if (entry.has_value()) {
+            out.tx = entry->GetSharedTx();
+            out.in_mempool = true;
+            return true;
+        }
+    }
+
+    // ---- 1b. Initialisation gate (after the mempool, as the base order was):
+    // a registered chain state with no tip, or no database, cannot answer
+    // from the index, and that is the node's state, not a missing tx.
+    if (chainstate == nullptr || (chain_db == nullptr && !read_block) ||
+        chainstate->GetTip() == nullptr) {
+        return notInitialized();
+    }
+
+    // ---- 2. Transaction index.
+    if (!g_tx_index) {
+        out.status = TxLookupStatus::NO_INDEX;
+        err = "No such mempool transaction. Use -txindex or provide a block hash to enable blockchain transaction queries";
+        return false;
+    }
+    // PR-7G R2: an EraseBlock failure leaves the index in a known-stale state
+    // until the operator runs --reindex; do not serve from it.
+    if (g_tx_index->IsCorrupted()) {
+        out.status = TxLookupStatus::INDEX_UNUSABLE;
+        err = "No such mempool transaction. The transaction index is unusable; restart with --reindex or provide a block hash to enable blockchain transaction queries";
+        return false;
+    }
+    uint256 indexedBlockHash;
+    uint32_t txPos = 0;
+    // Sample "synced" BEFORE the lookup: an index that finishes syncing
+    // between a miss and a later sample would turn "not indexed yet" into a
+    // wrong definitive "no such transaction".
+    const bool indexSyncedBeforeFind = g_tx_index->IsSynced();
+    bool read_error = false;
+    if (!g_tx_index->FindTx(txid, indexedBlockHash, txPos, &read_error)) {
+        if (auto hook = rpc_test_hooks::g_lookup_index_miss_hook.load(std::memory_order_relaxed)) {
+            hook();
+        }
+        if (indexSyncedBeforeFind && read_error) {
+            // A database read error, an undecodable record or a condemned index is the index's state, not proof
+            // that the transaction does not exist.
+            out.status = TxLookupStatus::INDEX_UNUSABLE;
+            err = "The transaction index could not be read for this transaction; restart with --reindex or provide a block hash";
+            return false;
+        }
+        if (!indexSyncedBeforeFind) {
+            out.status = TxLookupStatus::NOT_SYNCED;
+            err = "No such mempool transaction. Blockchain transactions are still in the process of being indexed";
+        } else {
+            out.status = TxLookupStatus::MISS;
+            err = "No such mempool or blockchain transaction";
+        }
+        return false;
+    }
+    CBlock block;
+    std::vector<CTransactionRef> txs;
+    std::string derr;
+    CBlockValidator validator;
+    CBlockIndex* pIdx = chainstate->GetBlockIndex(indexedBlockHash);
+    if (pIdx != nullptr
+        && readBlock(indexedBlockHash, block)
+        && validator.DeserializeBlockTransactions(block, txs, derr)
+        && txPos < txs.size()
+        && txs[txPos]->GetHash() == txid) {
+        if (auto hook = rpc_test_hooks::g_tipwalk_hit_hook.load(std::memory_order_relaxed)) {
+            hook();
+        }
+        // pIdx is a free-form mapBlockIndex lookup: the indexed block may be
+        // OFF the active chain (above the post-reorg tip, or an abandoned
+        // branch the index still holds). Either way it is not active and
+        // confirmations are 0, per Core's TxToJSON.
+        int tipHeight = -1;
+        int height = -1;
+        const bool active = ResolveActiveChainMembership(*chainstate, pIdx, tipHeight, height);
+        out.tx = txs[txPos];
+        out.block_hash = indexedBlockHash;
+        out.height = height;
+        out.in_active_chain = active;
+        out.confirmations = active ? (tipHeight - height + 1) : 0;
+        return true;
+    }
+    // PR-7G L3: pIdx == nullptr, an unreadable block or a position/hash
+    // mismatch is a paranoia mismatch: surface it and refuse. There is no scan
+    // to fall back to.
+    std::cerr << "[txindex] WARN paranoia mismatch txid=" << txid.GetHex().substr(0,16)
+              << " indexed_block=" << indexedBlockHash.GetHex().substr(0,16)
+              << " -- lookup refused (no chain walk)" << std::endl;
+    g_tx_index->IncrementMismatches();
+    out.status = TxLookupStatus::INDEX_UNUSABLE;
+    err = "The transaction index entry for this transaction could not be verified; restart with --reindex or provide a block hash";
+    return false;
+}
+
 std::string CRPCServer::RPC_GetTransaction(const std::string& params) {
     if (!m_mempool) {
         throw std::runtime_error("Mempool not initialized");
@@ -3548,25 +4287,31 @@ std::string CRPCServer::RPC_GetTransaction(const std::string& params) {
         throw std::runtime_error("Blockchain not initialized");
     }
 
-    // Parse params - expecting {"txid":"..."}
-    size_t txid_pos = params.find("\"txid\"");
-    if (txid_pos == std::string::npos) {
-        throw std::runtime_error("Missing txid parameter");
-    }
-
-    size_t colon = params.find(":", txid_pos);
-    size_t quote1 = params.find("\"", colon);
-    size_t quote2 = params.find("\"", quote1 + 1);
-    if (quote1 == std::string::npos || quote2 == std::string::npos) {
-        throw std::runtime_error("Invalid txid parameter format");
-    }
-
-    std::string txid_str = params.substr(quote1 + 1, quote2 - quote1 - 1);
+    // Parse params - {"txid":"..."} or [txid]; "blockhash" by name only.
+    const std::string txid_str = ParseTxidParam(params);
     uint256 txid;
     txid.SetHex(txid_str);
 
-    // Try mempool first
-    if (m_mempool->Exists(txid)) {
+    // gettransaction has no positional blockhash (Core's has none; the named
+    // key is an extension of this node). A string in slot 2 would otherwise be
+    // dropped without a word, so it is refused.
+    {
+        nlohmann::json pj = nlohmann::json::parse(params);
+        if (pj.is_array() && pj.size() > 2 && pj[2].is_string()) {
+            throw std::runtime_error("blockhash must be passed by name for gettransaction");
+        }
+    }
+
+    // The optional "blockhash" is parsed BEFORE any lookup: with a block hash
+    // the lookup reads that one block and skips the mempool, as Core does
+    // (RPCH PR-1, L353).
+    uint256 gtBlockHash;
+    const bool gtHasBlockHash = ParseOptionalBlockhashParam(params, gtBlockHash, -1);
+
+    // The mempool shape of gettransaction (unchanged from the base release:
+    // txid, confirmations 0, in_mempool true). One builder serves both the
+    // early mempool check and a LookupTransaction mempool hit.
+    auto mempoolJSON = [&]() -> std::string {
         std::ostringstream oss;
         oss << "{";
         oss << "\"txid\":\"" << txid.GetHex() << "\",";
@@ -3574,28 +4319,23 @@ std::string CRPCServer::RPC_GetTransaction(const std::string& params) {
         oss << "\"in_mempool\":true";
         oss << "}";
         return oss.str();
-    }
-
-    // Transaction not in mempool - search blockchain
-    // Note: Without txindex, this requires scanning blocks (slow for large chains)
-    // For testnet with low block count, this is acceptable
-
-    std::cout << "[RPC] Transaction " << txid.GetHex() << " not in mempool, searching blockchain..." << std::endl;
-
-    // Get chain tip
-    CBlockIndex* pTip = m_chainstate->GetTip();
-    if (pTip == nullptr) {
-        throw std::runtime_error("Chain state not initialized");
+    };
+    if (!gtHasBlockHash && m_mempool->Exists(txid)) {
+        return mempoolJSON();
     }
 
     // PR-5: shared JSON builder used by both the fast-path and the legacy
     // tip-walk so the response shape is bit-identical regardless of which
     // path produced the hit. Mirrors the pre-PR-5 inline construction
     // verbatim — same fields, same ordering, same wallet sub-object.
+    //
+    // in_active_chain (2026-09-18): emitted for every block-resident hit,
+    // immediately before "confirmations"; see ResolveActiveChainMembership.
     auto buildTxJSON = [&](const CTransactionRef& tx,
                            const uint256& blockHash,
                            int blockHeight,
-                           int confirmations) -> std::string {
+                           int confirmations,
+                           bool inActiveChain) -> std::string {
         std::ostringstream oss;
         oss << "{";
         oss << "\"txid\":\"" << tx->GetHash().GetHex() << "\",";
@@ -3637,6 +4377,7 @@ std::string CRPCServer::RPC_GetTransaction(const std::string& params) {
         oss << "\"locktime\":" << tx->nLockTime << ",";
         oss << "\"blockhash\":\"" << blockHash.GetHex() << "\",";
         oss << "\"blockheight\":" << blockHeight << ",";
+        oss << "\"in_active_chain\":" << (inActiveChain ? "true" : "false") << ",";
         oss << "\"confirmations\":" << confirmations << ",";
         oss << "\"in_mempool\":false";
 
@@ -3710,119 +4451,57 @@ std::string CRPCServer::RPC_GetTransaction(const std::string& params) {
         return oss.str();
     };
 
-    // PR-5: txindex fast-path. Same semantics as the RPC_GetRawTransaction
-    // wiring — verified hit returns immediately, paranoia mismatch logs and
-    // falls through to the legacy tip-walk below.
-    //
-    // PR-7G R2: an EraseBlock failure leaves the index in a known-stale
-    // state until the operator runs --reindex. Skip the fast-path entirely
-    // when m_corrupted is set — the legacy tip-walk produces the correct
-    // answer for every txid and avoids serving orphaned-block records.
-    // Cheap atomic load before the leveldb lookup; rare path in practice.
-    if (g_tx_index && !g_tx_index->IsCorrupted()) {
-        uint256 indexedBlockHash;
-        uint32_t txPos = 0;
-        if (g_tx_index->FindTx(txid, indexedBlockHash, txPos)) {
-            CBlock block;
-            if (m_blockchain->ReadBlock(indexedBlockHash, block)) {
-                std::vector<CTransactionRef> txs;
-                std::string err;
-                CBlockValidator validator;
-                CBlockIndex* pIdx = m_chainstate->GetBlockIndex(indexedBlockHash);
-                if (pIdx != nullptr
-                    && validator.DeserializeBlockTransactions(block, txs, err)
-                    && txPos < txs.size()
-                    && txs[txPos]->GetHash() == txid) {
-                    // SEC-MD-1: bound confirmations to >=0. pIdx is a free-form
-                    // mapBlockIndex lookup, not a pprev walk from pTip — under
-                    // reorg the indexed block may sit at a height above the
-                    // post-reorg tip, which would produce a negative result.
-                    int conf = (pIdx->nHeight <= pTip->nHeight)
-                               ? (pTip->nHeight - pIdx->nHeight + 1)
-                               : 0;
-                    int height = pIdx->nHeight;
-
-                    std::cout << "[RPC] Found transaction " << txid.GetHex()
-                              << " in block " << indexedBlockHash.GetHex()
-                              << " (height " << height << ", "
-                              << conf << " confirmations) [txindex]" << std::endl;
-
-                    return buildTxJSON(txs[txPos], indexedBlockHash, height, conf);
+    // Wallet first, as Core's gettransaction serves from the wallet's own
+    // records: a transaction the wallet owns carries the height the wallet
+    // recorded, which names the ONE block to read. It works without a txindex.
+    // Any miss (no record, reorged height, unreadable block) falls through to
+    // the ordinary lookup below.
+    if (!gtHasBlockHash && m_wallet && m_chainstate) {
+        uint32_t walletHeight = 0;
+        if (m_wallet->GetWalletTxHeight(txid, walletHeight)) {
+            uint256 walletBlock;
+            bool haveBlock = false;
+            {
+                CChainState::MainLockGuard main_lock(*m_chainstate);
+                const CBlockIndex* tip = m_chainstate->GetTip();
+                if (tip != nullptr && walletHeight <= static_cast<uint32_t>(tip->nHeight)) {
+                    const CBlockIndex* anc = tip->GetAncestor(static_cast<int>(walletHeight));
+                    if (anc != nullptr) {
+                        walletBlock = anc->GetBlockHash();
+                        haveBlock = true;
+                    }
                 }
-                // PR-7G L3: pIdx == nullptr is treated as a paranoia
-                // mismatch (defense in depth — mapBlockIndex never
-                // removes entries today, but an indexed hash that
-                // chainstate doesn't know would silently report
-                // height=0/conf=0 in the prior code; surface and fall
-                // through instead).
-                std::cerr << "[txindex] WARN paranoia mismatch txid=" << txid.GetHex().substr(0,16)
-                          << " indexed_block=" << indexedBlockHash.GetHex().substr(0,16)
-                          << " -- falling through to scan" << std::endl;
-                g_tx_index->IncrementMismatches();
+            }
+            if (haveBlock) {
+                TxLookupResult wfound;
+                std::string werr;
+                if (LookupTransaction(m_mempool, m_blockchain, m_chainstate, txid,
+                                      &walletBlock, wfound, werr)) {
+                    return buildTxJSON(wfound.tx, wfound.block_hash, wfound.height,
+                                       wfound.confirmations, wfound.in_active_chain);
+                }
             }
         }
     }
 
-    // Walk backwards through chain looking for transaction
-    // Search entire chain (chain is still young enough for full scan)
-    const int MAX_BLOCKS_TO_SEARCH = pTip->nHeight + 1;  // Search all blocks
-    int blocksSearched = 0;
-
-    CBlockIndex* pCurrent = pTip;
-    while (pCurrent != nullptr && blocksSearched < MAX_BLOCKS_TO_SEARCH) {
-        // Read block data
-        CBlock block;
-        uint256 blockHash = pCurrent->GetBlockHash();
-
-        if (!m_blockchain->ReadBlock(blockHash, block)) {
-            std::cerr << "[RPC] Warning: Failed to read block " << blockHash.GetHex() << std::endl;
-            pCurrent = pCurrent->pprev;
-            blocksSearched++;
-            continue;
+    {
+        TxLookupResult found;
+        std::string lookupErr;
+        if (!LookupTransaction(m_mempool, m_blockchain, m_chainstate, txid,
+                               gtHasBlockHash ? &gtBlockHash : nullptr, found, lookupErr)) {
+            throw std::runtime_error(lookupErr);
         }
-
-        // Deserialize transactions using the same function as getblock
-        // block.vtx starts with a compact-size tx count prefix
-        CBlockValidator validator;
-        std::vector<CTransactionRef> transactions;
-        std::string deserializeError;
-
-        if (!validator.DeserializeBlockTransactions(block, transactions, deserializeError)) {
-            std::cerr << "[RPC] Warning: Failed to deserialize transactions in block "
-                      << blockHash.GetHex() << ": " << deserializeError << std::endl;
-            pCurrent = pCurrent->pprev;
-            blocksSearched++;
-            continue;
+        if (found.in_mempool) {
+            return mempoolJSON();
         }
-
-        for (const auto& tx : transactions) {
-            uint256 foundTxid = tx->GetHash();
-            if (foundTxid == txid) {
-                // Found it! Calculate confirmations
-                int confirmations = (pTip->nHeight - pCurrent->nHeight) + 1;
-
-                std::cout << "[RPC] Found transaction " << txid.GetHex()
-                          << " in block " << blockHash.GetHex()
-                          << " (height " << pCurrent->nHeight << ", "
-                          << confirmations << " confirmations)" << std::endl;
-
-                return buildTxJSON(tx, blockHash, pCurrent->nHeight, confirmations);
-            }
-        }
-
-        blocksSearched++;
-        pCurrent = pCurrent->pprev;
+        std::cout << "[RPC] Found transaction " << txid.GetHex()
+                  << " in block " << found.block_hash.GetHex()
+                  << " (height " << found.height << ", "
+                  << found.confirmations << " confirmations, active="
+                  << (found.in_active_chain ? "yes" : "no") << ")" << std::endl;
+        return buildTxJSON(found.tx, found.block_hash, found.height,
+                           found.confirmations, found.in_active_chain);
     }
-
-    // Transaction not found after searching
-    std::ostringstream error;
-    error << "Transaction not found.\\n";
-    error << "Searched mempool and last " << blocksSearched << " blocks.\\n";
-    error << "\\n";
-    error << "Note: Without transaction index, only recent blocks are searched.\\n";
-    error << "For older transactions, use block explorer or getblock RPC.";
-
-    throw std::runtime_error(error.str());
 }
 
 std::string CRPCServer::RPC_ListTransactions(const std::string& params) {
@@ -3980,10 +4659,42 @@ std::string CRPCServer::RPC_GetBlockchainInfo(const std::string& params) {
         throw std::runtime_error("Chain state not initialized");
     }
 
+    // Activation-halt visibility: the halt
+    // snapshot is taken FIRST, before any read against local storage. The
+    // halt causes ARE local storage faults ("failed to read a block from
+    // local storage", missing undo data, LevelDB corruption), so on exactly
+    // the fault class most likely to have set the halt, ReadBestBlock below is
+    // also the call most likely to fail -- and a throw there used to hand the
+    // operator an unrelated error and no halt field at all. ONE snapshot per
+    // response (GetActivationHalt is a single acquire-load); the same pair is
+    // emitted at the tail of the object, never re-read.
+    std::string halt_reason;
+    const bool halted = m_chainstate->GetActivationHalt(halt_reason);
+
+    // R3-1 / R3-6 (2026-09-18): EVERY throw below this line goes through
+    // `fault`. It appends the halt state so an error never hides the halt.
+    // The reason goes in as PLAIN TEXT: the error envelope
+    // (RPCResponse::Error) JSON-escapes the whole message when it builds
+    // {"message":"..."}, and the object path below escapes at emit time. One
+    // escape per wire path, never two. (This used to escape here, because the
+    // envelope escaped nothing; the envelope now escapes every message --
+    // RPC-ERROR-ENVELOPE-CONCATENATES-CLIENT-BYTES-RAW -- so escaping here too
+    // would deliver `\"` to the operator.) The suffix is built once so a
+    // future throw in this handler has exactly one idiom to reach for; a bare
+    // `throw std::runtime_error(...)` after the snapshot is the R2-1 defect
+    // coming back and must not be written.
+    const std::string halt_suffix =
+        halted ? "; activation_halted=true: " + halt_reason : std::string();
+    auto fault = [&halt_suffix](const char* what) -> std::runtime_error {
+        return std::runtime_error(std::string(what) + halt_suffix);
+    };
+
     int height = m_chainstate->GetHeight();
     uint256 bestBlockHash;
     if (!m_blockchain->ReadBestBlock(bestBlockHash)) {
-        throw std::runtime_error("Failed to read best block");
+        // The error carries the halt state, so a halted node with an
+        // unreadable best block still tells the operator WHY over RPC.
+        throw fault("Failed to read best block");
     }
 
     // Calculate difficulty from best block's nBits
@@ -4054,7 +4765,30 @@ std::string CRPCServer::RPC_GetBlockchainInfo(const std::string& params) {
     // behavior is affected.
     const std::string off_reason = m_chainstate->OffCanonicalReason();
     oss << "\"on_canonical\":" << (off_reason.empty() ? "true" : "false") << ",";
-    oss << "\"off_canonical_reason\":\"" << off_reason << "\"";
+    // Escaped: same-shaped node-supplied string as
+    // activation_halt_reason below.
+    oss << "\"off_canonical_reason\":\"" << EscapeJSON(off_reason) << "\",";
+    // Activation-halt visibility (D-DIL-2026-09-18-1): the fail-stop reason
+    // is exposed here so an operator can read it; a halted node must be
+    // distinguishable from a healthy one. ONE snapshot: GetActivationHalt
+    // does a single acquire-load and returns the reason that was published
+    // before the latch, so the pair is always consistent. activation_halt_reason
+    // is "<cause> at height <N>", the same cause and height the CRITICAL log
+    // carried; "" when not halted. Cleared by RESTART only, like the latch.
+    // `halted` / `halt_reason` are the snapshot taken at the TOP of this
+    // handler (R2-1), before the storage reads that can throw.
+    oss << "\"activation_halted\":" << (halted ? "true" : "false") << ",";
+    oss << "\"activation_halt_reason\":\"" << EscapeJSON(halt_reason) << "\",";
+    // HOSTLOOP C4: the stall governor's report. One copy under the store's own leaf mutex: this read takes neither
+    // cs_main nor cs_headers. stalled is false and reason is "NONE" on a node whose tip is moving.
+    {
+        const SyncStallSnapshot stall = GlobalSyncStallStore().Read();
+        oss << "\"sync_stall\":{\"stalled\":" << (stall.stalled ? "true" : "false")
+            << ",\"since_height\":" << stall.since_height
+            << ",\"seconds\":" << stall.seconds
+            << ",\"reason\":\"" << EscapeJSON(stall.reason) << "\""
+            << ",\"detail\":\"" << EscapeJSON(stall.detail) << "\"}";
+    }
     oss << "}";
     return oss.str();
 }
@@ -4411,7 +5145,7 @@ std::string CRPCServer::RPC_GetBlockHash(const std::string& params) {
     // PHASE 4 FIX: Add exception handling for invalid height parameter
     int height = 0;
     try {
-        height = std::stoi(params.substr(num_start, num_end - num_start));
+        height = std::stoi(params.substr(num_start, num_end - num_start));  // amount-guard: not-an-amount: a block height, never a coin amount
         if (height < 0) {
             throw std::runtime_error("Invalid height parameter (must be non-negative)");
         }
@@ -4510,6 +5244,10 @@ std::string CRPCServer::RPC_GetTxOut(const std::string& params) {
 
     // Look up UTXO
     COutPoint outpoint(txid, n);
+    // Tier G11: a record-shaped outpoint is answered "null" before any lookup.
+    if (IsUndoRangeOutpoint(outpoint)) {
+        return "null";
+    }
     CUTXOEntry entry;
     if (!m_utxo_set->GetUTXO(outpoint, entry)) {
         return "null";  // UTXO doesn't exist or already spent
@@ -4659,7 +5397,9 @@ std::string CRPCServer::RPC_GetTopHolders(const std::string& params) {
     std::ostringstream oss;
     oss << "{\"holders\":" << balances.size() << ",\"utxos\":" << totalUTXOs;
     if (!prefix.empty()) {
-        oss << ",\"prefix\":\"" << prefix << "\"";
+        // `prefix` is the client's decoded parameter, echoed: escape it
+        // (RPC-ERROR-ENVELOPE-CONCATENATES-CLIENT-BYTES-RAW, result-path echo).
+        oss << ",\"prefix\":\"" << EscapeJSON(prefix) << "\"";
     }
     oss << ",\"top\":[";
 
@@ -4802,7 +5542,11 @@ std::string CRPCServer::RPC_EncryptWallet(const std::string& params) {
                "correct \"bip39passphrase\" to complete migration. (This is not corruption.)";
     }
 
-    return "\"" + oss.str() + "\"";
+    // The message is a JSON string and the deferred-passphrase NOTE quotes
+    // "bip39passphrase": written raw, those quotes ended the string early and
+    // the result was not JSON. Escape the whole message (a no-op for the plain
+    // success text).
+    return "\"" + EscapeJSON(oss.str()) + "\"";
 }
 
 std::string CRPCServer::RPC_WalletPassphrase(const std::string& params) {
@@ -4824,12 +5568,8 @@ std::string CRPCServer::RPC_WalletPassphrase(const std::string& params) {
         throw std::runtime_error("Passphrase too long (max " + std::to_string(MAX_PASSPHRASE_LENGTH) + " characters)");
     }
 
-    // CVE-2026-RPC-AUTH (H-A3): require a positive timeout. Previously `0`
-    // was accepted, which the wallet maps to `time_point::max()` (unlock
-    // until process restart). That combined lethally with any RPC-level
-    // auth weakness — an attacker who reaches the wallet RPC surface could
-    // unlock forever and then call sendtoaddress without re-prompt. Min is
-    // now 1 second; max remains 24 hours.
+    // Require a positive timeout: `0` would map to `time_point::max()`
+    // (unlock until process restart). Min is 1 second; max is 24 hours.
     int64_t timeout = RPCUtil::GetOptionalInt64(j, "timeout", 60, 1, 86400);
 
     // LP-7 (F1 round 3): OPTIONAL BIP39 passphrase (DISTINCT from the AES wallet
@@ -5670,22 +6410,29 @@ std::string CRPCServer::RPC_StartMining(const std::string& params) {
     // Sign with MIK (commits to prevHash, height, timestamp)
     // Note: We use current time for timestamp - mining may adjust this slightly
     uint32_t nTime = static_cast<uint32_t>(std::time(nullptr));
-    if (!m_wallet->SignWithMIK(hashPrevBlock, nHeight, nTime, mikData.signature)) {
-        throw std::runtime_error("Failed to sign with MIK");
-    }
 
-    // Create block template with MIK data
+    // Create block template with MIK data. When the template's coinbase id falls in the
+    // reserved range the builder returns no template with that error; sign again and build
+    // again, at most 3 extra times, on that error only.
     std::string templateError;
-    auto templateOpt = m_miner->CreateBlockTemplate(
-        *m_mempool,
-        *m_utxo_set,
-        hashPrevBlock,
-        nHeight,
-        nBits,
-        minerAddress,
-        mikData,
-        templateError
-    );
+    std::optional<CBlockTemplate> templateOpt;
+    for (int signTurn = 0; signTurn < 4; ++signTurn) {
+        templateError.clear();
+        if (!m_wallet->SignWithMIK(hashPrevBlock, nHeight, nTime, mikData.signature)) {
+            throw std::runtime_error("Failed to sign with MIK");
+        }
+        templateOpt = m_miner->CreateBlockTemplate(
+            *m_mempool,
+            *m_utxo_set,
+            hashPrevBlock,
+            nHeight,
+            nBits,
+            minerAddress,
+            mikData,
+            templateError
+        );
+        if (templateOpt.has_value() || templateError != "coinbase id is in the reserved range") break;
+    }
 
     if (!templateOpt.has_value()) {
         throw std::runtime_error("Failed to create block template: " + templateError);
@@ -5793,18 +6540,27 @@ std::string CRPCServer::RPC_SetMiningAddress(const std::string& params) {
     // Set the mining address override
     g_node_state.mining_address_override = address;
 
-    std::cout << "[RPC] Mining address set to: " << address << std::endl;
+    std::cout << "[RPC] Mining address set to: " << LogEscape(address) << std::endl;
 
-    std::ostringstream oss;
-    oss << "{\"address\":\"" << address << "\",\"success\":true}";
-    return oss.str();
+    return SetMiningAddressResult(address);
+}
+
+std::string CRPCServer::SetMiningAddressResult(const std::string& address) {
+    // Client bytes, escaped regardless of the SetString check in the handler
+    // (RPC-ERROR-ENVELOPE-CONCATENATES-CLIENT-BYTES-RAW, result path).
+    return "{\"address\":\"" + EscapeJSON(address) + "\",\"success\":true}";
 }
 
 std::string CRPCServer::RPC_GetMiningAddress(const std::string& params) {
+    return GetMiningAddressResult(g_node_state.mining_address_override);
+}
+
+std::string CRPCServer::GetMiningAddressResult(const std::string& address) {
     std::ostringstream oss;
     oss << "{";
-    oss << "\"address\":\"" << g_node_state.mining_address_override << "\",";
-    oss << "\"is_set\":" << (g_node_state.mining_address_override.empty() ? "false" : "true");
+    // Set by setminingaddress (client bytes) or --mining-address: escaped.
+    oss << "\"address\":\"" << EscapeJSON(address) << "\",";
+    oss << "\"is_set\":" << (address.empty() ? "false" : "true");
     oss << "}";
     return oss.str();
 }
@@ -6192,6 +6948,27 @@ std::string CRPCServer::RPC_GetNetworkInfo(const std::string& params) {
     return oss.str();
 }
 
+// RPC-server health. dropped_accepts is the number of connections
+// closed at accept() because the pending queue was at MAX_PENDING_RPC_CLIENTS;
+// a non-zero, rising value means the RPC port is being flooded (or the
+// worker pool is starved).
+std::string CRPCServer::RPC_GetRPCInfo(const std::string& params) {
+    (void)params;
+    size_t pending = 0;
+    {
+        std::lock_guard<std::mutex> lock(m_queueMutex);
+        pending = m_clientQueue.size();
+    }
+    std::ostringstream oss;
+    oss << "{"
+        << "\"worker_threads\":" << m_threadPoolSize << ","
+        << "\"pending_clients\":" << pending << ","
+        << "\"max_pending_clients\":" << MAX_PENDING_RPC_CLIENTS << ","
+        << "\"dropped_accepts\":" << m_droppedAccepts.load()
+        << "}";
+    return oss.str();
+}
+
 std::string CRPCServer::RPC_GetPeerInfo(const std::string& params) {
     // Return detailed information about connected peers
     // Following Bitcoin Core's getpeerinfo format for compatibility
@@ -6236,7 +7013,7 @@ std::string CRPCServer::RPC_GetPeerInfo(const std::string& params) {
         int64_t last_send = 0;
         int64_t last_recv = 0;
         if (g_node_context.connman) {
-            CNode* pnode = g_node_context.connman->GetNode(peer->id);
+            auto pnode = g_node_context.connman->GetNode(peer->id);
             if (pnode) {
                 is_inbound = pnode->fInbound;
                 bytes_sent = pnode->nSendBytes.load();
@@ -6288,7 +7065,7 @@ std::string CRPCServer::RPC_GetConnectionCount(const std::string& params) {
 // Phase 9 PR9.3: --usenewpeerman burn-in telemetry RPCs
 // ============================================================================
 //
-// Schemas locked in port_phase_9_implementation_plan.md v0.1.2 §PR9.3.
+// Schemas locked in the port's Phase 9 implementation plan v0.1.2, §PR9.3.
 // Read-only views of existing CHeadersManager + CBlockFetcher + CConnman
 // state — no new tracking infrastructure, no new locking surface.
 //
@@ -6395,6 +7172,7 @@ std::string CRPCServer::RPC_Help(const std::string& params) {
 
     // Transaction creation
     oss << "\"sendtoaddress - Send coins to an address\",";
+    oss << "\"consolidateutxos - Combine many small coins into one (max_inputs, at most " << MaxConsolidateInputs() << " per transaction)\",";
     oss << "\"signrawtransaction - Sign inputs for a raw transaction\",";
     oss << "\"sendrawtransaction - Broadcast a raw transaction to the network\",";
     oss << "\"testmempoolaccept - Run mempool admission checks against raw txs without broadcasting\",";
@@ -6431,6 +7209,7 @@ std::string CRPCServer::RPC_Help(const std::string& params) {
 
     // Network and general
     oss << "\"getnetworkinfo - Get network information\",";
+    oss << "\"getrpcinfo - RPC server health: worker threads, pending/queued clients, dropped accepts\",";
     oss << "\"getpeerinfo - Get detailed information about connected peers\",";
     oss << "\"getconnectioncount - Get number of connections to other nodes\",";
     oss << "\"addnode - Add or remove a peer connection\",";
@@ -6476,9 +7255,12 @@ std::string CRPCServer::RPC_Stop(const std::string& params) {
     }
 
     if (!confirmed) {
+        // Plain text: the error envelope escapes it. The quotes used to be
+        // hand-escaped JSON, which the envelope would now escape a second time
+        // (RPC-ERROR-ENVELOPE-CONCATENATES-CLIENT-BYTES-RAW).
         throw std::runtime_error(
             "Server shutdown requires explicit confirmation. "
-            "Call with {\\\"confirm\\\": true} to confirm shutdown. "
+            "Call with {\"confirm\": true} to confirm shutdown. "
             "This prevents accidental or unauthorized server termination."
         );
     }
@@ -6492,14 +7274,8 @@ std::string CRPCServer::RPC_Stop(const std::string& params) {
     // which is the flag both node binaries' main loops spin on and the only
     // thing that starts the shutdown sequence at the bottom of main().
     //
-    // The observed consequence, measured on the pre-fix binary against a node
-    // mid-IBD: `stop` returned {"result":"Dilithion server stopping"}, the RPC
-    // port went to connection-refused within a second, and the process then ran
-    // for 320+ seconds still downloading and connecting blocks, with zero
-    // "[Shutdown]" lines emitted. It was not slow -- it was never going to exit.
-    // Worse, because the RPC listener was already gone, `stop` had also removed
-    // the only remaining way to ask it to stop. The single escape was
-    // TerminateProcess/SIGKILL.
+    // Stopping only the RPC server leaves the main loop running, so `stop`
+    // must also clear g_node_state.running to begin the shutdown sequence.
     //
     // That matters beyond a stuck test: the deploy procedure for the seed nodes
     // is a rolling restart, one node at a time. Every such restart has been
@@ -6511,7 +7287,8 @@ std::string CRPCServer::RPC_Stop(const std::string& params) {
     // run flag and let main()'s own shutdown sequence run. Deliberately we do
     // NOT call Stop() here any more --
     //   * the shutdown sequence in main() calls rpc_server.Stop() itself, in the
-    //     right order (after CConnman, before DumpMempool), and
+    //     right order (before CConnman's threads and the CNode free -- an RPC
+    //     handler holds raw CNode* -- and before DumpMempool), and
     //   * calling it from here joined the RPC worker pool from a detached
     //     thread while a worker was still returning this very response.
     // Leaving the listener up for the ~1s until the main loop notices is both
@@ -6576,14 +7353,26 @@ std::string CRPCServer::RPC_GetBestBlockHash(const std::string& params) {
 // emitting rows). Consumers should treat -1 as "no progress yet" rather
 // than as a sync error.
 //
-// Race-safety: in the normal shutdown path, the RPC server stops
-// accepting new requests BEFORE `g_tx_index.reset()` runs (see node
-// shutdown sequence in dilithion-node.cpp / dilv-node.cpp), so
-// g_tx_index cannot be torn down concurrently with a live request. The
-// error-path catch handlers also call `g_tx_index.reset()`, but they
-// rely on the RPC server destructor running during stack unwind before
-// main() returns -- the same exposure already exists for the
-// connect/disconnect callback lambdas at dilithion-node.cpp:2945,2952.
+// Race-safety (v4.6.0 lane A, A2 -- re-measured; the previous note cited
+// callback lambdas in dilithion-node.cpp that moved into the index long ago).
+// RPC handlers read g_tx_index / g_coin_stats_index WITHOUT cs_main, so the
+// index release (ReleaseNodeIndexes: detach under cs_main, destroy outside
+// it) does NOT exclude them by locking -- that lock excludes the chain
+// callbacks. RPC readers are excluded by ORDERING, on every release path in
+// both mains:
+//   * normal shutdown: rpc_server.Stop() (joins the workers and the
+//     WebSocket thread) runs before ReleaseNodeIndexes();
+//   * early exits / exceptions: `rpc_server` is a try-scope local declared
+//     AFTER the NodeIndexTeardownGuard, so it is destroyed (Stop + joins)
+//     first; the catch handlers run after that scope has unwound; the
+//     startup refusals and dilv's early releases run before the server
+//     exists.
+// The Stop() re-entrancy residual that used to be named here is CLOSED
+// (v4.6.0 lane E, item E5): SignalHandler no longer calls rpc_server->Stop()
+// at all (both mains: it only clears the run flag), and CRPCServer::Stop() is
+// idempotent WITH WAIT -- a second caller
+// blocks on m_lifecycleMutex until the first caller's joins are done. So on
+// every path, the Stop() that precedes the release has joined every worker.
 // The atomic loads (IsSynced, LastIndexedHeight) are inherently
 // race-free.
 std::string CRPCServer::RPC_GetIndexInfo(const std::string& params) {
@@ -6592,12 +7381,37 @@ std::string CRPCServer::RPC_GetIndexInfo(const std::string& params) {
     std::ostringstream oss;
     oss << "{";
 
+    // tx-index-pnext-race fold r3 (port review R3-2): a startup wipe consumes
+    // the durable corruption marker, so the wipe itself must be visible here.
+    // Fold r4 (MEDIUM-3 r4): the reason goes through the shared EscapeJSON
+    // (it carries the marker's stored text) -- no local escaper.
+    // Panel pack 2 finding 4: `wiped_this_start` / `wipe_reason` mean exactly
+    // "this process"; `last_wipe_reason` / `last_wipe_time` (unix seconds, 0 =
+    // none recorded) are the DURABLE record of the most recent wipe, written
+    // in the wipe's own batch, so a rebuild interrupted by a crash or restart
+    // still shows on the next start. Kept until a later wipe supersedes it.
+    // Panel pack 1: `sync_stopped_reason` / `sync_stopped_time` (0 = none) are
+    // the DURABLE record of a sync that stopped short of the tip without
+    // declaring the index corrupt (a bail on inconsistent chain links, an
+    // unreadable block, a failed write, a thread that could not be spawned);
+    // cleared when a later sync reaches the tip.
+
     bool first = true;
     if (g_tx_index) {
         if (!first) oss << ",";
+        // tx-index-pnext-race fold r1 (port review D-4): `corrupted` for txindex
+        // too -- the BaseIndex port routes five new failure paths into its sticky
+        // flag, and S-2/Q-6 rest on the operator being able to see it.
         oss << "\"txindex\":{"
             << "\"synced\":" << (g_tx_index->IsSynced() ? "true" : "false") << ","
-            << "\"best_block_height\":" << g_tx_index->LastIndexedHeight()
+            << "\"best_block_height\":" << g_tx_index->LastIndexedHeight() << ","
+            << "\"corrupted\":" << (g_tx_index->IsCorrupted() ? "true" : "false") << ","
+            << "\"wiped_this_start\":" << (g_tx_index->WipedThisStart() ? "true" : "false") << ","
+            << "\"wipe_reason\":\"" << EscapeJSON(g_tx_index->StartupWipeReason()) << "\","
+            << "\"last_wipe_reason\":\"" << EscapeJSON(g_tx_index->LastWipeReason()) << "\","
+            << "\"last_wipe_time\":" << g_tx_index->LastWipeTime() << ","
+            << "\"sync_stopped_reason\":\"" << EscapeJSON(g_tx_index->SyncStopReason()) << "\","
+            << "\"sync_stopped_time\":" << g_tx_index->SyncStopTime()
             << "}";
         first = false;
     }
@@ -6616,7 +7430,13 @@ std::string CRPCServer::RPC_GetIndexInfo(const std::string& params) {
         oss << "\"coinstatsindex\":{"
             << "\"synced\":" << (g_coin_stats_index->IsSynced() ? "true" : "false") << ","
             << "\"best_block_height\":" << g_coin_stats_index->LastIndexedHeight() << ","
-            << "\"corrupted\":" << (g_coin_stats_index->IsCorrupted() ? "true" : "false")
+            << "\"corrupted\":" << (g_coin_stats_index->IsCorrupted() ? "true" : "false") << ","
+            << "\"wiped_this_start\":" << (g_coin_stats_index->WipedThisStart() ? "true" : "false") << ","
+            << "\"wipe_reason\":\"" << EscapeJSON(g_coin_stats_index->StartupWipeReason()) << "\","
+            << "\"last_wipe_reason\":\"" << EscapeJSON(g_coin_stats_index->LastWipeReason()) << "\","
+            << "\"last_wipe_time\":" << g_coin_stats_index->LastWipeTime() << ","
+            << "\"sync_stopped_reason\":\"" << EscapeJSON(g_coin_stats_index->SyncStopReason()) << "\","
+            << "\"sync_stopped_time\":" << g_coin_stats_index->SyncStopTime()
             << "}";
         first = false;
     }
@@ -6770,7 +7590,7 @@ std::string CRPCServer::RPC_TestMempoolAccept(const std::string& params) {
         if (!mfr.is_number() && !mfr.is_string()) {
             throw std::runtime_error("maxfeerate must be a number or string");
         }
-        if (mfr.is_number() && mfr.get<double>() < 0.0) {
+        if (mfr.is_number() && mfr.get<double>() < 0.0) { // amount-guard: not-an-amount: maxfeerate is a fee rate and is ignored; only its sign is checked
             throw std::runtime_error("maxfeerate must be non-negative");
         }
         // Otherwise: deliberately a no-op; documented in handler docstring.
@@ -6983,26 +7803,36 @@ std::string CRPCServer::RPC_GetRawTransaction(const std::string& params) {
         throw std::runtime_error("Blockchain not initialized");
     }
 
-    // Parse params - expecting {"txid":"...", "verbose":true} or {"txid":"...", "verbosity":1}
-    size_t txid_pos = params.find("\"txid\"");
-    if (txid_pos == std::string::npos) {
-        throw std::runtime_error("Missing txid parameter");
-    }
-
-    size_t colon = params.find(":", txid_pos);
-    size_t quote1 = params.find("\"", colon);
-    size_t quote2 = params.find("\"", quote1 + 1);
-    if (quote1 == std::string::npos || quote2 == std::string::npos) {
-        throw std::runtime_error("Invalid txid parameter format");
-    }
-
-    std::string txid_str = params.substr(quote1 + 1, quote2 - quote1 - 1);
+    // Parse params - {"txid":"...", "verbose":true}, {"txid":"...", "verbosity":1}
+    // or Core's positional [txid, verbose, blockhash].
+    const std::string txid_str = ParseTxidParam(params);
     uint256 txid;
     txid.SetHex(txid_str);
 
-    // Parse verbosity: accept "verbose":true/false or "verbosity":0/1
+    // Parse verbosity. Positional (array) form: slot 1 as Core reads it, a
+    // boolean or the integer 0/1; anything else is refused. Named form:
+    // "verbose":true/false or "verbosity":0/1, as before.
     bool verbose = false;
-    size_t verb_pos = params.find("\"verbose\"");
+    bool positionalForm = false;
+    {
+        nlohmann::json pj = nlohmann::json::parse(params);
+        if (pj.is_array()) {
+            positionalForm = true;
+            if (pj.size() > 1 && !pj[1].is_null()) {
+                const nlohmann::json& v1 = pj[1];
+                if (v1.is_boolean()) {
+                    verbose = v1.get<bool>();
+                } else if (v1.is_number_integer() &&
+                    (v1.get<int64_t>() == 0 || v1.get<int64_t>() == 1)) {
+                    verbose = (v1.get<int64_t>() == 1);
+                } else {
+                    throw std::runtime_error(
+                        "Invalid parameter: verbosity must be a boolean or 0/1");
+                }
+            }
+        }
+    }
+    size_t verb_pos = positionalForm ? std::string::npos : params.find("\"verbose\"");
     if (verb_pos != std::string::npos) {
         // Check for "verbose":true
         size_t verb_colon = params.find(":", verb_pos);
@@ -7011,7 +7841,7 @@ std::string CRPCServer::RPC_GetRawTransaction(const std::string& params) {
             verbose = true;
         }
     }
-    size_t verbosity_pos = params.find("\"verbosity\"");
+    size_t verbosity_pos = positionalForm ? std::string::npos : params.find("\"verbosity\"");
     if (verbosity_pos != std::string::npos) {
         size_t verb_colon = params.find(":", verbosity_pos);
         size_t num_start = verb_colon + 1;
@@ -7022,8 +7852,12 @@ std::string CRPCServer::RPC_GetRawTransaction(const std::string& params) {
     }
 
     // Helper lambda to build verbose JSON for a transaction
+    // in_active_chain (2026-09-18): emitted for every block-resident hit,
+    // immediately before "confirmations"; absent for a mempool hit (no block
+    // is known). See ResolveActiveChainMembership above RPC_GetTransaction.
     auto txToJSON = [&](const CTransactionRef& tx, const std::string& blockHash,
-                        int blockHeight, int confirmations) -> std::string {
+                        int blockHeight, int confirmations,
+                        bool inActiveChain) -> std::string {
         std::ostringstream oss;
         oss << "{";
         oss << "\"txid\":\"" << tx->GetHash().GetHex() << "\",";
@@ -7071,6 +7905,7 @@ std::string CRPCServer::RPC_GetRawTransaction(const std::string& params) {
         if (!blockHash.empty()) {
             oss << "\"blockhash\":\"" << blockHash << "\",";
             oss << "\"blockheight\":" << blockHeight << ",";
+            oss << "\"in_active_chain\":" << (inActiveChain ? "true" : "false") << ",";
             oss << "\"confirmations\":" << confirmations;
         } else {
             oss << "\"confirmations\":0";
@@ -7080,102 +7915,36 @@ std::string CRPCServer::RPC_GetRawTransaction(const std::string& params) {
         return oss.str();
     };
 
-    // 1. Check mempool first
-    auto mempoolEntry = m_mempool->GetTxIfExists(txid);
-    if (mempoolEntry.has_value()) {
-        CTransactionRef tx = mempoolEntry->GetSharedTx();
+    // Mempool -> healthy txindex -> the one block named by "blockhash".
+    // Never a chain walk: the old tip-to-genesis loop read every block body
+    // from disk while ExecuteRPC held the global handler mutex (RPCH PR-1, L353).
+    uint256 rawBlockHash;
+    const bool rawHasBlockHash = ParseOptionalBlockhashParam(params, rawBlockHash, 2);
+    TxLookupResult found;
+    std::string lookupErr;
+    if (!LookupTransaction(m_mempool, m_blockchain, m_chainstate, txid,
+                           rawHasBlockHash ? &rawBlockHash : nullptr, found, lookupErr)) {
+        // The wallet hint belongs on the definitive not-found answer only
+        // (index healthy and synced, or the named block lacks the tx); the
+        // no-index, still-indexing, unusable-index and unreadable-block
+        // errors are about the node's state, not about wallet transactions.
+        const bool definitiveMiss = (found.status == TxLookupStatus::MISS);
+        throw std::runtime_error(definitiveMiss
+            ? lookupErr + ". Use gettransaction for wallet transactions."
+            : lookupErr);
+    }
+    if (found.in_mempool) {
         if (!verbose) {
             // verbosity 0: return raw hex
-            return "\"" + HexStr(tx->Serialize()) + "\"";
+            return "\"" + HexStr(found.tx->Serialize()) + "\"";
         }
-        return txToJSON(tx, "", 0, 0);
+        return txToJSON(found.tx, "", 0, 0, /*inActiveChain=*/false);
     }
-
-    // 2. Search blockchain
-    CBlockIndex* pTip = m_chainstate->GetTip();
-    if (pTip == nullptr) {
-        throw std::runtime_error("Chain state not initialized");
+    if (!verbose) {
+        return "\"" + HexStr(found.tx->Serialize()) + "\"";
     }
-
-    // PR-5: txindex fast-path. When -txindex is enabled, look up the txid in
-    // the secondary index, read the indexed block, and return immediately on a
-    // verified hit. On any failure (paranoia guard, block read, deserialize),
-    // log a WARN, increment the mismatch counter, and fall through to the
-    // existing tip-walk so behavior is bounded by the legacy scan.
-    //
-    // PR-7G R2: m_corrupted check before FindTx — see the matching note in
-    // RPC_GetTransaction above.
-    if (g_tx_index && !g_tx_index->IsCorrupted()) {
-        uint256 indexedBlockHash;
-        uint32_t txPos = 0;
-        if (g_tx_index->FindTx(txid, indexedBlockHash, txPos)) {
-            CBlock block;
-            if (m_blockchain->ReadBlock(indexedBlockHash, block)) {
-                std::vector<CTransactionRef> txs;
-                std::string err;
-                CBlockValidator validator;
-                CBlockIndex* pIdx = m_chainstate->GetBlockIndex(indexedBlockHash);
-                if (pIdx != nullptr
-                    && validator.DeserializeBlockTransactions(block, txs, err)
-                    && txPos < txs.size()
-                    && txs[txPos]->GetHash() == txid) {
-                    // SEC-MD-1: bound confirmations to >=0. pIdx is a free-form
-                    // mapBlockIndex lookup, not a pprev walk from pTip — under
-                    // reorg the indexed block may sit at a height above the
-                    // post-reorg tip, which would produce a negative result.
-                    int conf = (pIdx->nHeight <= pTip->nHeight)
-                               ? (pTip->nHeight - pIdx->nHeight + 1)
-                               : 0;
-                    if (!verbose) {
-                        return "\"" + HexStr(txs[txPos]->Serialize()) + "\"";
-                    }
-                    return txToJSON(txs[txPos], indexedBlockHash.GetHex(),
-                                    pIdx->nHeight, conf);
-                }
-                // PR-7G L3: pIdx == nullptr is treated as a paranoia
-                // mismatch (see matching note in RPC_GetTransaction).
-                std::cerr << "[txindex] WARN paranoia mismatch txid=" << txid.GetHex().substr(0,16)
-                          << " indexed_block=" << indexedBlockHash.GetHex().substr(0,16)
-                          << " -- falling through to scan" << std::endl;
-                g_tx_index->IncrementMismatches();
-            }
-        }
-    }
-
-    CBlockIndex* pCurrent = pTip;
-    while (pCurrent != nullptr) {
-        CBlock block;
-        uint256 blockHash = pCurrent->GetBlockHash();
-
-        if (!m_blockchain->ReadBlock(blockHash, block)) {
-            pCurrent = pCurrent->pprev;
-            continue;
-        }
-
-        CBlockValidator validator;
-        std::vector<CTransactionRef> transactions;
-        std::string deserializeError;
-
-        if (!validator.DeserializeBlockTransactions(block, transactions, deserializeError)) {
-            pCurrent = pCurrent->pprev;
-            continue;
-        }
-
-        for (const auto& tx : transactions) {
-            if (tx->GetHash() == txid) {
-                int confirmations = (pTip->nHeight - pCurrent->nHeight) + 1;
-
-                if (!verbose) {
-                    return "\"" + HexStr(tx->Serialize()) + "\"";
-                }
-                return txToJSON(tx, blockHash.GetHex(), pCurrent->nHeight, confirmations);
-            }
-        }
-
-        pCurrent = pCurrent->pprev;
-    }
-
-    throw std::runtime_error("Transaction not found in mempool or blockchain");
+    return txToJSON(found.tx, found.block_hash.GetHex(), found.height,
+                    found.confirmations, found.in_active_chain);
 }
 
 std::string CRPCServer::RPC_DecodeRawTransaction(const std::string& params) {
@@ -7294,7 +8063,7 @@ std::string CRPCServer::RPC_AddNode(const std::string& params) {
         // Find node by IP address and disconnect
         auto nodes = g_node_context.connman->GetNodes();
         bool found = false;
-        for (CNode* node : nodes) {
+        for (const CNodeRef& node : nodes) {
             // Compare IP address
             std::string node_ip = node->addr.ToStringIP();
             if (node_ip == ip_str) {
@@ -7331,13 +8100,13 @@ std::string CRPCServer::RPC_AddNode(const std::string& params) {
     }
 
     // Connect to peer (manual=true for eviction protection)
-    CNode* pnode = g_node_context.connman->ConnectNode(addr, true);
+    auto pnode = g_node_context.connman->ConnectNode(addr, true);
 
     if (!pnode) {
         throw std::runtime_error("Failed to connect to node: " + node_str);
     }
 
-    std::cout << "[RPC] addnode: Connected to " << node_str << " (node_id=" << pnode->id << ", manual)" << std::endl;
+    std::cout << "[RPC] addnode: Connected to " << LogEscape(node_str) << " (node_id=" << pnode->id << ", manual)" << std::endl;
 
     return "null";  // Success
 }
@@ -7392,7 +8161,7 @@ std::string CRPCServer::RPC_DisconnectNode(const std::string& params) {
     // simultaneous connections (e.g. one inbound + one outbound); evict all.
     auto nodes = g_node_context.connman->GetNodes();
     int disconnected = 0;
-    for (CNode* node : nodes) {
+    for (const CNodeRef& node : nodes) {
         if (!node) continue;
         std::string node_ip = node->addr.ToStringIP();
         if (node_ip != ip_str) continue;
@@ -7402,11 +8171,16 @@ std::string CRPCServer::RPC_DisconnectNode(const std::string& params) {
     }
 
     std::cout << "[RPC] disconnectnode: " << disconnected
-              << " connection(s) disconnected for " << addr_str << std::endl;
+              << " connection(s) disconnected for " << LogEscape(addr_str) << std::endl;
 
     // Return a small JSON object so callers can confirm action took effect.
     std::ostringstream oss;
-    oss << "{\"address\":\"" << addr_str << "\",\"disconnected\":" << disconnected << "}";
+    // addr_str is the client's parameter, unvalidated on the bare-IP branch:
+    // escape it (RPC-ERROR-ENVELOPE-CONCATENATES-CLIENT-BYTES-RAW). It is the
+    // substring between two quotes of the re-serialized params, so it can end
+    // in a lone '\' (from an escaped '"'), so the escape keeps the closing
+    // quote of this member.
+    oss << "{\"address\":\"" << EscapeJSON(addr_str) << "\",\"disconnected\":" << disconnected << "}";
     return oss.str();
 }
 
@@ -7483,7 +8257,7 @@ std::string CRPCServer::RPC_SetBan(const std::string& params) {
         size_t bt_start = params.find_first_of("0123456789", bt_colon);
         if (bt_start != std::string::npos) {
             try {
-                bantime = std::stoll(params.substr(bt_start));
+                bantime = std::stoll(params.substr(bt_start)); // amount-guard: not-an-amount: ban duration in seconds
             } catch (...) {
                 // Use default
             }
@@ -7499,34 +8273,34 @@ std::string CRPCServer::RPC_SetBan(const std::string& params) {
         // Also disconnect any existing connections from this IP
         if (g_node_context.connman) {
             auto nodes = g_node_context.connman->GetNodes();
-            for (CNode* node : nodes) {
+            for (const CNodeRef& node : nodes) {
                 if (node->addr.ToStringIP() == ip_str) {
                     g_node_context.connman->DisconnectNode(node->id, "banned via RPC");
                 }
             }
         }
 
-        std::cout << "[RPC] setban: Banned " << ip_str << " for " << bantime << " seconds" << std::endl;
+        std::cout << "[RPC] setban: Banned " << LogEscape(ip_str) << " for " << bantime << " seconds" << std::endl;
         return "null";
 
     } else if (command == "remove") {
         // Unban the IP
-        std::cout << "[RPC] setban remove: attempting to unban IP '" << ip_str << "'" << std::endl;
+        std::cout << "[RPC] setban remove: attempting to unban IP '" << LogEscape(ip_str) << "'" << std::endl;
 
         // Debug: Check if IP is currently banned
         if (banman.IsBanned(ip_str)) {
-            std::cout << "[RPC] setban remove: IP " << ip_str << " is currently banned, calling Unban()" << std::endl;
+            std::cout << "[RPC] setban remove: IP " << LogEscape(ip_str) << " is currently banned, calling Unban()" << std::endl;
         } else {
-            std::cout << "[RPC] setban remove: IP " << ip_str << " is NOT currently banned!" << std::endl;
+            std::cout << "[RPC] setban remove: IP " << LogEscape(ip_str) << " is NOT currently banned!" << std::endl;
         }
 
         banman.Unban(ip_str);
 
         // Verify unban worked
         if (banman.IsBanned(ip_str)) {
-            std::cerr << "[RPC] setban remove: ERROR - IP " << ip_str << " is STILL banned after Unban()!" << std::endl;
+            std::cerr << "[RPC] setban remove: ERROR - IP " << LogEscape(ip_str) << " is STILL banned after Unban()!" << std::endl;
         } else {
-            std::cout << "[RPC] setban remove: Success - IP " << ip_str << " is now unbanned" << std::endl;
+            std::cout << "[RPC] setban remove: Success - IP " << LogEscape(ip_str) << " is now unbanned" << std::endl;
         }
 
         return "null";
@@ -7555,7 +8329,10 @@ std::string CRPCServer::RPC_ListBanned(const std::string& params) {
         first = false;
 
         oss << "{";
-        oss << "\"address\":\"" << entry.first << "\",";
+        // A manual ban's key is the string the setban client sent (it passed
+        // an IPv4/IPv6 check, which is not a reason to echo it raw), and the
+        // list is also reloaded from banlist storage: escape.
+        oss << "\"address\":\"" << EscapeJSON(entry.first) << "\",";
         oss << "\"banned_until\":" << entry.second.nBanUntil << ",";
         oss << "\"ban_created\":" << entry.second.nCreateTime << ",";
         oss << "\"ban_reason\":" << static_cast<int>(entry.second.banReason) << ",";
@@ -7609,13 +8386,31 @@ std::string CRPCServer::RPC_BanMIK(const std::string& params) {
         mikHex = params.substr(q1 + 1, q2 - q1 - 1);
     }
 
-    if (mikHex.length() != 40) {
-        throw std::runtime_error("MIK must be 40 hex characters, got " + std::to_string(mikHex.length()));
-    }
+    CanonicalizeMIKHexParam(mikHex);
 
     BanMIK(mikHex);
     std::cout << "[RPC] banmik: Banned MIK " << mikHex.substr(0, 12) << "..." << std::endl;
     return "null";
+}
+
+// A MIK identity parameter is exactly 40 HEX characters, stored lower-case.
+//
+// The check is hex, not just length, so every later listing and log line
+// carries only hex digits. Lower-case is the canonical form because the
+// ban is looked up with the block's MIK formatted "%02x" (block_processing.cpp,
+// ProcessNewBlock): an upper-case ban was accepted, listed, and never matched a
+// block. Throws on anything else; the message names the length and whether the
+// characters were the problem, never the bytes themselves.
+void CRPCServer::CanonicalizeMIKHexParam(std::string& mikHex) {
+    if (mikHex.length() != 40) {
+        throw std::runtime_error("MIK must be 40 hex characters, got " + std::to_string(mikHex.length()));
+    }
+    if (!IsHex(mikHex)) {
+        throw std::runtime_error("MIK must be 40 hex characters (0-9, a-f)");
+    }
+    for (char& c : mikHex) {
+        if (c >= 'A' && c <= 'F') c = static_cast<char>(c - 'A' + 'a');
+    }
 }
 
 std::string CRPCServer::RPC_UnbanMIK(const std::string& params) {
@@ -7635,6 +8430,9 @@ std::string CRPCServer::RPC_UnbanMIK(const std::string& params) {
         mikHex = params.substr(q1 + 1, q2 - q1 - 1);
     }
 
+    // Same form banmik stores, so an upper-case unban removes the ban.
+    CanonicalizeMIKHexParam(mikHex);
+
     UnbanMIK(mikHex);
     std::cout << "[RPC] unbanmik: Unbanned MIK " << mikHex.substr(0, 12) << "..." << std::endl;
     return "null";
@@ -7647,7 +8445,10 @@ std::string CRPCServer::RPC_ListBannedMIKs(const std::string& params) {
     oss << "[";
     for (size_t i = 0; i < banned.size(); i++) {
         if (i > 0) oss << ",";
-        oss << "\"" << banned[i] << "\"";
+        // banmik stores whatever 40 characters it was given (length is the
+        // only check), so an entry is client bytes: escape it
+        // (RPC-ERROR-ENVELOPE-CONCATENATES-CLIENT-BYTES-RAW).
+        oss << "\"" << EscapeJSON(banned[i]) << "\"";
     }
     oss << "]";
     return oss.str();
@@ -7819,41 +8620,441 @@ bool CRPCServer::InitializeSSL(const std::string& cert_file,
     return true;
 }
 
-bool CRPCServer::InitializeWebSocket(uint16_t port) {
+// ============================================================================
+// WebSocket transport (rpcwebsocketport).
+//
+// This transport runs the HTTP path's gates (authentication, permission check,
+// rate limit and Origin check). It binds 127.0.0.1, but a browser lets any
+// page open a WebSocket to a loopback port, so the gates are required:
+//
+//   at the opening handshake, before the upgrade (CheckWebSocketHandshake):
+//     lockout and per-IP rate limit  -- the HTTP path's first two checks;
+//     Host allowlist                  -- anti-DNS-rebinding, as HTTP;
+//     Origin allowlist                -- WebSocket-specific, see below;
+//     credentials                     -- CheckCredentials, the SAME function
+//                                        the HTTP path calls;
+//   per message (HandleWebSocketRPCMessage):
+//     session-token re-validation     -- a token expires; HTTP re-checks it on
+//                                        every request, so this does too;
+//     per-IP rate limit, parse, per-method rate limit, per-method permission
+//                                     -- the HTTP single-request order.
+//
+// Why an Origin check when HTTP has none: the HTTP path's CSRF defence is the
+// X-Dilithion-RPC header, which a browser cannot add to a cross-origin request
+// without a preflight (and preflights are refused). A browser's WebSocket API
+// cannot set custom headers at all, so that defence has no WebSocket analogue;
+// the Origin header, which the browser sets and page script cannot change, is
+// the one it has, and loopback is exempt from the auth lockout (C-13), so the
+// Origin check is the gate that applies here.
+//
+// Deliberately NOT sent: a WWW-Authenticate challenge on a 401. A challenge
+// makes a browser prompt for credentials and cache them for this port, and a
+// cached credential is attached to later handshakes from any page -- exactly
+// the ambient authority the Origin check exists to deny.
+// ============================================================================
+
+bool CRPCServer::NormalizeWebSocketOrigin(const std::string& in, std::string& out) {
+    // Trim blanks, lower-case (a browser serializes scheme and host lower-case).
+    size_t b = 0, e = in.size();
+    while (b < e && (in[b] == ' ' || in[b] == '\t')) ++b;
+    while (e > b && (in[e - 1] == ' ' || in[e - 1] == '\t')) --e;
+    std::string s = in.substr(b, e - b);
+    for (char& c : s) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    if (!s.empty() && s.back() == '/') s.pop_back();  // "https://x/" -> "https://x"
+    const size_t sep = s.find("://");
+    if (sep == std::string::npos || sep == 0 || sep + 3 >= s.size()) return false;
+    for (size_t i = 0; i < sep; ++i) {
+        const char c = s[i];
+        const bool ok = (c >= 'a' && c <= 'z') || (i > 0 && ((c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.'));
+        if (!ok) return false;
+    }
+    for (size_t i = sep + 3; i < s.size(); ++i) {
+        const unsigned char c = static_cast<unsigned char>(s[i]);
+        // An origin is scheme://host[:port] -- no path, query, fragment,
+        // userinfo, whitespace or control bytes.
+        if (c <= 0x20 || c == 0x7F || c == '/' || c == '?' || c == '#' || c == '@' || c == '\\') return false;
+    }
+    out = s;
+    return true;
+}
+
+bool CRPCServer::CheckWebSocketHandshake(const std::string& rawRequest,
+                                         const CWebSocketServer::HandshakeRequest& request,
+                                         const std::string& clientIP,
+                                         CWebSocketServer::ClientSession& session,
+                                         std::string& reject) {
+    auto refuse = [&reject](int status, const char* reason, const std::string& message) {
+        const std::string body = "{\"error\":\"" + CRPCServer::EscapeJSON(message) + "\",\"code\":-32600}";
+        std::ostringstream oss;
+        oss << "HTTP/1.1 " << status << " " << reason << "\r\n"
+            << "Content-Type: application/json\r\n"
+            << "Content-Length: " << body.size() << "\r\n"
+            << "Connection: close\r\n"
+            << "X-Content-Type-Options: nosniff\r\n"
+            << "\r\n"
+            << body;
+        reject = oss.str();
+        return false;
+    };
+
+    // 1-2. Lockout and per-IP rate limit, as HandleClient does first.
+    if (m_rateLimiter.IsLockedOut(clientIP)) {
+        return refuse(429, "Too Many Requests", "Too many failed authentication attempts. Try again later.");
+    }
+    if (!m_rateLimiter.AllowRequest(clientIP)) {
+        return refuse(429, "Too Many Requests", "Rate limit exceeded. Please slow down your requests.");
+    }
+
+    // 3. Host allowlist (anti-DNS-rebinding), fail-closed if not configured.
+    if (!m_wsHostValidatorReady || !m_wsHostValidator.IsRequestHostAllowed(rawRequest)) {
+        if (m_logger) {
+            m_logger->LogSecurityEvent("WS_HOST_REJECTED", clientIP, "",
+                m_wsHostValidatorReady ? "WebSocket Host header not in allowlist (possible DNS rebinding)"
+                                       : "WebSocket Host validator not ready (fail-closed reject)");
+        }
+        return refuse(403, "Forbidden", "Forbidden: Host header not allowed (DNS-rebinding protection).");
+    }
+
+    // 4. Origin. A browser always sends Origin on a WebSocket handshake (the
+    //    pre-RFC drafts sent Sec-WebSocket-Origin); page script cannot change
+    //    it. Present => it must be on the allowlist, and there must be exactly
+    //    one of each header sent. Absent => not a browser page; the client
+    //    still has to authenticate below.
+    const std::vector<std::string> origins = request.Values("origin");
+    const std::vector<std::string> legacyOrigins = request.Values("sec-websocket-origin");
+    if (origins.size() > 1 || legacyOrigins.size() > 1) {
+        if (m_logger) {
+            m_logger->LogSecurityEvent("WS_ORIGIN_REJECTED", clientIP, "", "Repeated Origin header");
+        }
+        return refuse(403, "Forbidden", "Forbidden: repeated Origin header.");
+    }
+    for (const std::vector<std::string>* list : {&origins, &legacyOrigins}) {
+        for (const std::string& o : *list) {
+            std::string normalized;
+            if (!NormalizeWebSocketOrigin(o, normalized) ||
+                m_websocketOrigins.find(normalized) == m_websocketOrigins.end()) {
+                if (m_logger) {
+                    m_logger->LogSecurityEvent("WS_ORIGIN_REJECTED", clientIP, "",
+                        "WebSocket Origin not allowed: " + o);
+                }
+                std::cout << "[RPC-WEBSOCKET] Refused handshake from " << clientIP
+                          << ": Origin not allowed (" << LogEscape(o) << ")" << std::endl;
+                return refuse(403, "Forbidden",
+                              "Forbidden: this Origin may not open the WebSocket RPC transport "
+                              "(see rpcwebsocketorigin).");
+            }
+        }
+    }
+
+    // 5. Credentials: the one shared check. Fail closed if auth or the
+    //    permission store is not set up (Start() refuses to run without them,
+    //    so this is defence in depth).
+    if (!RPCAuth::IsAuthConfigured() || !m_permissions) {
+        return refuse(503, "Service Unavailable", "RPC authentication is not configured.");
+    }
+    const std::vector<std::string> auths = request.Values("authorization");
+    if (auths.size() != 1) {
+        return refuse(401, "Unauthorized",
+                      "Unauthorized - send exactly one Authorization: Basic header on the handshake");
+    }
+    std::string username;
+    uint32_t permissions = 0;
+    std::string token;
+    const CredentialCheck cred = CheckCredentials(auths[0], clientIP, username, permissions, &token);
+    if (cred == CredentialCheck::STORE_DIVERGENCE || cred == CredentialCheck::NOT_INITIALIZED) {
+        reject = BuildCredentialServerError(cred);
+        return false;
+    }
+    if (cred != CredentialCheck::OK) {
+        return refuse(401, "Unauthorized", "Unauthorized - Invalid or missing credentials");
+    }
+
+    session.username = username;
+    session.permissions = permissions;
+    session.session_token = token;
+    return true;
+}
+
+std::string CRPCServer::HandleWebSocketRPCMessage(const CWebSocketServer::ClientSession& session,
+                                                  const std::string& message, bool& closeAfter) {
+    closeAfter = false;
+    const std::string& clientIP = session.client_ip;
+
+    // A session-token credential expires; HTTP re-checks it on every request,
+    // so a long-lived connection re-checks it on every message. An expired
+    // token ends the connection: the client reconnects with a fresh credential.
+    if (!session.session_token.empty() &&
+        !(m_sessionTokens && m_sessionTokens->Validate(session.session_token,
+                                                       static_cast<int64_t>(time(nullptr))))) {
+        closeAfter = true;
+        return SerializeResponse(RPCResponse::ErrorStructured(-32000,
+            "Session token expired; reconnect with a current credential", "",
+            "RPC-AUTH-EXPIRED", {"Reload the wallet page, or authenticate with rpcuser/rpcpassword"}));
+    }
+
+    // Per-IP rate limit: one request, as each HTTP request is.
+    if (!m_rateLimiter.AllowRequest(clientIP)) {
+        return SerializeResponse(RPCResponse::ErrorStructured(-32000,
+            "Rate limit exceeded. Please slow down your requests.", "", "RPC-RATE-LIMIT",
+            {"Wait before retrying", "Reduce request frequency"}));
+    }
+
+    // Parse. A request the parser rejects is answered with a -32700 envelope
+    // whose message is the parser's reason -- which can quote client bytes;
+    // RPCResponse::Error escapes it (RPC-ERROR-ENVELOPE-CONCATENATES-CLIENT-BYTES-RAW).
+    RPCRequest rpcReq;
+    try {
+        rpcReq = ParseRPCRequest(message);
+    } catch (const std::exception& e) {
+        return SerializeResponse(RPCResponse::Error(-32700, e.what(), ""));
+    }
+
+    // Per-method rate limit (FIX-013), before the permission check, as HTTP.
+    // As HTTP single: a name with no handler never reaches the limiter, and is
+    // answered by the permission check and ExecuteRPC below as before.
+    // From the frozen set, without m_handlersMutex (see HandleClient).
+    //
+    // Known trade: an UNKNOWN name skips the per-method limiter on purpose (it
+    // would allocate a bucket per attacker-chosen string), so a long-lived
+    // authenticated WebSocket connection can send unknown-method messages
+    // without a per-method bucket. They are still bounded: every message above
+    // passed the per-IP AllowRequest() limiter, is answered with one small
+    // method-not-found reply, allocates no limiter state, and the connection
+    // itself needed credentials. No separate per-connection cap is added.
+    if (IsKnownMethod(rpcReq.method) && !m_rateLimiter.AllowMethodRequest(clientIP, rpcReq.method)) {
+        return SerializeResponse(RPCResponse::ErrorStructured(-32000,
+            std::string("Rate limit exceeded for method '") + rpcReq.method +
+                "'. Please slow down your requests.",
+            rpcReq.id, "RPC-RATE-LIMIT", {"Wait 60 seconds before retrying", "Reduce request frequency"}));
+    }
+
+    // Per-method permission (FIX-014), against the user's CURRENT role in the
+    // live permission store, not the role the handshake saw: a role change or
+    // a removed user applies to the next message on an open connection. (HTTP
+    // re-authenticates every request, but may take the role from its 60 s
+    // credential cache; this path reads the store itself, so it is never
+    // staler than HTTP.) Fail closed without a store.
+    //
+    // NOT re-checked per message: the PASSWORD. A password rotation does not
+    // end a connection that authenticated before it; the connection keeps its
+    // user until it closes (the startup line says so). A session TOKEN, which
+    // expires, is re-validated above.
+    if (!m_permissions || !m_permissions->CheckMethodPermission(session.username, rpcReq.method)) {
+        std::cout << "[RPC-AUTHORIZATION-DENIED] " << clientIP << " user '" << LogEscape(session.username)
+                  << "' (role at handshake: " << CRPCPermissions::GetRoleName(session.permissions)
+                  << ") attempted to call " << LogEscape(rpcReq.method) << " over WebSocket - DENIED"
+                  << std::endl;
+        if (m_logger) {
+            m_logger->LogSecurityEvent("PERMISSION_DENIED", clientIP, session.username,
+                "Attempted to call " + rpcReq.method + " over WebSocket without required permissions");
+        }
+        return SerializeResponse(RPCResponse::ErrorStructured(-32000,
+            std::string("Insufficient permissions for method '") + rpcReq.method + "'",
+            rpcReq.id, "RPC-PERMISSION-DENIED",
+            {"Contact administrator to grant required permissions",
+             "Verify you are using the correct user account"}));
+    }
+
+    // The caller's address travels with the request (RPCRequest::peerAddr):
+    // the session's, which is the socket's (CWebSocketServer sets it).
+    rpcReq.peerAddr = clientIP;
+
+    try {
+        RPCResponse rpcResp = ExecuteRPC(rpcReq);
+        if (m_logger && m_logger->IsEnabled()) {
+            CRPCLogger::RequestLog log;
+            log.client_ip = clientIP;
+            log.username = session.username;
+            log.method = rpcReq.method;
+            if (!rpcReq.params.empty()) {
+                uint8_t hash_bytes[32];
+                SHA3_256(reinterpret_cast<const uint8_t*>(rpcReq.params.data()), rpcReq.params.size(), hash_bytes);
+                std::ostringstream hoss;
+                hoss << std::hex << std::setfill('0');
+                for (int j = 0; j < 8; ++j) hoss << std::setw(2) << static_cast<int>(hash_bytes[j]);
+                log.params_hash = hoss.str();
+            }
+            log.success = rpcResp.error.empty();
+            log.duration_ms = 0;
+            if (!log.success) log.error_message = rpcResp.error.substr(0, 200);
+            m_logger->LogRequest(log);
+        }
+        return SerializeResponse(rpcResp);
+    } catch (const std::exception& e) {
+        return SerializeResponse(RPCResponse::Error(-32700, e.what(), ""));
+    }
+}
+
+void CRPCServer::StartWebSocketListener() {
+    if (!m_websocket_server || m_websocket_server->IsRunning()) return;
+    // The WebSocket port's Host allowlist: the RPC allowlist's hosts on this
+    // port. Configured HERE, before the listener thread exists, so that thread
+    // never reads it half-built.
+    m_wsHostValidator.Configure(m_websocketPort, m_rpcAllowHosts);
+    m_wsHostValidatorReady = true;
+    if (!m_websocket_server->Start()) {
+        std::cerr << "[RPC-WEBSOCKET] ERROR: Failed to start WebSocket server on port "
+                  << m_websocketPort << "; continuing without WebSocket" << std::endl;
+        m_websocket_server.reset();
+        return;
+    }
+    // What this line claims is what applies to the clients that can actually
+    // connect. The listener binds 127.0.0.1 only, and loopback is exempt from
+    // the rate limiter and from the auth lockout (C-13, as on HTTP), so
+    // neither is claimed. Permissions are the user's current ones on every
+    // message; the password is checked once, at the handshake.
+    std::cout << "[RPC-WEBSOCKET] WebSocket server started on 127.0.0.1:" << m_websocketPort
+              << " (Basic auth at the handshake, Host + Origin allowlists, per-message permissions;"
+              << " loopback clients are exempt from rate limits and lockout, as on HTTP;"
+              << " a password change does not end an open connection)" << std::endl;
+}
+
+bool CRPCServer::InitializeWebSocket(uint16_t port, const std::vector<std::string>& allowedOrigins) {
     if (port == 0) {
         // WebSocket disabled
         return true;
     }
-    
-    m_websocket_server = std::make_unique<CWebSocketServer>(port);
-    
-    // Set message callback to handle WebSocket RPC requests
-    m_websocket_server->SetMessageCallback([this](int connection_id, const std::string& message, bool is_text) {
-        // Handle WebSocket RPC request
-        // Parse JSON-RPC request and execute
-        try {
-            RPCRequest rpcReq = ParseRPCRequest(message);
-            RPCResponse rpcResp = ExecuteRPC(rpcReq);
-            
-            // Send response back via WebSocket
-            std::string response_json = SerializeResponse(rpcResp);
-            m_websocket_server->SendToClient(connection_id, response_json, true);
-        } catch (const std::exception& e) {
-            // Send error response
-            RPCResponse errorResp = RPCResponse::Error(-32700, e.what(), "");
-            std::string error_json = SerializeResponse(errorResp);
-            m_websocket_server->SendToClient(connection_id, error_json, true);
-        }
-    });
-    
-    if (!m_websocket_server->Start()) {
-        std::cerr << "[RPC-WEBSOCKET] ERROR: Failed to start WebSocket server" << std::endl;
-        m_websocket_server.reset();
-        return false;
+    // Held across the whole setup, the m_running check and the listener start
+    // (R2-1): Start() and Stop() hold this mutex for their whole bodies, so the
+    // listener can never start after a Stop() has begun. StartWebSocketListener()
+    // and everything it calls take no lifecycle lock (checked), so no deadlock.
+    std::lock_guard<std::mutex> lifecycle(m_lifecycleMutex);
+    if (m_websocket_server) {
+        return false;  // already initialized
     }
-    
-    std::cout << "[RPC-WEBSOCKET] WebSocket server started on port " << port << std::endl;
+    m_websocketPort = port;
+
+    // This listener's own loopback origins. No browser page can carry one:
+    // the listener answers every request with a handshake response and never
+    // serves a page. Some non-browser WebSocket clients send exactly this
+    // Origin by default, and they still authenticate below.
+    m_websocketOrigins.clear();
+    for (const char* scheme : {"http", "https"}) {
+        for (const char* host : {"127.0.0.1", "localhost", "[::1]"}) {
+            m_websocketOrigins.insert(std::string(scheme) + "://" + host + ":" + std::to_string(port));
+        }
+    }
+    for (const std::string& o : allowedOrigins) {
+        std::string normalized;
+        if (NormalizeWebSocketOrigin(o, normalized)) {
+            m_websocketOrigins.insert(normalized);
+            std::cout << "[RPC-WEBSOCKET] Allowed Origin: " << normalized << std::endl;
+        } else {
+            std::cerr << "[RPC-WEBSOCKET] WARNING: ignoring rpcwebsocketorigin='" << LogEscape(o)
+                      << "': not a scheme://host[:port] origin (\"null\" and \"*\" are never allowed)"
+                      << std::endl;
+        }
+    }
+
+    m_websocket_server = std::make_unique<CWebSocketServer>(port);
+    m_websocket_server->SetHandshakeCallback(
+        [this](const std::string& raw, const CWebSocketServer::HandshakeRequest& request,
+               const std::string& clientIP, CWebSocketServer::ClientSession& session,
+               std::string& reject) {
+            return CheckWebSocketHandshake(raw, request, clientIP, session, reject);
+        });
+    // The envelope is built by HandleWebSocketRPCMessage so a test can drive
+    // the exact bytes this path sends (HandleWebSocketRPCMessageForTest).
+    m_websocket_server->SetMessageCallback(
+        [this](int connection_id, const CWebSocketServer::ClientSession& session,
+               const std::string& message, bool is_text) {
+            (void)is_text;
+            bool close_after = false;
+            try {
+                m_websocket_server->SendToClient(
+                    connection_id, HandleWebSocketRPCMessage(session, message, close_after), true);
+            } catch (const std::exception& e) {
+                // Same fallback the inline handler had if sending itself threw.
+                m_websocket_server->SendToClient(
+                    connection_id, SerializeResponse(RPCResponse::Error(-32700, e.what(), "")), true);
+            }
+            if (close_after) {
+                m_websocket_server->CloseConnection(connection_id);
+            }
+        });
+
+    // Started by Start(), after the RPC Host allowlist exists -- or now, if the
+    // server is already running.
+    if (m_running) {
+        StartWebSocketListener();
+        return m_websocket_server != nullptr;
+    }
     return true;
+}
+
+rpc::TokenPageGate rpc::CheckTokenPageGate(bool publicAPI,
+                                           const std::string& peerIP,
+                                           bool hostValidatorReady,
+                                           const HostValidator& hostValidator,
+                                           const std::string& request) {
+    if (publicAPI) return TokenPageGate::PublicApiDisabled;
+    if (!HostValidator::IsLoopbackIP(peerIP)) return TokenPageGate::NonLoopbackPeer;
+    if (!hostValidatorReady || !hostValidator.IsRequestLoopbackHost(request)) {
+        return TokenPageGate::NonLoopbackHost;
+    }
+    return TokenPageGate::Allowed;
+}
+
+// The ONE place a page session token is created. "" if none can be.
+std::string CRPCServer::MintPageToken() {
+    if (!m_sessionTokens) return "";
+    extern bool GetStrongRandBytes(uint8_t* buf, size_t len);
+    std::vector<uint8_t> tok_bytes(32);
+    if (!GetStrongRandBytes(tok_bytes.data(), tok_bytes.size())) return "";
+    return m_sessionTokens->Mint(tok_bytes, static_cast<int64_t>(time(nullptr)));
+}
+
+std::string CRPCServer::TokenPageRefusal(rpc::TokenPageGate gate, const std::string& clientIP,
+                                         const std::string& ui, const std::string& use,
+                                         const std::string& event, const std::string& label) {
+    std::string logText;
+    std::string message;
+    switch (gate) {
+        case rpc::TokenPageGate::PublicApiDisabled:
+            logText = label + " UI disabled on a --public-api node (token-minting page "
+                      "not served on a network-bound bind)";
+            message = "Forbidden: the " + ui + " is disabled on a public-API node. "
+                      "SSH-tunnel to a loopback RPC to use the " + use + ".";
+            break;
+        case rpc::TokenPageGate::NonLoopbackPeer:
+            logText = label + " HTML (token-minting) requested from a NON-LOOPBACK socket "
+                      "peer; served to loopback peers only (Host header is not trusted "
+                      "for this decision)";
+            message = "Forbidden: the " + ui + " is served to loopback connections "
+                      "only. Use an SSH tunnel for remote access.";
+            break;
+        case rpc::TokenPageGate::Allowed:
+            // Not a refusal; the callers never ask. Fall through to the generic text.
+        case rpc::TokenPageGate::NonLoopbackHost:
+        default:
+            logText = label + " HTML (token-minting) requested with non-loopback Host; "
+                      "served loopback-only regardless of --rpcallowhost";
+            message = "Forbidden: the " + ui + " is served on loopback only "
+                      "(127.0.0.1/localhost). Use an SSH tunnel for remote access.";
+            break;
+    }
+    if (m_logger) {
+        m_logger->LogSecurityEvent(event, clientIP, "", logText);
+    }
+    // The arguments are string literals at every call site today; escape anyway
+    // so a future caller cannot break the JSON envelope.
+    const std::string body = "{\"error\":\"" + EscapeJSON(message) + "\",\"code\":-32600}";
+    std::ostringstream oss;
+    oss << "HTTP/1.1 403 Forbidden\r\n"
+        << "Content-Type: application/json\r\n"
+        << "Content-Length: " << body.size() << "\r\n"
+        << "Connection: close\r\n"
+        << "X-Content-Type-Options: nosniff\r\n"
+        << "X-Frame-Options: DENY\r\n"
+        << "\r\n"
+        << body;
+    return oss.str();
+}
+
+std::string CRPCServer::MintSessionTokenForTest() {
+    return MintPageToken();
 }
 
 // ============================================================================
@@ -7889,7 +9090,7 @@ std::string CRPCServer::RPC_CheckBlockDB(const std::string& params) {
                 if (std::isdigit(c)) num_str += c;
                 else if (!num_str.empty()) break;
             }
-            if (!num_str.empty()) start_height = std::stoi(num_str);
+            if (!num_str.empty()) start_height = std::stoi(num_str);  // amount-guard: not-an-amount: a block height range start, never a coin amount
         }
     }
 
@@ -7904,7 +9105,7 @@ std::string CRPCServer::RPC_CheckBlockDB(const std::string& params) {
                 if (std::isdigit(c)) num_str += c;
                 else if (!num_str.empty()) break;
             }
-            if (!num_str.empty()) end_height = std::stoi(num_str);
+            if (!num_str.empty()) end_height = std::stoi(num_str);  // amount-guard: not-an-amount: a block height range end, never a coin amount
         }
     }
 
@@ -7954,6 +9155,20 @@ std::string CRPCServer::RPC_CheckBlockDB(const std::string& params) {
  *
  * Usage: repairblocks {}
  * Optional: repairblocks {"dry_run": true} to just report without fixing
+ *
+ * Amendment L1-D (the stored-bytes protocol, block_processing.cpp): the
+ * canonical key is written ONLY through StoreCommittingBlockBytes, under
+ * cs_main and then the block-bytes lock, like REPAIR. A body that does not
+ * commit to its header is refused (it is never stored under the hash its
+ * header names), and the bytes under a CONNECTED index are never changed (the
+ * connected-key exclusion: whether the connected state was built from them
+ * cannot be told here), even when nothing is stored under the key. Nor does it
+ * change the bytes under a STAMPED index: a stamp may be cleared only by an
+ * arrival that every arrival check accepted (ProcessNewBlock's REPAIR), and
+ * this handler runs none of them. Bytes already stored under the canonical key
+ * that are a committing body are left alone. A dry run reports the commitment
+ * refusals; the connected and stamped refusals are decided under the locks, by
+ * a real run only.
  */
 std::string CRPCServer::RPC_RepairBlocks(const std::string& params) {
     if (!m_blockchain) {
@@ -7979,6 +9194,10 @@ std::string CRPCServer::RPC_RepairBlocks(const std::string& params) {
 
     int repaired = 0;
     int already_correct = 0;
+    int already_present = 0;          // a committing body is already stored under the canonical key
+    int refused_connected = 0;        // the canonical key's index is connected: never overwritten
+    int refused_not_committing = 0;   // the body does not commit to its header: never stored
+    int refused_stamped = 0;          // the canonical key's index is stamped: left to the arrival path
     int errors = 0;
     std::vector<std::pair<int, std::string>> repairs;  // height, old_hash
 
@@ -8013,18 +9232,55 @@ std::string CRPCServer::RPC_RepairBlocks(const std::string& params) {
                   << std::endl;
 
         if (!dry_run) {
-            // Write block under canonical hash
-            if (m_blockchain->WriteBlock(canonical_hash, block)) {
-                repaired++;
-                repairs.push_back({height, stored_hash.GetHex().substr(0, 16)});
-                std::cout << "[REPAIR] SUCCESS: Re-stored block at height " << height
-                          << " under canonical hash" << std::endl;
-            } else {
-                errors++;
-                std::cout << "[REPAIR] ERROR: Failed to write block at height " << height << std::endl;
+            // Store under the canonical hash through the stored-bytes protocol.
+            const StoredBytesAction act =
+                StoreCommittingBlockBytes(*m_blockchain, canonical_hash, block,
+                                          /*storeIfAbsent=*/true, StoredBytesCaller::MAINTENANCE);
+            switch (act) {
+                case StoredBytesAction::WRITTEN:
+                case StoredBytesAction::REPLACED:
+                case StoredBytesAction::STAMP_CLEAR_OWED:  // the bytes are stored; the stamp clear is retried
+                    repaired++;
+                    repairs.push_back({height, stored_hash.GetHex().substr(0, 16)});
+                    std::cout << "[REPAIR] SUCCESS: Re-stored block at height " << height
+                              << " under canonical hash (" << StoredBytesActionToString(act) << ")" << std::endl;
+                    break;
+                case StoredBytesAction::UNCHANGED:
+                    already_present++;
+                    break;
+                case StoredBytesAction::REFUSED_CONNECTED:
+                    refused_connected++;
+                    std::cout << "[REPAIR] REFUSED: the index under the canonical hash is connected;"
+                              << " its stored bytes are not changed" << std::endl;
+                    break;
+                case StoredBytesAction::REFUSED_STAMPED:
+                    refused_stamped++;
+                    std::cout << "[REPAIR] REFUSED: the index under the canonical hash is stamped;"
+                              << " its bytes are left to the arrival path" << std::endl;
+                    break;
+                case StoredBytesAction::REFUSED_NOT_THIS_HASH:
+                    errors++;
+                    std::cout << "[REPAIR] REFUSED: the canonical hash is not the block's own hash,"
+                              << " or the index under it names a different header" << std::endl;
+                    break;
+                case StoredBytesAction::REFUSED_NOT_COMMITTING:
+                    refused_not_committing++;
+                    std::cout << "[REPAIR] REFUSED: the block body does not commit to its header;"
+                              << " it is not stored under the hash its header names" << std::endl;
+                    break;
+                default:
+                    errors++;
+                    std::cout << "[REPAIR] ERROR: Failed to write block at height " << height
+                              << " (" << StoredBytesActionToString(act) << ")" << std::endl;
+                    break;
             }
         } else {
-            repairs.push_back({height, stored_hash.GetHex().substr(0, 16)});
+            std::string commitErr;
+            if (!BlockBodyCommitsToItsHeader(block, commitErr)) {
+                refused_not_committing++;
+            } else {
+                repairs.push_back({height, stored_hash.GetHex().substr(0, 16)});
+            }
         }
     }
 
@@ -8034,6 +9290,10 @@ std::string CRPCServer::RPC_RepairBlocks(const std::string& params) {
     oss << "\"already_correct\":" << already_correct << ",";
     oss << "\"repaired\":" << (dry_run ? 0 : repaired) << ",";
     oss << "\"would_repair\":" << repairs.size() << ",";
+    oss << "\"already_present\":" << already_present << ",";
+    oss << "\"refused_connected\":" << refused_connected << ",";
+    oss << "\"refused_not_committing\":" << refused_not_committing << ",";
+    oss << "\"refused_stamped\":" << refused_stamped << ",";
     oss << "\"errors\":" << errors << ",";
     oss << "\"repairs\":[";
 
@@ -8078,7 +9338,7 @@ std::string CRPCServer::RPC_ScanBlockDB(const std::string& params) {
                 if (std::isdigit(c)) num_str += c;
                 else if (!num_str.empty()) break;
             }
-            if (!num_str.empty()) limit = std::stoi(num_str);
+            if (!num_str.empty()) limit = std::stoi(num_str);  // amount-guard: not-an-amount: a row count limit, never a coin amount
         }
     }
 
@@ -8183,7 +9443,7 @@ std::string CRPCServer::RPC_RequestBlocks(const std::string& params) {
                 if (std::isdigit(c)) {
                     num_str += c;
                 } else if (!num_str.empty()) {
-                    int height = std::stoi(num_str);
+                    int height = std::stoi(num_str);  // amount-guard: not-an-amount: a block height, never a coin amount
                     // Get hash for this height from chainstate
                     CBlockIndex* pindex = m_chainstate->GetTip();
                     while (pindex && pindex->nHeight > height) {
@@ -8200,7 +9460,7 @@ std::string CRPCServer::RPC_RequestBlocks(const std::string& params) {
                 }
             }
             if (!num_str.empty()) {
-                int height = std::stoi(num_str);
+                int height = std::stoi(num_str);  // amount-guard: not-an-amount: a block height, never a coin amount
                 CBlockIndex* pindex = m_chainstate->GetTip();
                 while (pindex && pindex->nHeight > height) {
                     pindex = pindex->pprev;
@@ -8231,7 +9491,7 @@ std::string CRPCServer::RPC_RequestBlocks(const std::string& params) {
                     hash.SetHex(hash_hex);
                     if (!hash.IsNull()) {
                         hashes_to_request.push_back(hash);
-                        std::cout << "[REQUEST] Hash " << hash_hex.substr(0, 16) << "..." << std::endl;
+                        std::cout << "[REQUEST] Hash " << LogEscape(hash_hex.substr(0, 16)) << "..." << std::endl;
                     }
                     pos = end + 1;
                 } else {
@@ -8284,6 +9544,22 @@ std::string CRPCServer::RPC_RequestBlocks(const std::string& params) {
 // x402 Payment Protocol RPC Methods
 // ============================================================================
 
+// The top-level "amount" of the params object, in whole ions (x402 amounts are ions, not coins).
+// The request body was parsed and re-written by nlohmann before the handler ran, so each key
+// has one value and the amount is read by value, never by scanning the text. No amount (or
+// params that are not an object) reads as 0, which the callers refuse as not positive.
+static int64_t ReadX402IonsParam(const std::string& params) {
+    try {
+        const nlohmann::json obj = nlohmann::json::parse(params);
+        if (obj.is_object() && obj.contains("amount")) {
+            return RPCUtil::IonsFromJson(obj["amount"], "amount");
+        }
+    } catch (const nlohmann::json::exception&) {
+        // Not JSON: no amount, refused by the caller
+    }
+    return 0;
+}
+
 std::string CRPCServer::RPC_VerifyX402Payment(const std::string& params) {
     if (!m_x402_facilitator) {
         throw std::runtime_error("x402 facilitator not available (DilV only)");
@@ -8324,19 +9600,8 @@ std::string CRPCServer::RPC_VerifyX402Payment(const std::string& params) {
         throw std::runtime_error("Missing recipient parameter");
     }
 
-    // Extract amount
-    pos = params.find("\"amount\"");
-    if (pos != std::string::npos) {
-        size_t colon = params.find(':', pos);
-        size_t numStart = params.find_first_not_of(" \t\n\r", colon + 1);
-        if (numStart != std::string::npos) {
-            try {
-                amount = std::stoll(params.substr(numStart));
-            } catch (...) {
-                throw std::runtime_error("Invalid amount parameter");
-            }
-        }
-    }
+    // Read the amount by value (whole ions); a refusal throws "Invalid amount for 'amount': ...".
+    amount = ReadX402IonsParam(params);
     if (amount <= 0) {
         throw std::runtime_error("Amount must be positive (in volts)");
     }
@@ -8376,14 +9641,7 @@ std::string CRPCServer::RPC_SettleX402Payment(const std::string& params) {
     }
     if (recipient.empty()) throw std::runtime_error("Missing recipient parameter");
 
-    pos = params.find("\"amount\"");
-    if (pos != std::string::npos) {
-        size_t colon = params.find(':', pos);
-        size_t numStart = params.find_first_not_of(" \t\n\r", colon + 1);
-        if (numStart != std::string::npos) {
-            try { amount = std::stoll(params.substr(numStart)); } catch (...) {}
-        }
-    }
+    amount = ReadX402IonsParam(params);
     if (amount <= 0) throw std::runtime_error("Amount must be positive (in volts)");
 
     x402::SettlementResult result;
@@ -8453,7 +9711,7 @@ std::string CRPCServer::RPC_InvalidateBlock(const std::string& params) {
             if (std::isdigit(params[i])) num += params[i];
             else if (!num.empty()) break;
         }
-        if (!num.empty()) targetHeight = std::stoi(num);
+        if (!num.empty()) targetHeight = std::stoi(num);  // amount-guard: not-an-amount: a target block height, never a coin amount
     }
 
     if (blockHashHex.empty() && targetHeight < 0) {
@@ -8475,7 +9733,11 @@ std::string CRPCServer::RPC_InvalidateBlock(const std::string& params) {
         std::cout << "[RPC] invalidateblock: disconnecting from height " << currentHeight
                   << " to " << disconnectTo << " (" << (currentHeight - disconnectTo) << " blocks)" << std::endl;
 
-        int disconnected = m_chainstate->DisconnectToHeight(disconnectTo, *m_blockchain);
+        // Operator carve-out (REORG_DEPTH_FINALITY_DESIGN §6.3): invalidateblock is
+        // an explicit operator action => allowDeep=true bypasses the automatic
+        // reorg-depth cap. Still bounded by the checkpoint floor in DisconnectToHeight.
+        int disconnected = m_chainstate->DisconnectToHeight(disconnectTo, *m_blockchain,
+                                                            /*batchSize=*/100, /*allowDeep=*/true);
         if (disconnected < 0) {
             throw std::runtime_error("DisconnectToHeight failed");
         }
@@ -8495,7 +9757,7 @@ std::string CRPCServer::RPC_InvalidateBlock(const std::string& params) {
 
         // Reset fork detection state so IBD can re-sync
         if (g_node_context.sync_coordinator) {
-            g_node_context.fork_detected.store(false);
+            ForkManager::GetInstance().OperatorReset(g_node_context, "invalidateblock");
         }
 
         std::ostringstream oss;
@@ -8527,7 +9789,10 @@ std::string CRPCServer::RPC_InvalidateBlock(const std::string& params) {
     std::cout << "[RPC] invalidateblock: disconnecting from height " << currentHeight
               << " to " << disconnectTo << " (" << (currentHeight - disconnectTo) << " blocks)" << std::endl;
 
-    int disconnected = m_chainstate->DisconnectToHeight(disconnectTo, *m_blockchain);
+    // Operator carve-out (REORG_DEPTH_FINALITY_DESIGN §6.3): explicit operator
+    // invalidateblock => allowDeep=true. Still checkpoint-floor bounded.
+    int disconnected = m_chainstate->DisconnectToHeight(disconnectTo, *m_blockchain,
+                                                        /*batchSize=*/100, /*allowDeep=*/true);
     if (disconnected < 0) {
         throw std::runtime_error("DisconnectToHeight failed");
     }
@@ -8545,7 +9810,7 @@ std::string CRPCServer::RPC_InvalidateBlock(const std::string& params) {
         g_node_context.block_tracker->ClearAboveHeight(disconnectTo);
 
     if (g_node_context.sync_coordinator) {
-        g_node_context.fork_detected.store(false);
+        ForkManager::GetInstance().OperatorReset(g_node_context, "invalidateblock");
     }
 
     std::ostringstream oss;
@@ -8561,7 +9826,7 @@ std::string CRPCServer::RPC_ReconsiderBlock(const std::string& params) {
     // For now, just clear fork detection state and let IBD re-sync.
     extern NodeContext g_node_context;
 
-    g_node_context.fork_detected.store(false);
+    ForkManager::GetInstance().OperatorReset(g_node_context, "reconsiderblock");
 
     // Reset IBD coordinator fork state
     if (g_node_context.sync_coordinator) {
@@ -8611,7 +9876,7 @@ std::string CRPCServer::RPC_CreateHTLC(const std::string& params) {
 
     // Parse parameters: {"amount": 1.5, "recipient_address": "D...", "hash_lock": "hex64", "timeout_blocks": 144}
     // Also supports array: [amount, "recipient_address", "hash_lock_hex", timeout_blocks]
-    double amount_dbl = 0;
+    CAmount amount = 0;
     std::string recipient_str;
     std::string hash_lock_hex;
     uint32_t timeout_blocks = 0;
@@ -8620,7 +9885,8 @@ std::string CRPCServer::RPC_CreateHTLC(const std::string& params) {
         try {
             nlohmann::json arr = nlohmann::json::parse(params);
             if (arr.is_array() && arr.size() >= 4) {
-                if (arr[0].is_number()) amount_dbl = arr[0].get<double>();
+                // Number or text, read exactly (a refusal throws "Invalid amount for 'amount': ...").
+                amount = RPCUtil::AmountFromJson(arr[0], "amount");
                 if (arr[1].is_string()) recipient_str = arr[1].get<std::string>();
                 if (arr[2].is_string()) hash_lock_hex = arr[2].get<std::string>();
                 if (arr[3].is_number()) timeout_blocks = arr[3].get<uint32_t>();
@@ -8628,19 +9894,18 @@ std::string CRPCServer::RPC_CreateHTLC(const std::string& params) {
         } catch (const nlohmann::json::parse_error&) {}
     }
 
-    if (amount_dbl == 0) {
+    if (amount == 0) {
         // Object format
         size_t pos;
-        pos = params.find("\"amount\"");
-        if (pos != std::string::npos) {
-            size_t colon = params.find(":", pos);
-            size_t num_start = colon + 1;
-            while (num_start < params.size() && isspace(params[num_start])) num_start++;
-            size_t num_end = num_start;
-            while (num_end < params.size() && (isdigit(params[num_end]) || params[num_end] == '.')) num_end++;
-            if (num_end > num_start) {
-                amount_dbl = SafeParseDouble(params.substr(num_start, num_end - num_start), 0.0, 21000000.0);
+        // The request body was parsed and re-written by nlohmann before this handler ran,
+        // so read the key by value, never by scanning the text.
+        try {
+            const nlohmann::json obj = nlohmann::json::parse(params);
+            if (obj.is_object() && obj.contains("amount")) {
+                amount = RPCUtil::AmountFromJson(obj["amount"], "amount");
             }
+        } catch (const nlohmann::json::exception&) {
+            // Not JSON: no amount, refused below
         }
 
         pos = params.find("\"recipient_address\"");
@@ -8674,12 +9939,11 @@ std::string CRPCServer::RPC_CreateHTLC(const std::string& params) {
         }
     }
 
-    if (amount_dbl <= 0) throw std::runtime_error("Missing or invalid amount");
+    if (amount <= 0) throw std::runtime_error("Missing or invalid amount");
     if (recipient_str.empty()) throw std::runtime_error("Missing recipient_address");
     if (hash_lock_hex.empty()) throw std::runtime_error("Missing hash_lock");
     if (timeout_blocks == 0) throw std::runtime_error("Missing or invalid timeout_blocks");
 
-    CAmount amount = static_cast<CAmount>(amount_dbl * 100000000);
     if (amount <= 0) throw std::runtime_error("Amount must be positive");
     if (amount < DUST_THRESHOLD) throw std::runtime_error("Amount below dust threshold");
 
@@ -8833,6 +10097,9 @@ std::string CRPCServer::RPC_ClaimHTLC(const std::string& params) {
 
     // Look up the HTLC UTXO
     COutPoint htlc_outpoint(htlc_txid, vout_n);
+    if (IsUndoRangeOutpoint(htlc_outpoint)) {
+        throw std::runtime_error("HTLC funding output is in the reserved range (tier G11); it cannot be claimed or refunded");
+    }
     CUTXOEntry htlc_entry;
     if (!m_utxo_set->GetUTXO(htlc_outpoint, htlc_entry)) {
         throw std::runtime_error("HTLC UTXO not found (txid:" + txid_hex + " vout:" + std::to_string(vout_n) + ")");
@@ -8901,22 +10168,35 @@ std::string CRPCServer::RPC_ClaimHTLC(const std::string& params) {
     // Sign: compute signature message (same algorithm as wallet SignTransaction)
     // via the single-source builder — byte-identical to the prior open-coded
     // 44-byte form. Input index = 0 for the HTLC claim's single input.
-    uint256 signing_hash = claim_tx.GetSigningHash();
-    uint32_t chain_id = Dilithion::g_chainParams->chainID;
-    uint32_t version = claim_tx.nVersion;
+    // The sign-and-apply step is one unit so a claim whose id falls in the reserved
+    // range (tier G11) can be signed again; the signed message excludes the scriptSig.
+    std::string sign_error;
+    auto sign_claim = [&](CTransaction& t) -> bool {
+        uint256 signing_hash = t.GetSigningHash();
+        uint32_t chain_id = Dilithion::g_chainParams->chainID;
+        uint32_t version = t.nVersion;
 
-    uint8_t sig_hash[32];
-    Consensus::ComputeSighash(signing_hash, /*input_idx=*/0, version, chain_id, sig_hash);
+        uint8_t sig_hash[32];
+        Consensus::ComputeSighash(signing_hash, /*input_idx=*/0, version, chain_id, sig_hash);
 
-    // Sign with Dilithium3
-    std::vector<uint8_t> signature;
-    if (!WalletCrypto::Sign(claim_key, sig_hash, 32, signature)) {
-        throw std::runtime_error("Failed to sign HTLC claim transaction");
+        // Sign with Dilithium3
+        std::vector<uint8_t> signature;
+        if (!WalletCrypto::Sign(claim_key, sig_hash, 32, signature)) {
+            sign_error = "Failed to sign HTLC claim transaction";
+            return false;
+        }
+
+        // Build HTLC claim scriptSig: <signature> <pubkey> <preimage> OP_TRUE
+        CScript claim_scriptSig = CreateHTLCClaimScript(signature, claim_key.vchPubKey, preimage);
+        t.vin[0].scriptSig = std::vector<uint8_t>(claim_scriptSig.begin(), claim_scriptSig.end());
+        return true;
+    };
+    if (!sign_claim(claim_tx) ||
+        !ResignWhileIdReserved(claim_tx,
+                               [](const CTransaction& t) { return IsUndoRangeTxid(t.ComputeHash()); },
+                               sign_claim, sign_error)) {
+        throw std::runtime_error(sign_error);
     }
-
-    // Build HTLC claim scriptSig: <signature> <pubkey> <preimage> OP_TRUE
-    CScript claim_scriptSig = CreateHTLCClaimScript(signature, claim_key.vchPubKey, preimage);
-    claim_tx.vin[0].scriptSig = std::vector<uint8_t>(claim_scriptSig.begin(), claim_scriptSig.end());
 
     // Broadcast
     CTransactionRef claim_ref = MakeTransactionRef(std::move(claim_tx));
@@ -8994,6 +10274,9 @@ std::string CRPCServer::RPC_RefundHTLC(const std::string& params) {
 
     // Look up the HTLC UTXO
     COutPoint htlc_outpoint(htlc_txid, vout_n);
+    if (IsUndoRangeOutpoint(htlc_outpoint)) {
+        throw std::runtime_error("HTLC funding output is in the reserved range (tier G11); it cannot be claimed or refunded");
+    }
     CUTXOEntry htlc_entry;
     if (!m_utxo_set->GetUTXO(htlc_outpoint, htlc_entry)) {
         throw std::runtime_error("HTLC UTXO not found (txid:" + txid_hex + " vout:" + std::to_string(vout_n) + ")");
@@ -9064,21 +10347,34 @@ std::string CRPCServer::RPC_RefundHTLC(const std::string& params) {
 
     // Sign via the single-source builder — byte-identical to the prior
     // open-coded 44-byte form. Input index = 0 for the refund's single input.
-    uint256 signing_hash = refund_tx.GetSigningHash();
-    uint32_t chain_id = Dilithion::g_chainParams->chainID;
-    uint32_t version = refund_tx.nVersion;
+    // The sign-and-apply step is one unit so a refund whose id falls in the reserved
+    // range (tier G11) can be signed again; the signed message excludes the scriptSig.
+    std::string sign_error;
+    auto sign_refund = [&](CTransaction& t) -> bool {
+        uint256 signing_hash = t.GetSigningHash();
+        uint32_t chain_id = Dilithion::g_chainParams->chainID;
+        uint32_t version = t.nVersion;
 
-    uint8_t sig_hash[32];
-    Consensus::ComputeSighash(signing_hash, /*input_idx=*/0, version, chain_id, sig_hash);
+        uint8_t sig_hash[32];
+        Consensus::ComputeSighash(signing_hash, /*input_idx=*/0, version, chain_id, sig_hash);
 
-    std::vector<uint8_t> signature;
-    if (!WalletCrypto::Sign(refund_key, sig_hash, 32, signature)) {
-        throw std::runtime_error("Failed to sign HTLC refund transaction");
+        std::vector<uint8_t> signature;
+        if (!WalletCrypto::Sign(refund_key, sig_hash, 32, signature)) {
+            sign_error = "Failed to sign HTLC refund transaction";
+            return false;
+        }
+
+        // Build HTLC refund scriptSig: <signature> <pubkey> OP_FALSE
+        CScript refund_scriptSig = CreateHTLCRefundScript(signature, refund_key.vchPubKey);
+        t.vin[0].scriptSig = std::vector<uint8_t>(refund_scriptSig.begin(), refund_scriptSig.end());
+        return true;
+    };
+    if (!sign_refund(refund_tx) ||
+        !ResignWhileIdReserved(refund_tx,
+                               [](const CTransaction& t) { return IsUndoRangeTxid(t.ComputeHash()); },
+                               sign_refund, sign_error)) {
+        throw std::runtime_error(sign_error);
     }
-
-    // Build HTLC refund scriptSig: <signature> <pubkey> OP_FALSE
-    CScript refund_scriptSig = CreateHTLCRefundScript(signature, refund_key.vchPubKey);
-    refund_tx.vin[0].scriptSig = std::vector<uint8_t>(refund_scriptSig.begin(), refund_scriptSig.end());
 
     // Broadcast
     CTransactionRef refund_ref = MakeTransactionRef(std::move(refund_tx));
@@ -9144,6 +10440,9 @@ std::string CRPCServer::RPC_DecodeHTLC(const std::string& params) {
 
     // Look up UTXO
     COutPoint outpoint(htlc_txid, vout_n);
+    if (IsUndoRangeOutpoint(outpoint)) {
+        throw std::runtime_error("HTLC funding output is in the reserved range (tier G11); it cannot be claimed or refunded");
+    }
     CUTXOEntry entry;
     if (!m_utxo_set->GetUTXO(outpoint, entry)) {
         throw std::runtime_error("UTXO not found (txid:" + txid_hex + " vout:" + std::to_string(vout_n) + ")");
@@ -9193,22 +10492,29 @@ static std::string FormatSwapInfo(const SwapInfo& s, const std::string& amount_l
         return o.str();
     };
 
+    // Every string member of a swap record is escaped: initiateswap/acceptswap
+    // store their_chain and our_claim_address exactly as the client sent them
+    // (no validation), the record persists in swaps.json, and this is where
+    // listswaps echoes it back (RPC-ERROR-ENVELOPE-CONCATENATES-CLIENT-BYTES-
+    // RAW, stored-then-echoed). The hex/id members are escaped too: they are
+    // read back from that same file. Escaping is the identity on the values
+    // an honest swap holds.
     std::ostringstream oss;
     oss << "{";
-    oss << "\"swap_id\":\"" << s.swap_id << "\",";
+    oss << "\"swap_id\":\"" << CRPCServer::EscapeJSON(s.swap_id) << "\",";
     oss << "\"role\":\"" << SwapRoleStr(s.role) << "\",";
     oss << "\"state\":\"" << SwapStateStr(s.state) << "\",";
-    oss << "\"our_chain\":\"" << s.our_chain << "\",";
-    oss << "\"their_chain\":\"" << s.their_chain << "\",";
+    oss << "\"our_chain\":\"" << CRPCServer::EscapeJSON(s.our_chain) << "\",";
+    oss << "\"their_chain\":\"" << CRPCServer::EscapeJSON(s.their_chain) << "\",";
     oss << "\"our_amount\":" << fmt_amount(s.our_amount) << ",";
     oss << "\"their_amount\":" << fmt_amount(s.their_amount) << ",";
-    oss << "\"our_htlc_txid\":\"" << s.our_htlc_txid << "\",";
-    oss << "\"their_htlc_txid\":\"" << s.their_htlc_txid << "\",";
+    oss << "\"our_htlc_txid\":\"" << CRPCServer::EscapeJSON(s.our_htlc_txid) << "\",";
+    oss << "\"their_htlc_txid\":\"" << CRPCServer::EscapeJSON(s.their_htlc_txid) << "\",";
     oss << "\"our_timeout\":" << s.our_timeout << ",";
     oss << "\"their_timeout\":" << s.their_timeout << ",";
     oss << "\"hash_lock\":\"" << HexStr(s.hash_lock) << "\",";
-    oss << "\"our_claim_address\":\"" << s.our_claim_address << "\",";
-    oss << "\"their_claim_address\":\"" << s.their_claim_address << "\",";
+    oss << "\"our_claim_address\":\"" << CRPCServer::EscapeJSON(s.our_claim_address) << "\",";
+    oss << "\"their_claim_address\":\"" << CRPCServer::EscapeJSON(s.their_claim_address) << "\",";
     oss << "\"created_at\":" << s.created_at;
     // Only include preimage if it's been revealed (non-empty) and not zero
     if (!s.preimage.empty()) {
@@ -9240,8 +10546,8 @@ std::string CRPCServer::RPC_InitiateSwap(const std::string& params) {
     // {"their_chain":"dil", "send_amount":1.5, "receive_amount":100.0,
     //  "their_claim_address":"D...", "our_claim_address":"D...", "timeout_blocks":384}
     std::string their_chain;
-    double send_amount_dbl = 0;
-    double receive_amount_dbl = 0;
+    CAmount send_amount = 0;
+    CAmount receive_amount = 0;
     std::string their_claim_address;  // Their DilV address (claims our locked DilV)
     std::string our_claim_address;    // Our DIL address (metadata, we claim their DIL)
     uint32_t timeout_blocks = SWAP_INITIATOR_TIMEOUT_BLOCKS;
@@ -9251,8 +10557,9 @@ std::string CRPCServer::RPC_InitiateSwap(const std::string& params) {
             nlohmann::json arr = nlohmann::json::parse(params);
             if (arr.is_array() && arr.size() >= 4) {
                 if (arr[0].is_string()) their_chain = arr[0].get<std::string>();
-                if (arr[1].is_number()) send_amount_dbl = arr[1].get<double>();
-                if (arr[2].is_number()) receive_amount_dbl = arr[2].get<double>();
+                // Number or text, read exactly (a refusal throws "Invalid amount for '<field>': ...").
+                send_amount = RPCUtil::AmountFromJson(arr[1], "send_amount");
+                receive_amount = RPCUtil::AmountFromJson(arr[2], "receive_amount");
                 if (arr[3].is_string()) their_claim_address = arr[3].get<std::string>();
                 if (arr.size() >= 5 && arr[4].is_string()) our_claim_address = arr[4].get<std::string>();
                 if (arr.size() >= 6 && arr[5].is_number()) timeout_blocks = arr[5].get<uint32_t>();
@@ -9270,15 +10577,16 @@ std::string CRPCServer::RPC_InitiateSwap(const std::string& params) {
             if (q1 != std::string::npos && q2 != std::string::npos)
                 out = params.substr(q1 + 1, q2 - q1 - 1);
         };
-        auto parse_dbl = [&](const std::string& key, double& out) {
-            size_t p = params.find("\"" + key + "\"");
-            if (p == std::string::npos) return;
-            size_t colon = params.find(":", p);
-            size_t ns = colon + 1;
-            while (ns < params.size() && isspace(params[ns])) ns++;
-            size_t ne = ns;
-            while (ne < params.size() && (isdigit(params[ne]) || params[ne] == '.')) ne++;
-            if (ne > ns) out = SafeParseDouble(params.substr(ns, ne - ns), 0.0, 21000000.0);
+        // The request body was parsed and re-written by nlohmann before this handler ran,
+        // so the amounts are read by value, never by scanning the text.
+        nlohmann::json obj;
+        try {
+            obj = nlohmann::json::parse(params);
+        } catch (const nlohmann::json::exception&) {
+            // Not JSON: no amounts, refused below
+        }
+        auto parse_amount = [&](const char* key, CAmount& out) {
+            if (obj.is_object() && obj.contains(key)) out = RPCUtil::AmountFromJson(obj[key], key);
         };
         auto parse_uint = [&](const std::string& key, uint32_t& out) {
             size_t p = params.find("\"" + key + "\"");
@@ -9291,21 +10599,18 @@ std::string CRPCServer::RPC_InitiateSwap(const std::string& params) {
             if (ne > ns) out = SafeParseUInt32(params.substr(ns, ne - ns), 1, 100000);
         };
         parse_str("their_chain", their_chain);
-        parse_dbl("send_amount", send_amount_dbl);
-        parse_dbl("receive_amount", receive_amount_dbl);
+        parse_amount("send_amount", send_amount);
+        parse_amount("receive_amount", receive_amount);
         parse_str("their_claim_address", their_claim_address);
         parse_str("our_claim_address", our_claim_address);
         parse_uint("timeout_blocks", timeout_blocks);
     }
 
     if (their_chain.empty())         throw std::runtime_error("Missing their_chain (e.g. \"dil\")");
-    if (send_amount_dbl <= 0)        throw std::runtime_error("Missing or invalid send_amount");
-    if (receive_amount_dbl <= 0)     throw std::runtime_error("Missing or invalid receive_amount");
+    if (send_amount <= 0)            throw std::runtime_error("Missing or invalid send_amount");
+    if (receive_amount <= 0)         throw std::runtime_error("Missing or invalid receive_amount");
     if (their_claim_address.empty()) throw std::runtime_error("Missing their_claim_address");
     if (timeout_blocks < 10)         throw std::runtime_error("timeout_blocks must be >= 10");
-
-    CAmount send_amount    = static_cast<CAmount>(send_amount_dbl * 100000000);
-    CAmount receive_amount = static_cast<CAmount>(receive_amount_dbl * 100000000);
 
     if (send_amount <= 0) throw std::runtime_error("send_amount must be positive");
     if (send_amount < DUST_THRESHOLD) throw std::runtime_error("send_amount below dust threshold");
@@ -9400,7 +10705,7 @@ std::string CRPCServer::RPC_InitiateSwap(const std::string& params) {
     oss << "\"send_amount\":" << FormatAmount(send_amount) << ",";
     oss << "\"instructions\":\"Share hash_lock and htlc_txid with counterparty. "
         << "They should run: acceptswap \\\"" << HexStr(hash_lock) << "\\\" "
-        << receive_amount_dbl << " \\\"" << htlc_txid << "\\\" 0 "
+        << FormatAmount(receive_amount) << " \\\"" << htlc_txid << "\\\" 0 "
         << "\\\"<their_claim_address>\\\" " << (timeout_blocks / 2) << "\"";
     oss << "}";
     return oss.str();
@@ -9429,26 +10734,27 @@ std::string CRPCServer::RPC_AcceptSwap(const std::string& params) {
     //  "their_htlc_vout":0, "their_claim_address":"D...", "timeout_blocks":192,
     //  "their_chain":"dil", "receive_amount":100.0}
     std::string hash_lock_hex;
-    double amount_dbl = 0;
+    CAmount amount = 0;
     std::string their_htlc_txid;
     uint32_t their_htlc_vout = 0;
     std::string their_claim_address;  // Initiator's DilV address (claims our locked DilV)
     uint32_t timeout_blocks = SWAP_RESPONDER_TIMEOUT_BLOCKS;
     std::string their_chain;
-    double receive_amount_dbl = 0;
+    CAmount receive_amount = 0;
 
     if (!params.empty() && params[0] == '[') {
         try {
             nlohmann::json arr = nlohmann::json::parse(params);
             if (arr.is_array() && arr.size() >= 6) {
                 if (arr[0].is_string()) hash_lock_hex = arr[0].get<std::string>();
-                if (arr[1].is_number()) amount_dbl = arr[1].get<double>();
+                // Number or text, read exactly (a refusal throws "Invalid amount for '<field>': ...").
+                amount = RPCUtil::AmountFromJson(arr[1], "amount");
                 if (arr[2].is_string()) their_htlc_txid = arr[2].get<std::string>();
                 if (arr[3].is_number()) their_htlc_vout = arr[3].get<uint32_t>();
                 if (arr[4].is_string()) their_claim_address = arr[4].get<std::string>();
                 if (arr[5].is_number()) timeout_blocks = arr[5].get<uint32_t>();
                 if (arr.size() >= 7 && arr[6].is_string()) their_chain = arr[6].get<std::string>();
-                if (arr.size() >= 8 && arr[7].is_number()) receive_amount_dbl = arr[7].get<double>();
+                if (arr.size() >= 8) receive_amount = RPCUtil::AmountFromJson(arr[7], "receive_amount");
             }
         } catch (const nlohmann::json::parse_error&) {}
     }
@@ -9463,15 +10769,16 @@ std::string CRPCServer::RPC_AcceptSwap(const std::string& params) {
             if (q1 != std::string::npos && q2 != std::string::npos)
                 out = params.substr(q1 + 1, q2 - q1 - 1);
         };
-        auto parse_dbl = [&](const std::string& key, double& out) {
-            size_t p = params.find("\"" + key + "\"");
-            if (p == std::string::npos) return;
-            size_t colon = params.find(":", p);
-            size_t ns = colon + 1;
-            while (ns < params.size() && isspace(params[ns])) ns++;
-            size_t ne = ns;
-            while (ne < params.size() && (isdigit(params[ne]) || params[ne] == '.')) ne++;
-            if (ne > ns) out = SafeParseDouble(params.substr(ns, ne - ns), 0.0, 21000000.0);
+        // The request body was parsed and re-written by nlohmann before this handler ran,
+        // so the amounts are read by value, never by scanning the text.
+        nlohmann::json obj;
+        try {
+            obj = nlohmann::json::parse(params);
+        } catch (const nlohmann::json::exception&) {
+            // Not JSON: no amounts, refused below
+        }
+        auto parse_amount = [&](const char* key, CAmount& out) {
+            if (obj.is_object() && obj.contains(key)) out = RPCUtil::AmountFromJson(obj[key], key);
         };
         auto parse_uint = [&](const std::string& key, uint32_t& out) {
             size_t p = params.find("\"" + key + "\"");
@@ -9484,18 +10791,32 @@ std::string CRPCServer::RPC_AcceptSwap(const std::string& params) {
             if (ne > ns) out = SafeParseUInt32(params.substr(ns, ne - ns), 0, UINT32_MAX);
         };
         parse_str("hash_lock", hash_lock_hex);
-        parse_dbl("amount", amount_dbl);
+        parse_amount("amount", amount);
         parse_str("their_htlc_txid", their_htlc_txid);
         parse_uint("their_htlc_vout", their_htlc_vout);
         parse_str("their_claim_address", their_claim_address);
         parse_uint("timeout_blocks", timeout_blocks);
         parse_str("their_chain", their_chain);
-        parse_dbl("receive_amount", receive_amount_dbl);
+        parse_amount("receive_amount", receive_amount);
     }
 
     if (hash_lock_hex.empty())       throw std::runtime_error("Missing hash_lock");
-    if (amount_dbl <= 0)             throw std::runtime_error("Missing or invalid amount");
+    if (amount <= 0)                 throw std::runtime_error("Missing or invalid amount");
     if (their_htlc_txid.empty())     throw std::runtime_error("Missing their_htlc_txid");
+    // The funding id must be exactly 64 hex digits; it is parsed the way decodehtlc parses
+    // one, and refused when it is in the reserved range (tier G11).
+    {
+        bool shape_ok = their_htlc_txid.length() == 64;
+        for (char ch : their_htlc_txid) {
+            if (!isxdigit(static_cast<unsigned char>(ch))) shape_ok = false;
+        }
+        if (!shape_ok) throw std::runtime_error("Invalid their_htlc_txid: expected 64 hex characters");
+        uint256 their_funding_id;
+        their_funding_id.SetHex(their_htlc_txid);
+        if (IsUndoRangeTxid(their_funding_id)) {
+        throw std::runtime_error("HTLC funding output is in the reserved range (tier G11); it cannot be claimed or refunded");
+        }
+    }
     if (their_claim_address.empty()) throw std::runtime_error("Missing their_claim_address");
     if (timeout_blocks < 10)         throw std::runtime_error("timeout_blocks must be >= 10");
 
@@ -9505,7 +10826,6 @@ std::string CRPCServer::RPC_AcceptSwap(const std::string& params) {
         throw std::runtime_error("hash_lock must be 64 hex characters (32 bytes)");
     }
 
-    CAmount amount = static_cast<CAmount>(amount_dbl * 100000000);
     if (amount <= 0) throw std::runtime_error("amount must be positive");
     if (amount < DUST_THRESHOLD) throw std::runtime_error("amount below dust threshold");
 
@@ -9569,7 +10889,7 @@ std::string CRPCServer::RPC_AcceptSwap(const std::string& params) {
     swap.our_chain           = (Dilithion::g_chainParams->network == Dilithion::DILV) ? "dilv" : "dil";
     swap.their_chain         = their_chain;
     swap.our_amount          = amount;
-    swap.their_amount        = static_cast<CAmount>(receive_amount_dbl * 100000000);
+    swap.their_amount        = receive_amount;
     swap.our_htlc_txid       = htlc_txid;
     swap.their_htlc_txid     = their_htlc_txid;
     swap.their_htlc_vout     = their_htlc_vout;
@@ -9625,7 +10945,7 @@ std::string CRPCServer::RPC_ListSwaps(const std::string& params) {
 // Seed Attestation RPC (Phase 2+3)
 // ============================================================================
 
-std::string CRPCServer::RPC_GetMIKAttestation(const std::string& params) {
+std::string CRPCServer::RPC_GetMIKAttestation(const std::string& params, const std::string& peerAddr) {
     // This RPC is only available on seed nodes with attestation key loaded.
     if (!m_seedAttestationKey || m_seedId < 0) {
         // H-3 (consolidated): distinguish a DEGRADED seed (valid identity, but the
@@ -9703,8 +11023,13 @@ std::string CRPCServer::RPC_GetMIKAttestation(const std::string& params) {
     std::array<uint8_t, 32> dnaHash;
     std::copy(dnaHashVec.begin(), dnaHashVec.end(), dnaHash.begin());
 
-    // Check client IP against ASN database
-    std::string clientIP = m_currentClientIP;
+    // Check client IP against ASN database. The address is THIS request's
+    // (RPCRequest::peerAddr, set from the socket by whichever path carried
+    // it). It used to be read from a member only the single-request HTTP path
+    // wrote, so a batch element or a WebSocket message was judged on the
+    // address of an earlier, unrelated request
+    // (MIKATTEST-CLIENT-IP-NOT-SET-ON-BATCH-OR-WS).
+    std::string clientIP = peerAddr;
     if (clientIP.empty() || clientIP == "unknown") {
         throw std::runtime_error("Cannot determine client IP address");
     }
@@ -9929,7 +11254,7 @@ bool TryParseIntParam(const std::string& params,
     while (i < params.size() && std::isdigit(static_cast<unsigned char>(params[i]))) ++i;
     if (i == start || (i == start + 1 && params[start] == '-')) return false;
     try {
-        out = std::stoll(params.substr(start, i - start));
+        out = std::stoll(params.substr(start, i - start)); // amount-guard: not-an-amount: integer parameter for timeout_ms, timeout and height, never a coin amount
         return true;
     } catch (...) {
         return false;
@@ -10358,6 +11683,21 @@ std::string CRPCServer::RPC_WaitForBlockHeight(const std::string& params) {
 //
 // Param: {"txids": ["<hex>", ...], "blockhash": "<hex>"}. The blockhash is
 // optional iff txindex is enabled and all txids resolve to the same block.
+//
+// Active-chain rule (Bitcoin Core src/rpc/txoutproof.cpp, master 0e9018e8,
+// read live 2026-09-18): gettxoutproof applies NO active-chain check. With an
+// explicit blockhash it proves against that block ("Block not found" only if
+// the block is unknown); without one it proves against whichever block the
+// UTXO set or the txindex names — an abandoned branch included.
+// DIVERGENCE (lookup, not the active-chain rule): without a blockhash, Core
+// first looks each txid up in the UTXO set (a still-unspent output names its
+// block) and falls back to the txindex; Dilithion has no UTXO-set lookup
+// here and REQUIRES the txindex ("blockhash required (txindex not enabled)").
+// So "matches Core" below is about the active-chain rule only. The check
+// lives in verifytxoutproof, which refuses a proof whose block is not on the
+// active chain (Core parity, D-DIL-2026-09-19-1). On that rule this handler
+// matches Core, so an orphan the txindex still holds (B2) yields a proof naming the
+// orphaned block, and verifytxoutproof rejects that proof.
 std::string CRPCServer::RPC_GetTxOutProof(const std::string& params) {
     if (!m_blockchain) throw std::runtime_error("Blockchain not initialized");
 
@@ -10402,13 +11742,31 @@ std::string CRPCServer::RPC_GetTxOutProof(const std::string& params) {
             throw std::runtime_error(
                 "blockhash required (txindex not enabled)");
         }
+        // Panel 16b8b807 (R8): skip a corrupted index, as getrawtransaction
+        // and gettransaction do (they report the index as unusable; this handler
+        // asks for the blockhash instead of proving against a block named by a
+        // record the index has disowned).
+        if (g_tx_index->IsCorrupted()) {
+            throw std::runtime_error(
+                "blockhash required (txindex is corrupted; a restart rebuilds it)");
+        }
+        // Panel 16b8b807 (R3): an unreadable record is not "not found".
         uint32_t pos_unused = 0;
-        if (!g_tx_index->FindTx(wanted_txids[0], block_hash, pos_unused)) {
+        bool read_error = false;
+        if (!g_tx_index->FindTx(wanted_txids[0], block_hash, pos_unused, &read_error)) {
+            if (read_error) {
+                throw std::runtime_error(
+                    "txindex could not be read for the first txid (supply blockhash)");
+            }
             throw std::runtime_error("First txid not found in any block");
         }
         for (size_t i = 1; i < wanted_txids.size(); ++i) {
             uint256 other_block;
-            if (!g_tx_index->FindTx(wanted_txids[i], other_block, pos_unused)) {
+            if (!g_tx_index->FindTx(wanted_txids[i], other_block, pos_unused, &read_error)) {
+                if (read_error) {
+                    throw std::runtime_error(
+                        "txindex could not be read for a txid (supply blockhash)");
+                }
                 throw std::runtime_error(
                     "txid not found in any block (txindex)");
             }
@@ -10486,11 +11844,56 @@ std::string CRPCServer::RPC_GetTxOutProof(const std::string& params) {
 // for. Returns an empty array if the proof is structurally valid but
 // witnesses no transactions; throws if malformed.
 //
-// Note this is a pure-input function -- it does NOT verify that the
-// reconstructed merkle root matches any block's on-chain root. Callers
-// who need that step should compare the returned root to a block they
-// independently fetched. (This matches Bitcoin Core's split between
-// verifytxoutproof and gettxoutproof's caller-side merkle-root check.)
+// ACTIVE-CHAIN RULE -- Bitcoin Core parity (D-DIL-2026-09-19-1). Core's
+// verifytxoutproof (src/rpc/txoutproof.cpp, master 0e9018e8, read live
+// 2026-09-18) looks the proof's block up under cs_main and throws "Block not
+// found in chain" unless ActiveChain().Contains(*pindex) && pindex->nTx != 0.
+// This handler does the same for the PROOF'S OWN block -- the block hash the
+// proof carries, never a block resolved from any of its txids: a txid can sit
+// in both an abandoned block and an active one after a reorg, and a check
+// keyed to the txid would vouch for a proof naming the abandoned block. The
+// verdict covers every txid the proof witnesses, because they are all
+// witnessed against that one block. Lookup and membership share ONE cs_main
+// hold (ResolveActiveChainMembershipByHash).
+//   * Unknown block, or a block not on the active chain -> throws
+//     "Block not found in chain" (Core's wording). BEHAVIOUR CHANGE: before
+//     this fold the handler returned the txids for any structurally valid
+//     proof and left the active-chain check to the caller.
+//   * Core's `nTx != 0` term has no Dilithion analogue: CBlockIndex::nTx is
+//     never assigned outside its constructors, the copy constructor and the
+//     block-index (de)serializer (grep "nTx" over src/, 2026-09-19), so a
+//     literal port would refuse every proof. It guards "header known, body
+//     never received"; a block on the active chain was connected, so its
+//     body was received.
+//   * MERKLE-ROOT CHECK (COORD ruling under D-DIL-2026-09-19-1, Core parity):
+//     the root reconstructed from the partial merkle tree must equal the
+//     proof block's header-committed hashMerkleRoot; if it does not, the
+//     handler returns an EMPTY ARRAY `[]`, exactly as Core does, never the
+//     success-shaped object. BEHAVIOUR CHANGE: before this fold an invalid
+//     proof got a normal response and the caller had to compare `merkleroot`
+//     itself. Without this check, a hand-made proof naming a real active
+//     block with arbitrary txids would get a server-side "in_active_chain":
+//     true.
+//   * ORDER -- a recorded divergence from Core, forced by the wire format.
+//     Core checks the root FIRST, against the header carried INSIDE its
+//     proof (CMerkleBlock), and returns [] before any block lookup; then it
+//     throws "Block not found in chain". Dilithion's proof carries only the
+//     block hash, so the only trustworthy root is the one in the node's own
+//     block index: this handler looks the block up and checks membership
+//     first (unknown / off-chain -> throws), and compares roots second
+//     (mismatch -> []). Both orders reject both kinds of bad proof; they
+//     differ only in which rejection a proof that is BOTH off-chain and
+//     root-invalid receives (Core: [], here: the throw).
+//   * Core's `pindex->nTx == merkleBlock.txn.GetNumTransactions()` check is
+//     not ported for the same reason as `nTx != 0` below: nTx is never
+//     populated. The root commits to the leaves; the CVE-2012-2459 guard in
+//     TraverseAndExtract rejects duplicated interior children.
+//   * On success the response also carries "in_active_chain": true and
+//     "confirmations" (tip - height + 1) from the same locked snapshot.
+//
+// Static: g_chainstate is the chainstate both node mains register with this
+// server (rpc_server.RegisterChainState(&g_chainstate), dilithion-node.cpp
+// and dilv-node.cpp), the same object the static wait-* RPCs read.
 //
 // Param: {"proof": "<hex>"}.
 std::string CRPCServer::RPC_VerifyTxOutProof(const std::string& params) {
@@ -10512,16 +11915,8 @@ std::string CRPCServer::RPC_VerifyTxOutProof(const std::string& params) {
     if (nTransactions == 0) {
         throw std::runtime_error("proof: nTransactions must be > 0");
     }
-    // Red-team B1+C1: cap nTransactions at a sane block-tx upper bound.
-    // Without this:
-    //   B1: MerkleTreeHeight(0xFFFFFFFF) hits the 32-iteration loop bound
-    //       defensively, but only after the bound was added; an attacker
-    //       could otherwise drive a worker thread into infinite spin via
-    //       UB on `1u << 32`.
-    //   C1: hashes.reserve(nHashes) with nHashes <= nTransactions =
-    //       4'000'000'000 requests ~128 GB before any hash bytes are
-    //       read. bad_alloc is uncaught at this RPC entrypoint and
-    //       would propagate to the worker, killing it.
+    // Cap nTransactions at a sane block-tx upper bound, so the tree-height
+    // computation and the hash reservation below stay within sane limits.
     // Bitcoin Core caps via MAX_BLOCK_WEIGHT/MIN_TRANSACTION_WEIGHT
     // (~250k). Dilithion's Consensus::MAX_TX_PER_BLOCK is the right
     // analog. Pick a generous defensive bound that still rejects the
@@ -10570,9 +11965,54 @@ std::string CRPCServer::RPC_VerifyTxOutProof(const std::string& params) {
         throw std::runtime_error("proof: walked past end of flag bits");
     }
 
+    // Active-chain rule (see the header comment): keyed to the proof's own
+    // block_hash, resolved under one cs_main hold, which also copies out the
+    // header's merkle root.
+    bool block_known = false;
+    int tip_height = -1;
+    int block_height = -1;
+    uint256 header_merkle_root;
+    const bool in_active_chain = ResolveActiveChainMembershipByHash(
+        g_chainstate, block_hash, block_known, tip_height, block_height,
+        header_merkle_root);
+    if (!in_active_chain) {
+        throw std::runtime_error("Block not found in chain");
+    }
+    // LEGACY ZERO ROOT (panel pack 1, raised by the pack builder). The header
+    // merkle root entered the stored block-index record format on 2025-11-26;
+    // a record written before then loads with hashMerkleRoot == 0, and every
+    // VALID proof on such a block would compare against zero and get `[]`.
+    // Not expected on current chains, so this is defensive: when the index root
+    // is zero, take the root from the block body in the chain database, read
+    // by the proof's block hash. If the body cannot be read the root stays
+    // zero and the comparison below FAILS CLOSED (`[]`) -- a missing root is
+    // never read as "accept".
+    if (header_merkle_root.IsNull()) {
+        CBlockchainDB* chain_db = s_static_rpc_blockchain.load();
+        CBlock body;
+        if (chain_db != nullptr && chain_db->ReadBlock(block_hash, body)) {
+            header_merkle_root = body.hashMerkleRoot;
+        }
+    }
+    // Merkle-root check (see the header comment): an invalid proof yields
+    // Core's empty result, never a success-shaped response.
+    if (root != header_merkle_root) {
+        return "[]";
+    }
+    // Panel 16b8b807 (R8): a structurally valid proof on an active block that
+    // witnesses NO transaction returns Core's shape -- an empty array, as the
+    // header comment above always said -- not a success-shaped object with
+    // "in_active_chain":true and an empty txids list.
+    if (matched_txids.empty()) {
+        return "[]";
+    }
+    const int confirmations = tip_height - block_height + 1;
+
     std::ostringstream oss;
     oss << "{\"merkleroot\":\"" << root.GetHex() << "\","
         << "\"blockhash\":\"" << block_hash.GetHex() << "\","
+        << "\"in_active_chain\":" << (in_active_chain ? "true" : "false") << ","
+        << "\"confirmations\":" << confirmations << ","
         << "\"txids\":[";
     for (size_t i = 0; i < matched_txids.size(); ++i) {
         if (i) oss << ",";

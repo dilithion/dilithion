@@ -452,7 +452,7 @@ void test_evict_never_frees_referenced_parent()
 // ============================================================================
 // Test 7 — NOT A BLOCKER-1 REGRESSION TEST. Read this before citing it as one.
 //
-// ⚠️ RETITLED after the external panel (gpt6, grok) both found that this test
+// ⚠️ RETITLED after review found that this test
 // CANNOT EXHIBIT THE DEFECT ITS OLD NAME CLAIMED. It was called
 // "BLOCKER-1 REGRESSION ... drives the leg that ACTUALLY holds". It does not
 // drive that leg: this file never constructs a CBlockValidationQueue, never
@@ -1200,8 +1200,38 @@ void test_high1_concurrent_evictor_cannot_free_unlinked_parent()
 
     const int kRounds = 1500;
 
+    // kEvictTarget is tuned, and the first value was WRONG in a way worth
+    // recording. Draining to the pinned floor (10) evicted every unpinned entry
+    // including the children, so the audit below had nothing to inspect and the
+    // test would have "passed" while proving nothing. The non-vacuity assertion
+    // caught it on the first run. Leaving headroom keeps eviction firing
+    // continuously — it still selects the fresh low-work fork leaves, which is
+    // the race we want — while letting linked children survive to be audited.
+    const size_t kEvictTarget = 300;
+    std::atomic<uint64_t> evictions_succeeded{0};
+
+    // Overlap gate. On a loaded host the evictor thread could get no CPU until
+    // the producer had finished every round; it then saw `stop` and exited with
+    // zero evictions, and the non-vacuity assertion failed although nothing was
+    // wrong (seen once in a fast-tier run beside a miner). So, a quarter of the
+    // way in (the map is then well over kEvictTarget), the producer waits for the
+    // evictor's first real eviction before going on. The wait is bounded: a
+    // broken or no-op evictor never evicts, the producer carries on after the
+    // deadline, and the evictions > 0 assertion below still fails.
+    const int kOverlapGateRound = kRounds / 4;
+    const auto kOverlapGateDeadline = std::chrono::seconds(10);
+
     std::thread producer([&]() {
         for (int i = 0; i < kRounds; ++i) {
+            if (i == kOverlapGateRound) {
+                const auto gate_t0 = std::chrono::steady_clock::now();
+                while (evictions_succeeded.load(std::memory_order_relaxed) == 0 &&
+                       std::chrono::steady_clock::now() - gate_t0 < kOverlapGateDeadline) {
+                    // sleep, not yield: on a saturated host a yield can hand the
+                    // core straight back to this thread instead of the evictor
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+            }
             auto leaf = MakeHeader(fork_root, 0x1d00ffff,
                                    1700100000 + i, static_cast<uint8_t>(0x40 + (i % 64)));
             if (!adapter.ProcessNewHeader(leaf)) continue;
@@ -1221,16 +1251,6 @@ void test_high1_concurrent_evictor_cannot_free_unlinked_parent()
     });
 
     // Evictor: hammer the same structure from a second thread.
-    //
-    // kEvictTarget is tuned, and the first value was WRONG in a way worth
-    // recording. Draining to the pinned floor (10) evicted every unpinned entry
-    // including the children, so the audit below had nothing to inspect and the
-    // test would have "passed" while proving nothing. The non-vacuity assertion
-    // caught it on the first run. Leaving headroom keeps eviction firing
-    // continuously — it still selects the fresh low-work fork leaves, which is
-    // the race we want — while letting linked children survive to be audited.
-    const size_t kEvictTarget = 300;
-    std::atomic<uint64_t> evictions_succeeded{0};
     std::thread evictor([&]() {
         while (!stop.load(std::memory_order_acquire)) {
             if (chainstate.EvictLowestWorkLeafNotPinned(kEvictTarget)) {
@@ -1296,7 +1316,7 @@ void test_high1_concurrent_evictor_cannot_free_unlinked_parent()
 // ============================================================================
 // ============================================================================
 // Test 14 — the UNINDEXED queued child. Its parent must be pinned SOLELY by the
-// reported hashPrevBlock (external panel round 3, grok LOW).
+// reported hashPrevBlock (round-3 review).
 //
 // WHY THIS ARM DID NOT EXIST. Tests 9 and 10 both start with Q already in
 // mapBlockIndex, so clause (d)'s ancestor WALK does the pinning and the parent
@@ -1306,7 +1326,7 @@ void test_high1_concurrent_evictor_cannot_free_unlinked_parent()
 // fix the parent was pinned by nothing at all and the create path could evict the
 // very parent it was about to resolve.
 //
-// The negative control is the whole test. Reporting only the child (the pre-fix
+// The negative control is the whole test. Reporting only the child (the old
 // provider) MUST still free the parent; reporting the parent hash too MUST keep
 // it. Without the control, a green result cannot distinguish "the fix works" from
 // "nothing was evictable anyway".
@@ -1355,8 +1375,8 @@ void test_round2_unindexed_child_parent_pinned_by_hash_only()
         const uint256 hashQ = Q.GetHash();
         assert(chainstate.GetBlockIndex(hashQ) == nullptr);  // the whole point
 
-        // The provider models GetPendingBlockHashes. Pre-fix it returned the
-        // child only; post-fix it returns the child AND its hashPrevBlock.
+        // The provider models GetPendingBlockHashes: it returns the child AND
+        // its hashPrevBlock.
         chainstate.RegisterPendingBlockHashProvider(
             [hashQ, hashF, report_parent]() -> std::set<uint256> {
                 std::set<uint256> out{hashQ};
@@ -1376,7 +1396,7 @@ void test_round2_unindexed_child_parent_pinned_by_hash_only()
             assert(idxF_after != nullptr);
             assert(chainstate.GetBlockIndexSize() == 4);
         } else {
-            // NEGATIVE CONTROL: the pre-fix provider frees the parent. If this
+            // NEGATIVE CONTROL: a provider reporting only the child frees the parent. If this
             // ever stops failing, the test above has stopped proving anything.
             assert(idxF_after == nullptr);
             assert(chainstate.GetBlockIndexSize() == 3);
@@ -1405,8 +1425,8 @@ void test_round2_unindexed_child_parent_pinned_by_hash_only()
 // flake generator. Measured on this fixture size:
 //     without the early-out : ~95 ms at 100,000 entries (full in-degree rebuild)
 //     with the early-out    : sub-millisecond
-// The threshold below sits ~5x under the pre-fix cost and ~1000x over the
-// post-fix cost. A machine slow enough to fail this legitimately would fail the
+// The threshold below sits ~5x under the no-early-out cost and ~1000x over the
+// early-out cost. A machine slow enough to fail this legitimately would fail the
 // rest of the suite on wall-clock first.
 //
 // Deliberately NOT asserting "in_degree was not built" — that would need

@@ -3,7 +3,7 @@
 //
 // Phase 2 Day 2 PM: peer-scorer + banman integration tests.
 //
-// Covers (per port_phase_2_implementation_plan.md §4.2) the behaviours that
+// Covers (per the port's Phase 2 implementation plan, §4.2) the behaviours that
 // emerge from CPeerScorer + CPeerManager forwarder + CBanManager working
 // together — distinct from the in-isolation unit tests in
 // peer_scorer_tests.cpp.

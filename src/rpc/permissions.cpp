@@ -10,6 +10,8 @@
 #include <algorithm>
 #include <cstring>
 #include <random>
+#include <cctype>   // C-15: std::tolower in IsKnownDefaultCredential
+#include <utility>  // C-15: std::pair in the published-default table
 
 // ============================================================================
 // Constructor & Initialization
@@ -38,6 +40,8 @@ void CRPCPermissions::InitializeMethodPermissions() {
     m_methodPermissions["getrawtransaction"]  = readBlockchain;
     m_methodPermissions["decoderawtransaction"] = readBlockchain;
     m_methodPermissions["getnetworkinfo"]     = readBlockchain;
+    // RPC-server health counters (read-only; no wallet/admin data).
+    m_methodPermissions["getrpcinfo"]         = readBlockchain;
     m_methodPermissions["getpeerinfo"]        = readBlockchain;
     // T1.B-2 (testmempoolaccept BC v28.0 port): read-only-equivalent. Does NOT
     // mutate mempool (CTxMemPool::TestAccept is const + lock-protected). PR #39
@@ -80,6 +84,39 @@ void CRPCPermissions::InitializeMethodPermissions() {
     uint32_t readMining = static_cast<uint32_t>(RPCPermission::READ_MINING);
 
     m_methodPermissions["getmininginfo"]      = readMining;
+
+    // C-15 (2026-08-17): getmikattestation was NEVER in this map, so the
+    // fail-closed default at GetMethodPermissionsUnlocked handed it
+    // ROLE_ADMIN. Miner MIK registration calls it on the seeds, so the ONLY
+    // credential that could satisfy it was a full-admin one. The known-default
+    // credential is mapped to a least-privilege role; mapping this method to
+    // READ_MINING makes a least-privilege attestation identity possible. It
+    // stays AUTHENTICATED (not required=0) so the endpoint keeps a
+    // per-credential handle on its traffic.
+    m_methodPermissions["getmikattestation"]  = readMining;
+
+    // C-16 (2026-08-19): PUBLIC-EXPLORER READS.
+    //
+    // The C-15 demotion affected the block explorer. These four methods were
+    // never in this map, so GetMethodPermissionsUnlocked's fail-closed
+    // default made them ROLE_ADMIN — correct as a default, wrong for harmless
+    // public reads. The explorer batches getconnectioncount alongside
+    // getblockchaininfo/getnetworkinfo (explorer/api/nodes.php), so the
+    // node-status, holders, supply and stats surface needs these mapped.
+    //
+    // Every one of these returns data the explorer PUBLISHES ON A PUBLIC
+    // WEBSITE (connection count, holder totals, miner distribution, the rich
+    // list), so granting them to a public-service credential discloses
+    // nothing new. Verified against live responses before mapping.
+    //
+    // The state-changing and wallet-scoped unmapped methods
+    // (setminingaddress, setminingthreads, consolidateutxos, getwalletinfo,
+    // getminingaddress, estimatesendfee) are DELIBERATELY left unmapped and
+    // therefore admin-only.
+    m_methodPermissions["getconnectioncount"] = readBlockchain;
+    m_methodPermissions["getholdercount"]     = readBlockchain;
+    m_methodPermissions["gettopholders"]      = readBlockchain;
+    m_methodPermissions["getmikdistribution"] = readMining;
 
     // ========================================================================
     // Wallet Write Methods (WRITE_WALLET = 0x0010)
@@ -256,7 +293,7 @@ bool CRPCPermissions::ParseJSONConfig(const std::string& json) {
 
         for (size_t i = 0; i + 1 < hex.length(); i += 2) {
             std::string byteStr = hex.substr(i, 2);
-            uint8_t byte = static_cast<uint8_t>(std::strtol(byteStr.c_str(), nullptr, 16));
+            uint8_t byte = static_cast<uint8_t>(std::strtol(byteStr.c_str(), nullptr, 16));  // amount-guard: not-an-amount: one hex byte of a stored key hash, never a coin amount
             bytes.push_back(byte);
         }
 
@@ -293,6 +330,96 @@ bool CRPCPermissions::ParseJSONConfig(const std::string& json) {
     return false;
 }
 
+// C-15 (2026-08-17): published-default credential detector. See the header for
+// why matching is loose rather than exact.
+bool CRPCPermissions::IsKnownDefaultCredential(const std::string& username,
+                                               const std::string& password) {
+    auto normalise = [](const std::string& s) {
+        const char* kWs = " \t\r\n";
+        const size_t b = s.find_first_not_of(kWs);
+        if (b == std::string::npos) return std::string();
+        const size_t e = s.find_last_not_of(kWs);
+        std::string out = s.substr(b, e - b + 1);
+        for (char& c : out) {
+            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        }
+        return out;
+    };
+
+    const std::string u = normalise(username);
+    const std::string p = normalise(password);
+
+    // Every pair here is one we have PUBLISHED ourselves, in the public repo
+    // or in a shipped release archive. Add to this list, never remove:
+    //   rpc/rpc                  — public repo (miner dashboard, attestation
+    //                              client, explorer PHP, bootstrap scripts,
+    //                              docs).
+    //   dilithion/dilithion123   — shipped testnet release README, printed
+    //                              directly above the seed IP list.
+    static const std::vector<std::pair<std::string, std::string>> kPublished = {
+        {"rpc", "rpc"},
+        {"dilithion", "dilithion123"},
+    };
+
+    for (const auto& kv : kPublished) {
+        if (u == kv.first && p == kv.second) {
+            return true;
+        }
+    }
+
+    // Shape-based backstop, independent of the list above. A password that IS
+    // the username, or one of these throwaways, is not a secret regardless of
+    // whether we happened to publish it. Keyed on the PASSWORD only, so a
+    // sensible username with a junk password is still caught.
+    if (!p.empty() && (p == u || p == "password" || p == "changeme" ||
+                       p == "admin" || p == "test" || p == "default")) {
+        return true;
+    }
+
+    return false;
+}
+
+// C-15 part 2: see the header. Registers a permanently least-privileged
+// identity ALONGSIDE the configured admin user, so credential rotation cannot
+// kill miner attestation.
+bool CRPCPermissions::RegisterPublicServiceIdentity(const std::string& username,
+                                                    const std::string& password) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+
+    if (username.empty() || password.empty()) {
+        return false;
+    }
+
+    // NEVER clobber or downgrade an existing account — in particular, never
+    // overwrite the configured admin user if it happens to share this name.
+    if (m_users.find(username) != m_users.end()) {
+        std::cerr << "[RPC-PERMISSIONS] Not registering public-service identity '"
+                  << username << "': a user with that name already exists"
+                  << std::endl;
+        return false;
+    }
+
+    std::vector<uint8_t> salt;
+    if (!RPCAuth::GenerateSalt(salt)) {
+        return false;
+    }
+    std::vector<uint8_t> passwordHash;
+    if (!RPCAuth::HashPassword(password, salt, passwordHash)) {
+        return false;
+    }
+
+    RPCUser user;
+    user.username = username;
+    user.passwordSalt = salt;
+    user.passwordHash = passwordHash;
+    // Hardcoded, NOT caller-supplied: this identity can never be anything but
+    // least-privilege, whatever a future caller passes.
+    user.permissions = static_cast<uint32_t>(RPCPermission::ROLE_PUBLIC_SERVICE);
+
+    m_users[username] = user;
+    return true;
+}
+
 bool CRPCPermissions::InitializeLegacyMode(const std::string& username,
                                            const std::string& password) {
     std::lock_guard<std::mutex> lock(m_mutex);
@@ -318,18 +445,56 @@ bool CRPCPermissions::InitializeLegacyMode(const std::string& username,
         return false;
     }
 
-    // Create admin user
+    // C-15 (2026-08-17): a KNOWN-DEFAULT credential is NEVER granted admin.
+    //
+    // `rpc:rpc` is published in our PUBLIC repository (src/api/miner_html.h,
+    // src/attestation/seed_attestation.cpp, the explorer PHP, bootstrap
+    // scripts and several docs — one runbook prints it beside a seed's SSH
+    // address). The known-default credential is mapped to a least-privilege
+    // role, never ROLE_ADMIN.
+    //
+    // This is deliberately NOT "reject the credential": miner MIK
+    // registration is COMPILED INTO already-shipped binaries and dials the
+    // seeds with exactly this credential, with a 3-of-4 attestation quorum.
+    // Refusing it — or refusing to boot — would break registration
+    // network-wide on both chains, and no config change could repair it
+    // because the credential lives in binaries we do not control. So the
+    // credential keeps AUTHENTICATING and loses its POWER: it is demoted to
+    // the public-service mask (chain/mempool/mining reads + attestation).
+    // Wallet reads are excluded too — a published identity has no business
+    // enumerating balances.
+    //
+    // Consequence, intended: a host still configured with a default has NO
+    // admin credential until an operator sets a real one, and gets a visible,
+    // actionable startup warning.
+    const bool fDefaultCredential = IsKnownDefaultCredential(username, password);
+
     RPCUser user;
     user.username = username;
     user.passwordSalt = salt;
     user.passwordHash = passwordHash;
-    user.permissions = static_cast<uint32_t>(RPCPermission::ROLE_ADMIN);
+    user.permissions = fDefaultCredential
+        ? static_cast<uint32_t>(RPCPermission::ROLE_PUBLIC_SERVICE)
+        : static_cast<uint32_t>(RPCPermission::ROLE_ADMIN);
 
     m_users[username] = user;
     m_legacyMode = true;
 
-    std::cout << "[RPC-PERMISSIONS] Initialized legacy mode (single user '"
-              << username << "' with admin permissions)" << std::endl;
+    if (fDefaultCredential) {
+        std::cerr << "\n"
+                  << "[RPC-PERMISSIONS] ****************************************************\n"
+                  << "[RPC-PERMISSIONS] CRITICAL: rpcuser/rpcpassword in your config is a\n"
+                  << "[RPC-PERMISSIONS] PUBLISHED DEFAULT ('" << username << "'). It is readable by\n"
+                  << "[RPC-PERMISSIONS] anyone and has been DEMOTED to read-only + attestation.\n"
+                  << "[RPC-PERMISSIONS] This node currently has NO administrative RPC credential.\n"
+                  << "[RPC-PERMISSIONS] Set a unique rpcpassword (openssl rand -hex 32) and\n"
+                  << "[RPC-PERMISSIONS] restart to restore admin access.\n"
+                  << "[RPC-PERMISSIONS] ****************************************************\n"
+                  << std::endl;
+    } else {
+        std::cout << "[RPC-PERMISSIONS] Initialized legacy mode (single user '"
+                  << username << "' with admin permissions)" << std::endl;
+    }
 
     return true;
 }

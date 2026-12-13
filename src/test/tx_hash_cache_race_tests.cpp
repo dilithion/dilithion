@@ -16,7 +16,7 @@
 //      copied fields, so a shared ref can never inherit a stale memo from a
 //      builder-side local that was mutated in place after hashing.
 //
-// Honesty note (see fix_txhash_race_report.md): without ThreadSanitizer the
+// Honesty note (see the tx-hash race fix report): without ThreadSanitizer the
 // first case cannot RELIABLY detect the original race on x86 — the racing
 // writers store identical bytes, so a torn read is invisible. The load-bearing
 // proof is the TSan run; this case exists so that the TSan run has something

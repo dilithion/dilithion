@@ -185,7 +185,9 @@ bool TestCleanupExpired() {
     std::cout << "\n=== Test 4: Cleanup Expired Entries ===" << std::endl;
     g_tests_total++;
 
-    CTxRelayManager relay_mgr;
+    // Frozen clock: the test moves time, nothing sleeps.
+    std::chrono::steady_clock::time_point now = std::chrono::steady_clock::time_point(std::chrono::hours(1));
+    CTxRelayManager relay_mgr([&now] { return now; });
 
     // Create multiple transaction hashes
     uint256 tx1, tx2, tx3;
@@ -198,9 +200,9 @@ bool TestCleanupExpired() {
     int64_t peer1 = 1;
 
     // Mark some transactions as requested
-    relay_mgr.MarkRequested(tx1, peer1);
-    relay_mgr.MarkRequested(tx2, peer1);
-    relay_mgr.MarkRequested(tx3, peer1);
+    TEST_ASSERT(relay_mgr.MarkRequested(tx1, peer1), "tx1 accepted");
+    TEST_ASSERT(relay_mgr.MarkRequested(tx2, peer1), "tx2 accepted");
+    TEST_ASSERT(relay_mgr.MarkRequested(tx3, peer1), "tx3 accepted");
 
     // Mark some as announced
     relay_mgr.MarkAnnounced(peer1, tx1);
@@ -212,20 +214,38 @@ bool TestCleanupExpired() {
     std::cout << "  - Before cleanup: announced=" << announced1
               << ", in_flight=" << in_flight1
               << ", recent=" << recent1 << std::endl;
+    TEST_ASSERT(in_flight1 == 3, "three requests outstanding");
+    TEST_ASSERT(recent1 == 1, "one recent announcement");
 
-    // Test 4a: CleanupExpired should not fail
+    // Test 4a: a sweep before any TTL has elapsed removes nothing
+    now += std::chrono::seconds(14);
     relay_mgr.CleanupExpired();
-
-    // Get stats after cleanup
     size_t announced2, in_flight2, recent2;
     relay_mgr.GetStats(announced2, in_flight2, recent2);
+    TEST_ASSERT(in_flight2 == 3 && recent2 == 1, "nothing expires early");
+
+    // Test 4b: the recent-announce stamp goes at TX_ANNOUNCE_TTL, the requests do not
+    now += std::chrono::seconds(1);   // 15 s
+    relay_mgr.CleanupExpired();
+    relay_mgr.GetStats(announced2, in_flight2, recent2);
+    TEST_ASSERT(recent2 == 0, "recent announcement expired at 15 s");
+    TEST_ASSERT(in_flight2 == 3, "requests still outstanding at 15 s");
+    TEST_ASSERT(announced2 == 1, "the per-peer announced set is released only on disconnect");
+
+    // Test 4c: the requests go at TX_REQUEST_TIMEOUT, to the second
+    now += std::chrono::seconds(44);  // 59 s
+    relay_mgr.CleanupExpired();
+    relay_mgr.GetStats(announced2, in_flight2, recent2);
+    TEST_ASSERT(in_flight2 == 3, "requests still outstanding at 59 s");
+    now += std::chrono::seconds(1);   // 60 s
+    relay_mgr.CleanupExpired();
+    relay_mgr.GetStats(announced2, in_flight2, recent2);
+    TEST_ASSERT(in_flight2 == 0, "requests expired at 60 s");
+    TEST_ASSERT(relay_mgr.CountInFlight(peer1) == 0, "the per-peer count follows");
 
     std::cout << "  - After cleanup: announced=" << announced2
               << ", in_flight=" << in_flight2
               << ", recent=" << recent2 << std::endl;
-
-    // Cleanup should have some effect (or at least not crash)
-    TEST_ASSERT(true, "Cleanup completed without error");
 
     TEST_SUCCESS("Cleanup expired entries");
     g_tests_passed++;

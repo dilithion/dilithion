@@ -2,18 +2,13 @@
 # ============================================================================
 # Regression: an UNREADABLE wallet.dat must never be overwritten.
 #
-# Before the guard this test pins, a failed CWallet::Load() only warned
-# ("Failed to load wallet, creating new one") and fell through to the ordinary
-# creation path. Creation ends in Save(wallet_path), whose SaveUnlocked does
-# temp-write + fsync + atomic rename OVER the user's wallet.dat, keeping no
-# copy — so the encrypted key material was destroyed and only a BIP39 phrase
-# could recover the funds.
+# A failed CWallet::Load() must not fall through to the ordinary creation path,
+# which ends in Save(wallet_path) (temp-write + fsync + atomic rename over
+# wallet.dat). The guard this test pins refuses to start instead, so the
+# existing wallet file is preserved.
 #
-# That path was reachable in production: v4.5.0 shipped LP-7's rule that a v7
-# record with an empty MAC invalidates the whole wallet, but NOT the fix
-# (b34eb373) for the three store sites that wrote exactly such records. An
-# encrypted HD wallet on v4.5.0 bricks as soon as it mints a receive or change
-# address, and the affected user was then invited to overwrite it.
+# The guard: a wallet.dat that exists but fails to load must never be offered
+# to the create-new-wallet path; the node refuses to start and preserves a copy.
 #
 # This asserts the three properties that matter, against the real binary:
 #   1. the node refuses to start, with EXACTLY the contracted exit code (1) —
@@ -83,15 +78,19 @@ for NODE in "${NODES[@]}"; do
     D="$WORK/$(basename "$NODE").datadir"
     mkdir -p "$D"
 
-    # A wallet.dat that exists but cannot be parsed — stands in for the v4.5.0
-    # empty-MAC v7 record that makes Load() reject an otherwise healthy wallet.
+    # A wallet.dat that exists but cannot be parsed — stands in for a
+    # record that makes Load() reject the wallet.
     printf 'NOT A VALID WALLET FILE - corrupt on purpose\x00\x01\x02\x03' > "$D/wallet.dat"
 
     BEFORE_SUM=$(sha256sum "$D/wallet.dat" | awk '{print $1}')
 
     # --connect to a dead local address: never peer with production seeds from
     # a CI runner. -k so a node ignoring SIGTERM cannot wedge the job forever.
-    NOPEER="--connect=127.0.0.1:1"
+    # --no-upnp: with stdin at EOF the UPnP prompt answers YES and asks the router for a permanent mapping.
+    NOPEER="--connect=127.0.0.1:1 --no-upnp"
+    # The pty runs below feed an explicit 'n' to the UPnP prompt (their answers files start with it), so they must
+    # NOT pass --no-upnp: that would remove the prompt and shift every scripted answer by one.
+    NOPEER_PTY="--connect=127.0.0.1:1"
 
     # stdin from /dev/null: never block on the interactive create/restore prompt.
     timeout -k 15 180 "$NODE" --datadir="$D" $NOPEER < /dev/null > "$D/node.log" 2>&1
@@ -261,7 +260,8 @@ for NODE in "${NODES[@]}"; do
         L="$WORK/$(basename "$NODE").ptylive"
         mkdir -p "$L"
         printf 'n\n' > "$L/answers"
-        timeout -k 15 90 script -q -c "'$NODE' --datadir='$L' $NOPEER" /dev/null \
+        # upnp-guard-ok: pty run, answers file starts with 'n' for the UPnP prompt
+        timeout -k 15 90 script -q -c "'$NODE' --datadir='$L' $NOPEER_PTY" /dev/null \
             < "$L/answers" > "$L/node.log" 2>&1 || true
         # Match the menu text ONLY, case-sensitively: matching "wallet setup"
         # case-insensitively also matches the non-TTY guard's own refusal
@@ -280,7 +280,8 @@ for NODE in "${NODES[@]}"; do
         if [ "$PTY_LIVE" -eq 1 ]; then
             P_BEFORE=$(sha256sum "$P/wallet.dat" | awk '{print $1}')
             printf 'n\n1\n' > "$P/answers"
-            timeout -k 15 120 script -q -c "'$NODE' --datadir='$P' $NOPEER" /dev/null \
+        # upnp-guard-ok: pty run, answers file starts with 'n' for the UPnP prompt
+            timeout -k 15 120 script -q -c "'$NODE' --datadir='$P' $NOPEER_PTY" /dev/null \
                 < "$P/answers" > "$P/node.log" 2>&1 || true
             P_AFTER=$(sha256sum "$P/wallet.dat" 2>/dev/null | awk '{print $1}')
             if grep -q "CREATE a new wallet" "$P/node.log"; then
@@ -481,7 +482,8 @@ for NODE in "${NODES[@]}"; do
         mkdir -p "$EP"
         : > "$EP/wallet.dat"
         printf 'n\n' > "$EP/answers"
-        timeout -k 15 90 script -q -c "'$NODE' --datadir='$EP' $NOPEER $PORTS_EP" /dev/null \
+        # upnp-guard-ok: pty run, answers file starts with 'n' for the UPnP prompt
+        timeout -k 15 90 script -q -c "'$NODE' --datadir='$EP' $NOPEER_PTY $PORTS_EP" /dev/null \
             < "$EP/answers" > "$EP/node.log" 2>&1 || true
         if grep -q "CREATE a new wallet" "$EP/node.log"; then
             pass "pty/empty: create menu reached with a 0-byte wallet.dat (not bricked)"
@@ -494,7 +496,8 @@ for NODE in "${NODES[@]}"; do
         printf 'NOT A VALID WALLET FILE - corrupt on purpose\x00\x01\x02\x03' > "$FP/wallet.dat"
         FP_BEFORE=$(sha256sum "$FP/wallet.dat" | awk '{print $1}')
         printf 'n\n' > "$FP/answers"
-        timeout -k 15 90 script -q -c "'$NODE' --datadir='$FP' $NOPEER $PORTS_FP --force-new-wallet" /dev/null \
+        # upnp-guard-ok: pty run, answers file starts with 'n' for the UPnP prompt
+        timeout -k 15 90 script -q -c "'$NODE' --datadir='$FP' $NOPEER_PTY $PORTS_FP --force-new-wallet" /dev/null \
             < "$FP/answers" > "$FP/node.log" 2>&1 || true
         if grep -q "CREATE a new wallet" "$FP/node.log"; then
             pass "pty/force: create menu reached with --force-new-wallet"

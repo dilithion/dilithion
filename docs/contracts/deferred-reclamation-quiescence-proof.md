@@ -119,8 +119,8 @@ WebSocket server thread, the cached-stats updater, and both miner threads.
 | `CHeadersManager::ValidationWorkerThread` xHW | `headers_manager.cpp:3503` | no | **no** - hash-only | `headers-validation` (belt and braces) |
 | `CHeadersManager::HeaderProcessorThread` | `headers_manager.cpp:3509` | no | **no longer** - see the note below | `headers-processor` (belt and braces) |
 | `CBlockValidationQueue::ValidationWorker` | `block_validation_queue.cpp:86` | falls back to sync on failure | yes - `:626`, `:767`, `:849`, `:901` | `validation-worker` |
-| `CTxIndex::SyncLoop` | `tx_index.cpp:560` | **yes** - `config.txindex_enabled` | yes - `:713`, `:620`, `:229`, `:240` | `txindex-sync` |
-| `CCoinStatsIndex::SyncLoop` | `coinstatsindex.cpp:658` | **yes** - `config.coinstatsindex_enabled` | yes - `:741`, `:679`, `:487` | `coinstatsindex-sync` |
+| `CTxIndex::SyncLoop` | `tx_index.cpp:664` | **yes** - `config.txindex_enabled` | yes - `NextSyncStep` `:695`, `:717` (under the caller's `MainLockGuard`, `:885`/`:940`); `Init` `:314`, `:316` (own guard `:312`); `BlockConnected` `:1049`, `:1058` (own guard `:1028`, cs_main already held by ConnectTip). Every one inside an `EpochPointerHold` scope | `txindex-sync` |
+| `CCoinStatsIndex::SyncLoop` | `coinstatsindex.cpp:687` | **yes** - `config.coinstatsindex_enabled` | yes - `NextSyncStep` `:698`, `:718` (guard `:857`/`:897`); `Init` `:333`, `:335` (guard `:331`); `BlockConnected` `:979`, `:988` (guard `:959`). Every one inside an `EpochPointerHold` scope | `coinstatsindex-sync` |
 | `CRPCServer::ServerThread` (accept) | `rpc/server.cpp:608` | no | **no** - accept + enqueue only | `rpc-accept` (belt and braces) |
 | **`CRPCServer::WorkerThread` xpool** | `rpc/server.cpp:613` | no | **yes - 23 sites**: `:3509`, `:3654`, `:7018`, `:8409` ... | `rpc-worker` |
 | **`CHttpServer::WorkerThread` xN** | `http_server.cpp:139` | no | **yes** - `/metrics` `dilithion-node.cpp:3982`; REST `rest_api.cpp:362`, `:369` | `http-worker` |
@@ -169,10 +169,16 @@ the thread's own file says "clean" and is wrong. Only a call-graph census finds 
 which is why the list below is not the primary mechanism.
 
 **The index sync loops were flagged as "long-running loops over historical blocks -
-exactly the long-hold shape". Measured, they are not.** Both resolve and dereference
-within two to three lines (`tx_index.cpp:229-232`, `:240-243`) and retain nothing across
-an iteration; `tx_index.cpp:564-567` documents the same discipline for `m_mutex`. Short
-windows at a high repetition rate, not long holds.
+exactly the long-hold shape". Measured, they are not.** Since the BaseIndex port
+(contract tx-index-pnext-race) both loops resolve ONLY inside a
+`CChainState::MainLockGuard` scope (`NextSyncStep`, called at `tx_index.cpp:885`/`:940`
+and `coinstatsindex.cpp:857`/`:897`) and copy hashes and heights out by value; the
+index's best block is tracked by HASH, not by a retained `CBlockIndex*` (grill Q-3), so
+nothing survives the lock release and the loop-top `EpochCheckpoint` pins one step.
+Every such scope declares an `EpochPointerHold`, and the arm
+`sync_thread_holds_no_pointer_across_checkpoint` (both suites) runs the cold sync, a
+rewind and a live connect with hold tracking ON. Short windows at a high repetition
+rate, not long holds.
 
 **The validation worker is covered twice over, and the second cover is stronger.** A
 queued block and its parent are reported by `GetPendingBlockHashes` and pinned by
@@ -398,7 +404,7 @@ nothing.
 ## ⚠️ EXTERNAL PANEL, ROUND 1 (head 42a287cd) — FOUR CONFIRMED DEFECTS
 
 Three named seats, 3 of 3 responding, aggregate **NO-GO**; no seat asked for a
-redesign. Full page: `dilithion-strategy/missions/pr129-eviction-uaf/REVIEW_external_pr198_r1_42a287cd.md`.
+redesign. Full page: `<strategy-repo>/missions/pr129-eviction-uaf/REVIEW_external_pr198_r1_42a287cd.md`.
 Every fold below carries a RED-first arm (`scripts/red_arms_pr198_r1_folds.sh`).
 
 **F1 — a thread that resolves and NEVER checkpoints was not pinning; it was being

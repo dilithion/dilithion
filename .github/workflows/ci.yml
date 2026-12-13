@@ -35,10 +35,19 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
+# Least privilege: read-only by default. The jobs below widen their own permissions (job level) where they need to.
+permissions:
+  contents: read
+
 jobs:
   build-and-test:
     name: Build and Test (${{ matrix.compiler }}, ${{ matrix.build_type }})
     runs-on: ubuntu-24.04
+    # 45 -> 60 (2026-10-02): the fast tier grew from 31 to ~97 suites and this
+    # leg measured 39-43 min on every run since 2026-09-27, then crossed 45 on
+    # run 36973165023 with every suite PASSING (no hang: one PASS per second up
+    # to the cut). The ceiling bounds a HUNG job; the watchdog in
+    # scripts/ci_hang_budget.sh derives its budget from it, so both move together.
     # 30 -> 45: the gcc/Release leg now also links and RUNS the standalone test
     # suites (make tests-fast). Measured locally: ~8s to link 45 suite binaries
     # on top of an already-built tree, ~55s to run the 31 live fast-tier suites.
@@ -57,7 +66,7 @@ jobs:
     #
     # So the literal stays, and the agreement is ENFORCED instead of assumed:
     # test_run_with_hang_capture.sh greps both and fails if they differ.
-    timeout-minutes: 45
+    timeout-minutes: 60
 
     strategy:
       fail-fast: false
@@ -83,7 +92,7 @@ jobs:
       run: echo "JOB_START_EPOCH=$(date +%s)" >> $GITHUB_ENV
 
     - name: Checkout code
-      uses: actions/checkout@v7
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         submodules: recursive
 
@@ -183,8 +192,52 @@ jobs:
         bash scripts/check_thread_local_guard.sh
         bash scripts/check_participant_waits.sh --self-test
         bash scripts/check_participant_waits.sh
+        # CNodeRef: a raw CNode* from the pinned lookups must not compile (PR 2, C4).
+        make check-cnode-ref-negative-compile
+        # The owner detaches the peer manager's node index before the nodes are freed (port-review F-1).
+        make check-peer-detach-before-stop
+        # No raw CNode pointer or reference is taken from a pin handle outside the known borrows.
+        make check-cnode-raw-escape
+        # Every rule that links $(LIBS) carries `| libzmq` (clean -j builds could race the link).
+        bash scripts/check_libzmq_link_prereq.sh --self-test
+        bash scripts/check_libzmq_link_prereq.sh
+        # Every external script on the site carries an integrity value (the live bridge and wallet pins must not be lost on the next upload).
+        bash scripts/check_site_script_integrity.sh --self-test
+        bash scripts/check_site_script_integrity.sh
+        bash scripts/check_fdset_seam_odr.sh --self-test
+        # The Makefile uses nothing newer than GNU make 3.81, the make on the macOS release runners.
+        bash scripts/check_makefile_make381.sh --self-test
+        bash scripts/check_makefile_make381.sh
         bash scripts/check_http_socket_timeouts.sh --self-test
         bash scripts/check_http_socket_timeouts.sh
+        bash scripts/check_leveldb_iterator_ownership.sh --self-test
+        bash scripts/check_leveldb_iterator_ownership.sh
+        bash scripts/check_tip_callback_twin_parity.sh --self-test
+        bash scripts/check_tip_callback_twin_parity.sh
+        bash scripts/check_d5_source_guards.sh --self-test
+        bash scripts/check_d5_source_guards.sh
+        bash scripts/check_d5_clock_callsites.sh --self-test
+        bash scripts/check_d5_clock_callsites.sh
+        bash scripts/check_pollgap_guards.sh --self-test
+        bash scripts/check_pollgap_guards.sh
+        bash scripts/check_hdrreply_wiring.sh --self-test
+        bash scripts/check_hdrreply_wiring.sh
+        bash scripts/check_rebroadcast_wiring.sh --self-test
+        bash scripts/check_rebroadcast_wiring.sh
+        bash scripts/check_hostloop_log_lines.sh --self-test
+        bash scripts/check_hostloop_log_lines.sh
+        bash scripts/check_hostloop_startup_order.sh --self-test
+        bash scripts/check_hostloop_startup_order.sh
+        bash scripts/check_token_mint_census.sh --self-test
+        # The wallet page's maturity rule runs in node against the shipped page sources, and the
+        # compiled-in wallet/miner pages must match the website/ files they come from.
+        make check-wallet-maturity-js
+        make check-wallet-bridge-deposit-js
+        make check-embedded-wallet-headers
+        # RPC, x402 and API handlers read an amount only through AmountFromJson / IonsFromJson.
+        make check-amount-parse-sites
+        bash scripts/check_test_node_starts_no_upnp.sh --self-test
+        bash scripts/check_test_node_starts_no_upnp.sh
         bash scripts/check_test_fixed_byte_corruption.sh --self-test
         bash scripts/check_test_fixed_byte_corruption.sh
 
@@ -223,13 +276,24 @@ jobs:
         make dilithion-node -j$(nproc)
         bash scripts/ci_node_startup_gate.sh
 
-    - name: Wallet-preservation guard regression
+    # "Wallet-preservation guard regression" MOVED to its own job below
+    # (node-binary-guards). It is ~16 min of real node launches and sat BEFORE
+    # "Run Boost Unit Tests", starving the hang watchdog's budget
+    # (scripts/ci_hang_budget.sh = ceiling - elapsed - margin): run 37769189070
+    # killed a healthy clang/Debug suite at a 383 s budget. Same guard, same
+    # four legs, same command -- only the job changed.
+
+    - name: Shutdown unwind-order regression
       run: |
-        # An unreadable wallet.dat must never be overwritten by the
-        # create-new-wallet path. Builds both node binaries (both carried the
-        # bug) and drives them against a corrupt wallet. See
-        # scripts/wallet_load_guard_test.sh for the v4.5.0 incident this pins.
-        make wallet_load_guard_test -j$(nproc)
+        # v4.6.0 lane E fold (E1/E2): drives both node binaries (rebuilt with
+        # the test-only DILITHION_SHUTDOWN_UNWIND_SEAM) out of main's try-scope
+        # by an early return and by an exception, and asserts the unwind takes
+        # the shutdown watchdog before its first join (the exact stage list)
+        # and frees the CNodes only after every CNode* holder's join has
+        # COMPLETED (completion markers, with a live loopback peer). Also proves
+        # the production binaries carry no seam. Regtest, relay-only, scratch
+        # datadirs. UNWIND_TEST_ALLOW_NO_PEER must never be set here.
+        make shutdown_unwind_order_test -j$(nproc)
 
     - name: Build Boost Unit Tests
       run: |
@@ -333,9 +397,32 @@ jobs:
         # The mode bit is ALSO set
         # in the index now, and an arm in the self-test asserts both, but `bash`
         # is the half that does not depend on a bit Windows keeps dropping.
+        #
+        # TWO WATCHED PARTS, EACH UNDER ITS OWN BUDGET (v4.6.0, 2026-11-03). The
+        # whole binary no longer fits one MAX_BUDGET=600 s window on the Debug
+        # legs: three suites (named below) are about half its wall time. Raising
+        # the cap would weaken hang detection for every suite; splitting keeps the
+        # 600 s window and the same watchdog for each part, so a hang is still
+        # caught inside ten minutes of the part that hung.
+        #   part A = every suite EXCEPT the slow ones. A suite added later lands
+        #            here by default: nothing has to be listed to be run.
+        #   part B = only the slow ones. If one is renamed, part B finds no test
+        #            case and Boost exits 200 ("no test cases matching filter"),
+        #            so a drop is loud, never a silent skip.
+        # Each part gets its own artifact directory (the capture file is named by
+        # the binary, so two hangs would overwrite one another). Both parts always
+        # run; the step fails if either failed.
+        SLOW_SUITES="send_buffer_backpressure_tests vdf_connect_tests vdf_window_reorg_repair_tests"
+        EXCL=""; INCL=""
+        for s in $SLOW_SUITES; do EXCL="${EXCL:+$EXCL:}!$s"; INCL="${INCL:+$INCL,}$s"; done
+        rc=0
         BUDGET_SEC=$(bash scripts/ci_hang_budget.sh)
-        bash scripts/run_with_hang_capture.sh "$BUDGET_SEC" test-hang-artifacts \
-          ./test_dilithion --log_level=test_suite --report_level=short
+        bash scripts/run_with_hang_capture.sh "$BUDGET_SEC" test-hang-artifacts/part-a \
+          ./test_dilithion --run_test="$EXCL" --log_level=test_suite --report_level=short || rc=$?
+        BUDGET_SEC=$(bash scripts/ci_hang_budget.sh)
+        bash scripts/run_with_hang_capture.sh "$BUDGET_SEC" test-hang-artifacts/part-b \
+          ./test_dilithion --run_test="$INCL" --log_level=test_suite --report_level=short || rc=$?
+        [ "$rc" -eq 0 ] || exit "$rc"
         echo "Boost unit tests completed (HD wallet suites INCLUDED and gating)"
 
     # Only produces a file when the hang actually fired; otherwise no-op.
@@ -344,12 +431,27 @@ jobs:
       # (run 33929931137) AND gcc/Release (main run 33887089440). if-no-files-found
       # makes this a no-op on every healthy leg.
       if: always()
-      uses: actions/upload-artifact@v7
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: test-dilithion-hang-stack-${{ matrix.compiler }}-${{ matrix.build_type }}
         path: test-hang-artifacts/
         retention-days: 30
         if-no-files-found: ignore
+
+    # ------------------------------------------------------------------
+    # Coinbase-form regression harnesses.
+    # Four standalone binaries, every mode run as its own process by the
+    # driver, which scores each arm against the hotfix expectation column
+    # (exit class, ARM-START and RESULT lines, needle) and exits non-zero on
+    # any FAIL or on any arm it could not run. They are roster-exempt (kind 4
+    # in scripts/check_roster_completeness.sh), so this step is where they
+    # gate. gcc/Release only, like the standalone suites below: the core
+    # objects are already built, so the cost is link + run.
+    # ------------------------------------------------------------------
+    - name: Empty-vin arm harnesses (driver verdict)
+      if: matrix.compiler == 'gcc' && matrix.build_type == 'Release'
+      run: |
+        make dilcrash_v452_harnesses && bash scripts/dilcrash_v452_arms.sh --expect hotfix
 
     # ------------------------------------------------------------------
     # MERGE 2026-09-05 — this PR's own "Run block-index eviction / UAF
@@ -440,12 +542,120 @@ jobs:
 
     - name: Upload standalone suite logs
       if: always() && matrix.compiler == 'gcc' && matrix.build_type == 'Release'
-      uses: actions/upload-artifact@v7
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: standalone-suite-logs-fast
         path: test-suite-logs/
         retention-days: 14
         if-no-files-found: ignore
+
+  # ==========================================================================
+  # Node-binary guards: real-node-launch regressions that are SLOW (not heavy).
+  #
+  # WHY THIS IS A SEPARATE JOB. "Wallet-preservation guard regression" used to be
+  # a build-and-test step in front of "Run Boost Unit Tests". It launches the real
+  # dilithion-node and dilv-node ~14 times each (every launch pays ~55 s of node
+  # startup+shutdown), ~16 min per leg, and build-and-test's hang watchdog budget
+  # is ceiling - ELAPSED - margin, so that step ate the Boost suite's budget
+  # (run 37769189070: "2977s of the job already spent; budget 383s", healthy
+  # suite killed, exit 137). The guard is NOT weakened: same script, same make
+  # target, same four compiler x build_type legs. It just no longer competes
+  # with the Boost run for one job's clock. Added by PR #151 (fold 4d98d066,
+  # an earlier release).
+  # ==========================================================================
+  node-binary-guards:
+    name: Node Binary Guards (${{ matrix.compiler }}, ${{ matrix.build_type }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+
+    strategy:
+      fail-fast: false
+      matrix:
+        compiler: [gcc, clang]
+        build_type: [Debug, Release]
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        submodules: recursive
+
+    - name: Install dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y \
+          build-essential \
+          cmake \
+          libleveldb-dev \
+          libssl-dev \
+          libboost-test-dev \
+          libminiupnpc-dev \
+          ccache
+
+    - name: Set up compiler
+      run: |
+        if [ "${{ matrix.compiler }}" = "clang" ]; then
+          echo "CC=clang" >> $GITHUB_ENV
+          echo "CXX=clang++" >> $GITHUB_ENV
+        else
+          echo "CC=gcc" >> $GITHUB_ENV
+          echo "CXX=g++" >> $GITHUB_ENV
+        fi
+
+    - name: Build RandomX
+      run: |
+        cd depends/randomx
+        mkdir -p build
+        cd build
+        cmake ..
+        make -j$(nproc)
+
+    - name: Build Dilithium library
+      run: |
+        # Check if dilithium source files exist (they're tracked in repo with HD wallet modifications)
+        if [ ! -f depends/dilithium/ref/sign.c ]; then
+          echo "ERROR: Dilithium source files missing. They should be tracked in the repo."
+          exit 1
+        fi
+        # Create Makefile if it doesn't exist (gitignored but needed for build)
+        if [ ! -f depends/dilithium/ref/Makefile ]; then
+          echo "Creating Dilithium Makefile..."
+          echo 'CC ?= /usr/bin/cc' > depends/dilithium/ref/Makefile
+          echo 'CFLAGS += -Wall -Wextra -Wpedantic -Wmissing-prototypes -Wredundant-decls -Wshadow -Wvla -Wpointer-arith -O3 -fomit-frame-pointer' >> depends/dilithium/ref/Makefile
+          echo 'SOURCES = sign.c packing.c polyvec.c poly.c ntt.c reduce.c rounding.c fips202.c symmetric-shake.c randombytes.c' >> depends/dilithium/ref/Makefile
+          echo '.PHONY: all clean' >> depends/dilithium/ref/Makefile
+          echo 'all:' >> depends/dilithium/ref/Makefile
+          printf '\t$(CC) $(CFLAGS) -DDILITHIUM_MODE=3 -c $(SOURCES)\n' >> depends/dilithium/ref/Makefile
+          echo 'clean:' >> depends/dilithium/ref/Makefile
+          printf '\trm -f *.o\n' >> depends/dilithium/ref/Makefile
+        fi
+        cd depends/dilithium/ref
+        make clean || true
+        make -j$(nproc)
+
+    - name: Wallet-preservation guard regression
+      run: |
+        # An unreadable wallet.dat must never be overwritten by the
+        # create-new-wallet path. Builds both node binaries (both carried the
+        # bug) and drives them against a corrupt wallet. See
+        # scripts/wallet_load_guard_test.sh for the earlier-release wallet-load case this pins.
+        make wallet_load_guard_test -j$(nproc)
+        # A wallet made by a newer Dilithion (DILWLT08) must stop the node with
+        # the "made by a newer Dilithion" message and change nothing.
+        make wallet_newer_format_test -j$(nproc)
+
+    # net_tests: rostered in the full tier (scripts/run_test_suites.sh) and run
+    # nightly by test-suites-full.yml, but NO per-PR job built it, which is how
+    # it rotted into a non-compiling file (register NET-TESTS-DOES-NOT-COMPILE,
+    # fixed by the v4.6.0 hygiene fold). The core objects are already built by
+    # the step above, so the marginal cost is one link + run. One leg is enough:
+    # like the standalone suites, it is compiler- and build_type-agnostic. The
+    # 600 s timeout matches its roster row.
+    - name: Standalone net_tests (builds and passes; cannot rot again)
+      if: matrix.compiler == 'gcc' && matrix.build_type == 'Release'
+      run: |
+        make net_tests -j$(nproc)
+        timeout -k 15 600 ./net_tests
 
   sanitizer-asan:
     name: AddressSanitizer (Memory Safety)
@@ -454,7 +664,7 @@ jobs:
 
     steps:
     - name: Checkout code
-      uses: actions/checkout@v7
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         submodules: recursive
 
@@ -477,6 +687,12 @@ jobs:
         echo "CFLAGS=-fsanitize=address -fno-omit-frame-pointer -g" >> $GITHUB_ENV
         echo "CXXFLAGS=-fsanitize=address -fno-omit-frame-pointer -g -std=c++17" >> $GITHUB_ENV
         echo "LDFLAGS=-fsanitize=address" >> $GITHUB_ENV
+        # Set ONCE for the positive control and the test step, which both export it as
+        # ASAN_OPTIONS. ASan's defaults, pinned because the gate depends on them: leak
+        # detection on, stop at the first memory error, exit 1 rather than abort on a report.
+        # NOT exported as ASAN_OPTIONS itself: scripts/asan_uaf_arms.sh inherits any
+        # ASAN_OPTIONS and runs its arms with leak detection off by design.
+        echo "ASAN_GATE_OPTIONS=detect_leaks=1:halt_on_error=1:abort_on_error=0:exitcode=1" >> $GITHUB_ENV
 
     - name: Build RandomX
       run: |
@@ -513,24 +729,35 @@ jobs:
         make clean
         make test_dilithion -j$(nproc)
 
+    # Proves the test step below CAN fail before trusting its verdict: a small program built
+    # with the same compiler, flags and ASan options must report a heap-use-after-free and a
+    # leak, each with a non-zero exit, and its clean arm must pass. (The deferred-reclamation
+    # arms step further down is a different control: it proves the project's own fixture
+    # reaches the free.)
+    - name: ASan positive control (the job must be able to fail)
+      run: bash scripts/ci/asan_positive_control.sh
+
     - name: Run ASan Tests
       run: |
         # Phase 8: Run tests with ASan to detect memory errors
         # Skip HD wallet tests - BUG-77 (GetNewHDAddress hangs)
+        #
+        # No `|| true`. It was here from the day this job was added (e3e4f9c2, 2025-12-02) until
+        # v4.6.0, so this step could fail on neither a failing case nor an ASan report.
+        # sanitizer_gate.sh fails it on a failed or aborted case, a run that never reached
+        # Boost's "passed" summary, a non-zero exit, or ANY AddressSanitizer or LeakSanitizer
+        # report, and prints each signal on its own.
         echo "Running tests with AddressSanitizer..."
-        ./test_dilithion --log_level=test_suite --report_level=short --run_test='!wallet_hd_tests:!rpc_hd_wallet_tests:!hd_wallet_standalone_tests' || true
-        echo "✅ ASan tests completed (check output above for memory errors)"
+        bash scripts/ci/sanitizer_gate.sh asan asan_test.log ./test_dilithion --log_level=test_suite --report_level=short --run_test='!wallet_hd_tests:!rpc_hd_wallet_tests:!hd_wallet_standalone_tests'
 
     # PR #129 MEDIUM-5: run the eviction/UAF suite under ASan specifically.
     # Tests 6 and 7b contain use-after-free probes that are inert without
     # -fsanitize=address — the plain build cannot detect the very defect class
     # this suite exists for, so a green run outside ASan proves little.
     #
-    # NO `|| true` here, unlike the step above. This suite is the regression net
-    # for a UAF that shipped in v4.5.0; if ASan trips in it, CI must go red
-    # rather than print a tick and move on. (The `|| true` on test_dilithion
-    # above is pre-existing and deliberately left alone — changing it is a
-    # separate decision about the whole suite, not this PR's to make.)
+    # NO `|| true` here. This suite is the regression net for a UAF that shipped
+    # in an earlier release; if ASan trips in it, CI must go red rather than print a tick and
+    # move on. (The test_dilithion step above also gates since v4.6.0.)
     - name: Run eviction/UAF regression suite under ASan
       run: |
         make headers_manager_to_chain_selector_wiring_tests -j$(nproc)
@@ -559,6 +786,21 @@ jobs:
         # must FAIL rather than skip the trap arms and print a tick.
         REQUIRE_ASAN=1 bash scripts/asan_uaf_arms.sh
 
+    # CNode lifetime (CNODE-LIFETIME-WINDOW-IN-NORMAL-OPERATION). The control
+    # and h2-forced arms MUST trap with a heap-use-after-free at their own access
+    # site (the build can see a CNode used after the reaper freed it); the
+    # production-thread arms (h2-wire, h2-wire --handlers=push, h1-race, h1-fornode,
+    # f2-broadcast, stop-drain/leak, stop-closethrow, stop-unwind, stop-unjoined,
+    # f4-throwlog) MUST be clean and REACH; release-underflow MUST die of SIGABRT.
+    # The driver first checks its own judge on fixture logs, and refuses a verdict
+    # from a build without the sanitizer. Every object on the link line is compiled with this
+    # job's CXXFLAGS (-fsanitize=address; Makefile `CXXFLAGS ?=` and the
+    # %_fdsettest.o rule), connman_fdsettest.o and node.o included.
+    - name: CNode lifetime ASan arms (the driver decides which rows must trap)
+      run: |
+        make cnode_uaf_arms -j$(nproc)
+        bash scripts/cnode_uaf_arms.sh ./cnode_uaf_arms cnode_uaf_logs
+
   sanitizer-ubsan:
     name: UndefinedBehaviorSanitizer
     runs-on: ubuntu-24.04
@@ -566,7 +808,7 @@ jobs:
 
     steps:
     - name: Checkout code
-      uses: actions/checkout@v7
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         submodules: recursive
 
@@ -665,7 +907,7 @@ jobs:
 
     steps:
     - name: Checkout code
-      uses: actions/checkout@v7
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         submodules: recursive
 
@@ -688,6 +930,12 @@ jobs:
         echo "CFLAGS=-fsanitize=thread -fno-omit-frame-pointer -g" >> $GITHUB_ENV
         echo "CXXFLAGS=-fsanitize=thread -fno-omit-frame-pointer -g -std=c++17" >> $GITHUB_ENV
         echo "LDFLAGS=-fsanitize=thread" >> $GITHUB_ENV
+        # Set ONCE for the positive control and the test step, so they cannot drift. The
+        # values are TSan's defaults, pinned because the gate depends on them: keep running
+        # after a report (every report in one run is listed), exit 66 if anything was
+        # reported, and report thread leaks. second_deadlock_stack adds the second stack to a
+        # lock-order-inversion report.
+        echo "TSAN_OPTIONS=halt_on_error=0 exitcode=66 report_thread_leaks=1 second_deadlock_stack=1" >> $GITHUB_ENV
 
     - name: Build RandomX (NOT instrumented)
       run: |
@@ -773,22 +1021,89 @@ jobs:
           exit 1
         fi
 
+    # Proves this job CAN fail before trusting its verdict: a two-thread counter built with the
+    # same compiler, flags and TSAN_OPTIONS must report a data race and exit non-zero, and its
+    # mutex-guarded twin must pass clean.
+    - name: TSan positive control (the job must be able to fail)
+      run: bash scripts/ci/tsan_positive_control.sh
+
     - name: Run TSan Tests
       run: |
         # Phase 8: Run tests with TSan to detect data races
         # Skip HD wallet tests - BUG-77 (GetNewHDAddress hangs)
+        #
+        # No `|| true`. It was here from the day this job was added (e3e4f9c2, 2025-12-02) until
+        # v4.6.0, so this step could fail on neither a failing case nor a TSan report.
+        # sanitizer_gate.sh fails it on a failed or aborted case, a run that never reached
+        # Boost's "passed" summary, a non-zero exit, or ANY ThreadSanitizer report (thread
+        # leaks included), and prints each signal on its own.
         echo "Running tests with ThreadSanitizer..."
-        ./test_dilithion --log_level=test_suite --report_level=short --run_test='!wallet_hd_tests:!rpc_hd_wallet_tests:!hd_wallet_standalone_tests' || true
-        echo "✅ TSan tests completed (check output above for data races)"
+        bash scripts/ci/sanitizer_gate.sh tsan tsan_test.log ./test_dilithion --log_level=test_suite --report_level=short --run_test='!wallet_hd_tests:!rpc_hd_wallet_tests:!hd_wallet_standalone_tests'
+
+    # CNode lifetime arms under TSan (lane M F9). Same driver: the control MUST
+    # trap (sleep-ordered, so TSan has no happens-before edge to hide it), the
+    # production-thread arms MUST be clean. Reuses this job's instrumented objects;
+    # one extra test object and about two and a half minutes of arm time.
+    - name: CNode lifetime TSan arms (the driver decides which rows must trap)
+      run: |
+        make cnode_uaf_arms -j$(nproc)
+        bash scripts/cnode_uaf_arms.sh ./cnode_uaf_arms cnode_uaf_tsan_logs
+
+    # DNA collector result-field race (R5-6.1). The race case lives in the standalone
+    # dna_propagation_tests binary (eb93f1d6), which the test_dilithion step above never
+    # runs, so reverting the result-field locking failed no CI job. This builds it with
+    # this job's TSan flags and runs ONLY that case through the same gate. The binary is a
+    # hand-rolled harness, not Boost: --only=<case> selects exactly one case and a name that
+    # matches nothing exits 1, and GATE_PASS_PATTERN tells the gate which summary line
+    # stands in for Boost's "has passed" line (the harness prints it only when >= 1 case was
+    # selected and every selected case passed). Local proof it is not vacuous:
+    # lanes/DNARACE/TSAN_RESULT_2026-10-30.md (BASE 59 reports RED, FIX 0 GREEN).
+    - name: DNA collector result-field race under TSan (dna_propagation_tests, one case)
+      run: |
+        make dna_propagation_tests -j$(nproc)
+        GATE_PASS_PATTERN='^DNA_PROPAGATION_SELECTED_PASSED: [1-9][0-9]* case' \
+          bash scripts/ci/sanitizer_gate.sh tsan dna_race_tsan.log ./dna_propagation_tests \
+          --only=dna_collector_result_readers_vs_worker_and_restart_are_race_free
+
+    # NETH-4 fold R6 (item 14): the two lock-order TSan runners were manual (run by COORD in WSL). A check with
+    # no caller is a file, not a check, and the A-1 publish-race control is visible ONLY to the fork-stage
+    # runner (test_dilithion's R5 arm survives that mutant), so both run here. Each runner refuses a binary
+    # without the TSan runtime, fails on any unexpected inversion / data race / DEADLOCK-WATCHDOG (rc 97), and
+    # fails if a paired CONTROL does not fire. --self-test first proves the report classifier on fixtures.
+    - name: Fork stage lock <-> cs_main lock-order arms (TSan runner)
+      run: |
+        bash scripts/run_fork_stage_lock_order_tsan.sh --self-test
+        make fork_stage_lock_order_tsan_tests -j$(nproc)
+        bash scripts/run_fork_stage_lock_order_tsan.sh
+
+    - name: P2P-14/15 cs_headers <-> cs_main lock-inversion arms (TSan runner)
+      run: |
+        bash scripts/run_p2p14_lock_inversion_tsan.sh --self-test
+        make p2p14_lock_inversion_tsan_tests -j$(nproc)
+        bash scripts/run_p2p14_lock_inversion_tsan.sh
+
+    # ForkCandidate::GetExpectedHashAtHeight against UpdateExpectedHash (v4.6.0 headers/fetch base). The stale-entry
+    # clear and the request loop read the candidate's expected hash on the Tick thread while the block-processing
+    # thread rewrites it; the race arm must report 0 data races. The driver runs its plain-int canary first (TSan
+    # MUST report it 3/3, the plain build MUST exit 0 10/10), --self-test proves its report classifier on fixtures.
+    - name: ForkCandidate expected-hash read vs write arms (TSan runner)
+      run: |
+        bash scripts/run_fork_candidate_expected_hash_tsan.sh --self-test
+        make fork_candidate_expected_hash_tsan_tests -j$(nproc)
+        bash scripts/run_fork_candidate_expected_hash_tsan.sh
 
   static-analysis:
     name: Static Analysis
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    # 15 -> 30 (e8fad1b9 added the cap as a 6-hour-hang guard, sized when src/
+    # was smaller). The cppcheck step is advisory, yet hitting the cap CANCELLED
+    # the whole run (CI 42f945c7: 15m15s). -j below is the real fix; the cap stays
+    # as the hang guard, with headroom.
+    timeout-minutes: 30
 
     steps:
     - name: Checkout code
-      uses: actions/checkout@v7
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
     - name: Install analysis tools
       run: |
@@ -803,7 +1118,7 @@ jobs:
 
     - name: Run cppcheck
       run: |
-        cppcheck --enable=all --suppress=missingIncludeSystem \
+        cppcheck -j$(nproc) --enable=all --suppress=missingIncludeSystem \
                  --suppress=unusedFunction \
                  --error-exitcode=1 \
                  src/ || echo "⚠️ cppcheck found issues (non-blocking)"
@@ -820,7 +1135,7 @@ jobs:
 
     steps:
     - name: Checkout code
-      uses: actions/checkout@v7
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
     - name: Install codespell
       run: |
@@ -842,11 +1157,16 @@ jobs:
   coverage:
     name: Code Coverage (LCOV)
     runs-on: ubuntu-24.04
-    timeout-minutes: 45  # Reduced after skipping slow wallet_hd_tests (BUG-77)
+    # 45 -> 70. The cap is a hang guard (kept), but a normal run is ~20-22 min of
+    # tests plus ~6 min build, i.e. no headroom for a slow runner. Runs 37788177734
+    # and 37789961760 were CANCELLED at the cap with every suite uniformly 1.6-2x
+    # slower (vdf_connect_tests 644 s vs ~310 s); runner variance, not code.
+    # Coverage is not reduced. (Previously: "Reduced after skipping slow wallet_hd_tests (BUG-77)".)
+    timeout-minutes: 70
 
     steps:
     - name: Checkout code
-      uses: actions/checkout@v7
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         submodules: recursive
 
@@ -922,6 +1242,7 @@ jobs:
       run: |
         # Run Boost unit tests to generate coverage data
         # Skip HD wallet tests - BUG-77 (GetNewHDAddress hangs)
+        # `|| true` ON PURPOSE: this job measures coverage, NOT tests; test verdicts are gated by build-and-test, ASan, UBSan and TSan.
         ./test_dilithion --log_level=test_suite --report_level=short --run_test='!wallet_hd_tests:!rpc_hd_wallet_tests:!hd_wallet_standalone_tests' || true
 
         # Verify .gcda files were generated
@@ -959,14 +1280,14 @@ jobs:
         echo "✅ Coverage report generated"
 
     - name: Upload coverage report
-      uses: actions/upload-artifact@v7
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: coverage-report
         path: coverage-report/
         retention-days: 30
 
     - name: Upload coverage to Codecov
-      uses: codecov/codecov-action@v7
+      uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
       with:
         files: ./coverage-filtered.info
         flags: unittests
@@ -983,12 +1304,12 @@ jobs:
 
     steps:
     - name: Checkout code
-      uses: actions/checkout@v7
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         submodules: recursive
 
     - name: Install Python
-      uses: actions/setup-python@v7
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
       with:
         python-version: '3.10'
 
@@ -1051,7 +1372,7 @@ jobs:
 
     steps:
     - name: Checkout code
-      uses: actions/checkout@v7
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         submodules: recursive
 
@@ -1107,7 +1428,7 @@ jobs:
 
     steps:
     - name: Checkout code
-      uses: actions/checkout@v7
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         submodules: recursive
 
@@ -1138,6 +1459,21 @@ jobs:
 
         echo "✅ All dependencies verified"
 
+    - name: Release workflow guards (blocking steps, pins and permissions, version stamp and clean-tree scripts)
+      # Every release workflow must run its BLOCKING checks on every release path (tag push AND dispatch with build_ref), and the two
+      # scripts they call must keep working. Test first (fixtures), then the real workflows. v4.6.0 tag run, 11 Dec 2026.
+      run: |
+        python3 -c 'import yaml' 2>/dev/null || python3 -m pip install --quiet pyyaml==6.0.3
+        python3 .github/scripts/test_check_release_blocking_steps.py
+        python3 .github/scripts/check_release_blocking_steps.py
+        # Supply chain: every `uses:` pinned to a full commit sha, every workflow has a top-level permissions: block.
+        python3 .github/scripts/test_check_workflow_pins.py
+        python3 .github/scripts/check_workflow_pins.py
+        bash .github/scripts/assert_version_stamp.sh --self-test
+        bash .github/scripts/assert_clean_tree.sh --self-test
+        # The assembler and the download verifier (R2 L-8): offline tests, a stub gh; the real-gh tests skip without gh.
+        python3 -W ignore::ResourceWarning scripts/ci/test_assemble_release.py
+
   documentation:
     name: Documentation Check
     runs-on: ubuntu-24.04
@@ -1145,7 +1481,7 @@ jobs:
 
     steps:
     - name: Checkout code
-      uses: actions/checkout@v7
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
     - name: Check documentation completeness
       run: |
@@ -1173,7 +1509,7 @@ jobs:
 
     steps:
     - name: Checkout code
-      uses: actions/checkout@v7
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         submodules: recursive
 

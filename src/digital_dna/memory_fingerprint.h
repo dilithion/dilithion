@@ -15,6 +15,7 @@
  * - Probing completes in ~5-10 seconds
  */
 
+#include <atomic>
 #include <vector>
 #include <array>
 #include <cstdint>
@@ -50,10 +51,45 @@ struct MemoryFingerprint {
 
 class MemoryFingerprintCollector {
 public:
-    // Collect memory fingerprint (~5-10 seconds)
+    // Collect memory fingerprint (~5-10 seconds). A collect() that is cancelled
+    // (request_cancel()) returns an EMPTY fingerprint promptly; the caller must
+    // discard it.
     MemoryFingerprint collect();
 
+    // Ask a running collect() to stop. Checked between probe sizes and inside
+    // every long inner loop, at intervals of a few milliseconds.
+    // Sequentially consistent on purpose (no explicit memory order on this flag):
+    // the worker's discard gate relies on "saw the cancel => sees collecting_ ==
+    // false", which needs the same ordering as the latency and timing collectors.
+    void request_cancel()
+    {
+        cancel_.store(true);
+    }
+
+    // Clear a previous cancel request. Call ONLY at a serialized start boundary
+    // (no collect() running), never from inside collect().
+    void reset_cancel()
+    {
+        cancel_.store(false);
+    }
+
+    // Test seam: the number of probe sizes collect() has entered so far in the
+    // current/last collect() (reset to 0 at its start). A test waits for it to
+    // reach N before requesting the cancel, so the cancel provably lands inside
+    // the collection phase and not before it.
+    uint32_t probes_entered() const
+    {
+        return probes_entered_.load();
+    }
+
 private:
+    std::atomic<bool> cancel_{false};
+    std::atomic<uint32_t> probes_entered_{0};
+    bool cancelled() const
+    {
+        return cancel_.load();
+    }
+
     // Probe at specific working set size using pointer-chase pattern
     MemoryProbeResult probe_random_access(uint32_t working_set_kb, uint32_t iterations);
 

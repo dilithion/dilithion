@@ -2,7 +2,7 @@
 // Distributed under the MIT software license
 //
 // Phase 3 interface contract for the Bitcoin Core peer/IBD/chain-selection port.
-// Architecture document: .claude/contracts/bitcoin_core_port_architecture.md
+// Architecture document: the Bitcoin Core port architecture (internal)
 //
 // IHeaderProofChecker abstracts the chain-specific proof check (RandomX PoW
 // for DIL, VDF for DilV) behind a single interface. HeadersSync (Phase 3)

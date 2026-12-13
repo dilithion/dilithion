@@ -37,6 +37,9 @@
 
 #include <node/blockchain_storage.h>
 #include <node/block_processing.h>
+#include <node/getheaders_reply.h>
+#include <node/dna_broadcast.h>
+#include <node/startup_rejudge.h>  // HOSTLOOP C5: startup re-judgement
 #include <node/mempool.h>
 #include <node/utxo_set.h>
 #include <node/chainstate_integrity_monitor.h>  // v4.4 Block 8
@@ -79,6 +82,7 @@
 #include <core/chainparams.h>
 #include <consensus/pow.h>
 #include <consensus/chain.h>
+#include <consensus/reorg_wal.h>   // CReorgWAL::DiscardRecordFiles (-reindex)
 #include <consensus/validation.h>  // CRITICAL-3 FIX: For CBlockValidator
 #include <dfmp/dfmp.h>             // DFMP: Fair Mining Protocol
 #include <dfmp/identity_db.h>      // DFMP: Identity persistence
@@ -86,17 +90,20 @@
 #include <dfmp/mik_registration_file.h>  // Persistent MIK registration PoW
 #include <node/registration_manager.h>   // v4.0.18: first-time registration state machine
 #include <util/chain_reset.h>      // --reset-chain helper
+#include <node/chain_migration.h> // chain-relaunch genesis-mismatch migration
 #include <consensus/tx_validation.h>  // BUG #108 FIX: For CTransactionValidator
 #include <consensus/signature_batch_verifier.h>  // Phase 3.2: Batch signature verification
 #include <consensus/chain_verifier.h>  // Chain integrity validation (Bug #17)
 #include <index/tx_index.h>            // PR-3: optional transaction index
 #include <index/coinstatsindex.h>      // PR-BA-2: optional UTXO-set stats index
+#include <index/index_teardown.h>      // panel 16b8b807 L1: scope-exit index teardown
 #include <node/mempool_persist.h>      // PR-MP-2: mempool persistence (DumpMempool / LoadMempool)
 #include <policy/fees.h>               // PR-EF-2: CBlockPolicyEstimator + g_fee_estimator
 #include <policy/fee_persist.h>        // PR-EF-2: fee_estimates.dat (DumpFeeEstimates / LoadFeeEstimates)
 #include <consensus/validation.h>      // PR-EF-2: DeserializeBlockTransactions for the connect callback
 #include <crypto/randomx_hash.h>
 #include <util/logging.h>  // Bitcoin Core-style logging
+#include <util/test_log_knob.h>
 #include <util/stacktrace.h>  // Phase 2.2: Crash diagnostics
 #include <util/pidfile.h>  // STRESS TEST FIX: Stale lock detection
 #include <util/system.h>  // EnsureDataDirExists for first-run setup
@@ -108,6 +115,7 @@
 #include <digital_dna/verification_manager.h>  // Phase 2: DNA Verification & Attestation
 #include <digital_dna/dna_verification.h>       // Phase 3: Verification status for DFMP v3.4
 #include <digital_dna/sample_rate_limiter.h>   // Phase 1 propagation: receive-side rate limit
+#include <node/wallet_rescan_policy.h>
 #include <attestation/seed_attestation.h>       // Phase 2+3: Seed-attested MIK registration
 #include <net/asn_database.h>                    // Phase 2+3: ASN database for datacenter IP check
 #include <util/strencodings.h>                   // HexStr, ParseHex
@@ -291,7 +299,7 @@ static int ConnectAndHandshake(const NetProtocol::CAddress& addr, bool manual = 
     if (!g_node_context.connman || !g_node_context.peer_manager) {
         return -1;
     }
-    CNode* pnode = g_node_context.connman->ConnectNode(addr, manual);
+    auto pnode = g_node_context.connman->ConnectNode(addr, manual);
     if (!pnode) {
         return -1;
     }
@@ -329,6 +337,21 @@ extern std::atomic<bool> g_utxo_sync_enabled;
 
 // Global async broadcaster pointer (initialized in main)
 CAsyncBroadcaster* g_async_broadcaster = nullptr;
+
+// v4.6.0 lane E fold (E6): QuiesceAndDetach() nulls g_node_context's pointers
+// to main's try-scope locals; these are this main's LEGACY copies of the same
+// locals, which nothing nulled -- they dangled once main's scope unwound. It
+// runs inside the same cs_main critical section as the NodeContext detach, on
+// the normal path (DETACH_ALL) and in every NodeQuiesceGuard (that guard's own
+// field). Defined HERE because each TU carries its own NodeState layout.
+// scripts/check_shutdown_order.sh pins its body and its registration.
+static void DetachLegacyNodeState(unsigned fields) noexcept {
+    if (fields & NodeContext::DETACH_RPC_SERVER) g_node_state.rpc_server = nullptr;
+    if (fields & NodeContext::DETACH_HTTP_SERVER) g_node_state.http_server = nullptr;
+    if (fields & NodeContext::DETACH_MINER) g_node_state.miner = nullptr;
+    if (fields & NodeContext::DETACH_WALLET) g_node_state.wallet = nullptr;
+    if (fields & NodeContext::DETACH_ASYNC_BROADCASTER) g_async_broadcaster = nullptr;
+}
 
 // v4.0.17: Pending miner-win notifications. Pushed by the block-submit
 // handler when our mined block initially becomes tip; consumed by the
@@ -383,21 +406,19 @@ static void BroadcastDNASample(const digital_dna::DigitalDNA& dna) {
             dna_data, envelope.signature);
     }
 
-    auto nodes = g_node_context.connman->GetNodes();
     int sent = 0;
     int signed_sent = 0;
-    for (auto* n : nodes) {
-        if (!n || !n->IsConnected()) continue;
+    ForEachConnectedPeerSnapshot(*g_node_context.connman, [&](const DnaPeerSnapshot& n) {
         auto msg = g_node_context.message_processor->CreateDNAIdentResMessage(
             dna.mik_identity, true, dna_data,
             have_signed ? &envelope : nullptr,
-            n->nVersion);
-        g_node_context.connman->PushMessage(n->id, msg);
+            n.nVersion);
+        g_node_context.connman->PushMessage(n.id, msg);
         ++sent;
-        if (have_signed && n->nVersion >= NetProtocol::DNA_SMP1_MIN_PROTOCOL_VERSION) {
+        if (have_signed && n.nVersion >= NetProtocol::DNA_SMP1_MIN_PROTOCOL_VERSION) {
             ++signed_sent;
         }
-    }
+    });
     std::cout << "[DNA] Broadcast identity to " << sent << " peers";
     if (have_signed) {
         std::cout << " (" << signed_sent << " signed, "
@@ -520,30 +541,59 @@ bool IsInitialBlockDownload() {
     return false;
 }
 
+// v4.6.0 lane E fold (E3): the signal SignalHandler received, so the main loop
+// -- not the handler -- can log it. A signal handler may touch only lock-free
+// atomics (C++17 [support.signal]); both stores it makes are asserted so.
+static std::atomic<int> g_shutdown_signal{0};
+static_assert(std::atomic<int>::is_always_lock_free, "SignalHandler stores g_shutdown_signal");
+static_assert(std::atomic<bool>::is_always_lock_free, "SignalHandler stores g_node_state.running");
+
+// Logs the signal that requested shutdown, ONCE, from the main thread after
+// the main loop saw the flag (E3: the handler itself does no I/O).
+static void LogShutdownSignal() {
+    const int sig = g_shutdown_signal.exchange(0);
+    if (sig != 0) {
+        LogPrintf(ALL, INFO, "Received signal %d, shutting down gracefully...", sig);
+        std::cout << "\nReceived signal " << sig << ", shutting down gracefully..." << std::endl;
+    }
+}
+
 // Signal handler for graceful shutdown
 void SignalHandler(int signal) {
-    LogPrintf(ALL, INFO, "Received signal %d, shutting down gracefully...", signal);
-    std::cout << "\nReceived signal " << signal << ", shutting down gracefully..." << std::endl;
+    // v4.6.0 lane E fold (E3): FLAG STORES ONLY -- no call of any kind. This
+    // used to LogPrintf and write std::cout before setting the flag. The
+    // logger's mutex is a non-recursive std::mutex, so a POSIX signal landing
+    // on a thread already inside LogPrintf deadlocked in the handler before
+    // shutdown was ever requested, and the node then ignored SIGTERM until
+    // SIGKILL. The "Received signal" line is now written by LogShutdownSignal()
+    // when the main loop sees the flag. scripts/check_shutdown_order.sh (rule
+    // 7) rejects any statement here other than these two stores.
+    //
+    // v4.6.0 lane E, item E5 (the RPC-lifecycle Stop() re-entrancy row):
+    // REQUEST shutdown, never PERFORM it. This handler used to call rpc_server->Stop(),
+    // http_server->Stop() (and, on DIL, miner->StopMining()) itself -- on the
+    // console-control thread on Windows, inside an async signal on POSIX.
+    //   * It raced main's own Stop() calls: whichever caller lost returned
+    //     without waiting for the winner's joins, so main walked into index
+    //     release and database close with an RPC request still executing.
+    //   * It dereferenced g_node_state pointers to main's LOCALS, which dangle
+    //     once main's scope unwinds -- a second Ctrl-C late in shutdown was a
+    //     use-after-free.
+    //   * On POSIX it joined threads and took mutexes inside a signal handler.
+    //     With CRPCServer::Stop() now idempotent-with-wait, a signal landing on
+    //     the main thread while main is inside Stop() would self-deadlock.
+    // main's shutdown sequence stops every one of them, in order, once the
+    // main loop sees this flag. Bitcoin Core's handler likewise does only
+    // async-signal-safe work to request shutdown (a flag store in older
+    // releases, a token-pipe write in current ones) and does no logging.
+    g_shutdown_signal = signal;
     g_node_state.running = false;
-
-        if (g_node_state.rpc_server) {
-            g_node_state.rpc_server->Stop();
-            std::cout << " ✓" << std::endl;
-        }
-    if (g_node_state.miner) {
-        g_node_state.miner->StopMining();
-    }
-    if (g_node_state.p2p_socket) {
-        g_node_state.p2p_socket->Close();
-    }
-    if (g_node_state.http_server) {
-        g_node_state.http_server->Stop();
-    }
 }
 
 // Parse command line arguments
 struct NodeConfig {
     bool testnet = false;
+    bool mute_block_announce = false;  // --regtest-mute-block-announce (refused unless --regtest)
     bool regtest = false;  // Phase 5: regression-test mode (isolated network)
     std::string datadir = "";       // Will be set based on network
     uint16_t rpcport = 0;           // Will be set based on network
@@ -563,6 +613,23 @@ struct NodeConfig {
     bool reindex = false;           // Phase 4.2: Rebuild block index from blocks on disk
     bool rescan = false;            // Phase 4.2: Rescan wallet transactions
     bool reset_chain = false;       // --reset-chain: wipe chain-derived state, keep wallet/MIK
+    // --- Chain-relaunch migration (automatic genesis-mismatch reset) ---------
+    // When the chain is relaunched on a fresh genesis, an updated binary meets a
+    // datadir holding the OLD chain. The node DETECTS that by default, but does
+    // NOT delete anything: it reports what it found and exits unless the
+    // operator passes --allow-chain-migration. With that flag it wipes
+    // chain-derived state (wallet.dat and mik_registration.dat preserved) and
+    // syncs the new chain. This comment used to say the wipe happened "by
+    // default ... unattended", which is the pre-opt-in contract.
+    // See node/chain_migration.h.
+    bool no_chain_migration = false;      // --no-chain-migration: refuse the auto-reset and EXIT instead
+    bool backup_chain_on_migration = false; // --backup-chain-on-migration: rename the old chain dirs
+    bool skip_chain_migration_check = false;  // --skip-chain-migration-check: downgrade an INDETERMINATE
+                                            // verdict to a warning. Does NOT switch detection
+                                            // off, and does NOT prevent deletion.
+    bool allow_chain_migration = false;     // --allow-chain-migration: CONSENT to unattended
+                                            // deletion of chain state on a PROVEN mismatch.
+                                            // Without it a proven mismatch refuses and exits.
     bool txindex_enabled = false;   // --txindex / -txindex: enable transaction index (PR-3)
     bool coinstatsindex_enabled = false;   // --coinstatsindex / -coinstatsindex: enable UTXO-set stats index (PR-BA-2)
     bool persistmempool = true;     // --persistmempool=<0|1>: save/restore mempool across restarts (PR-MP-2; default ON)
@@ -592,6 +659,7 @@ struct NodeConfig {
     // with no passphrase. --require-seed-key-encryption is kept as a no-op alias
     // (it now matches the default) so existing deploy scripts don't break.
     bool allow_plaintext_seed_key = false; // --allow-plaintext-seed-key: LP-13 CL-1 opt-out of default-on encryption
+    Attestation::SeedIntent attestation_seed = Attestation::SeedIntent::UNDECLARED; // --attestation-seed=<0|1> (RPCH L288): declare whether this node is an attestation seed
     int max_connections = 0;         // --maxconnections: Maximum peer connections (0 = default 125)
     int max_connections_per_ip = 2;  // --max-connections-per-ip: Max inbound per IP (default 2, range 1-64)
     int attestation_rate_limit = 1;  // --attestation-rate-limit: Max attestations per /24 subnet per day
@@ -610,6 +678,11 @@ struct NodeConfig {
             }
             else if (arg == "--regtest") {
                 regtest = true;
+            }
+            else if (arg == "--regtest-mute-block-announce") {
+                // Regression-test knob: this node still serves headers on request but pushes no block
+                // announcement (the silent-peer shape the stale-tip backstop is proven against).
+                mute_block_announce = true;
             }
             else if (arg.find("--datadir=") == 0) {
                 datadir = arg.substr(10);
@@ -763,6 +836,36 @@ struct NodeConfig {
                 // preserve wallet.dat and mik_registration.dat. Exits after reset.
                 reset_chain = true;
             }
+            else if (arg == "--no-chain-migration") {
+                // Chain-relaunch escape hatch: if this datadir turns out to hold a
+                // DIFFERENT chain than this binary, report it and EXIT rather than
+                // resetting chain state automatically. Nothing is deleted.
+                no_chain_migration = true;
+            }
+            else if (arg == "--allow-chain-migration") {
+                // CONSENT to unattended deletion on a PROVEN chain mismatch.
+                // Without it, a proven mismatch is announced in full and the
+                // node exits, deleting nothing. This binary ships no new
+                // genesis, so it has no relaunch to migrate across: a proven
+                // mismatch here is far more likely to be the wrong --datadir.
+                allow_chain_migration = true;
+            }
+            else if (arg == "--backup-chain-on-migration") {
+                // On an automatic chain-relaunch migration, RENAME the old chain
+                // directories into <datadir>/old-chain-<epoch>/ instead of deleting
+                // them. A rename needs no extra disk space and is reversible.
+                backup_chain_on_migration = true;
+            }
+            else if (arg == "--skip-chain-migration-check") {
+                // Release valve for an Indeterminate verdict ONLY: it downgrades
+                // "cannot verify this datadir -> refuse to start" into a loud
+                // warning. It does NOT switch detection off -- a PROVEN mismatch
+                // is still migrated IF --allow-chain-migration is given. It is
+                // NOT a no-delete switch, and it is not needed as one: nothing
+                // is deleted without --allow-chain-migration, including
+                // finishing an interrupted reset.
+                skip_chain_migration_check = true;
+            }
             else if (arg.find("--shutdowntimeout=") == 0) {
                 try {
                     shutdown_timeout = std::stoi(arg.substr(18));
@@ -802,6 +905,20 @@ struct NodeConfig {
                 // LP-7 L1 (opt-in, default OFF): refuse mining/spending while the HD
                 // seed is still plaintext-at-rest. Default behavior is warn-only.
                 require_seed_migration = true;
+            }
+            else if (arg.find("--attestation-seed=") == 0) {
+                // RPCH L288: explicit seed declaration. =1 requires a usable key
+                // and a --externalip matching a configured seed; =0 opts out of
+                // the fail-loud check for a node that carries a key but is not a seed.
+                const std::string v = arg.substr(19);
+                if (v == "1") {
+                    attestation_seed = Attestation::SeedIntent::DECLARED_SEED;
+                } else if (v == "0") {
+                    attestation_seed = Attestation::SeedIntent::DECLARED_NOT_SEED;
+                } else {
+                    std::cerr << "ERROR: --attestation-seed= requires 0 or 1" << std::endl;
+                    return false;
+                }
             }
             else if (arg == "--generate-seed-key") {
                 // LP-13: explicit opt-in to mint a NEW seed attestation consensus
@@ -854,6 +971,13 @@ struct NodeConfig {
                 // Manual external IP for port forwarding (when UPnP fails/unavailable)
                 external_ip = arg.substr(13);
                 upnp_prompted = true;  // Don't prompt for UPnP if using manual IP
+            }
+            else if (const int buffer_rc = NetBackpressure::ApplyBufferArg(arg); buffer_rc != 0) {
+                // NETH-2: --maxsendbuffer=<KB> / --maxreceivebuffer=<KB> (Core -maxsendbuffer / -maxreceivebuffer)
+                if (buffer_rc < 0) {
+                    std::cerr << "Error: Invalid buffer size (KB, 1-1048576): " << arg << std::endl;
+                    return false;
+                }
             }
             else if (arg.find("--maxconnections=") == 0) {
                 // Maximum peer connections (for limiting connections during sync)
@@ -913,6 +1037,10 @@ struct NodeConfig {
                 return false;
             }
         }
+        if (mute_block_announce && !regtest) {
+            std::cerr << "--regtest-mute-block-announce is only accepted together with --regtest" << std::endl;
+            return false;
+        }
         return true;
     }
 
@@ -953,12 +1081,44 @@ struct NodeConfig {
         std::cout << "                          Preserves wallet.dat and mik_registration.dat" << std::endl;
         std::cout << "                          so miners do NOT re-solve the registration PoW." << std::endl;
         std::cout << "                          Add --yes to skip the confirmation prompt." << std::endl;
+        std::cout << "  --no-chain-migration  Belt-and-braces refusal. Nothing is deleted without" << std::endl;
+        std::cout << "                          --allow-chain-migration anyway, so on a default" << std::endl;
+        std::cout << "                          command line this flag changes nothing; it also" << std::endl;
+        std::cout << "                          refuses to FINISH an interrupted reset. Kept for" << std::endl;
+        std::cout << "                          operators who want the refusal stated explicitly." << std::endl;
+        std::cout << "  --allow-chain-migration" << std::endl;
+        std::cout << "                          CONSENT to chain state being DELETED automatically" << std::endl;
+        std::cout << "                          if this data directory is proven to hold a different" << std::endl;
+        std::cout << "                          chain than this binary. WITHOUT this flag a proven" << std::endl;
+        std::cout << "                          mismatch is reported in full and the node exits," << std::endl;
+        std::cout << "                          deleting nothing. Only needed across a genuine chain" << std::endl;
+        std::cout << "                          relaunch; this build ships no new genesis, so a" << std::endl;
+        std::cout << "                          mismatch here is most likely the wrong --datadir." << std::endl;
+        std::cout << "  --skip-chain-migration-check" << std::endl;
+        std::cout << "                          Downgrade an INDETERMINATE verdict (\"cannot verify" << std::endl;
+        std::cout << "                          this data directory\") from a refusal to a warning," << std::endl;
+        std::cout << "                          and start anyway. Use only if the check reports it" << std::endl;
+        std::cout << "                          cannot verify your data directory and you are certain" << std::endl;
+        std::cout << "                          the chain in it is correct." << std::endl;
+        std::cout << "                          This does NOT switch the check off: the scan still" << std::endl;
+        std::cout << "                          runs. It is NOT a no-delete switch either -- but it" << std::endl;
+        std::cout << "                          is not needed as one: nothing is deleted without" << std::endl;
+        std::cout << "                          --allow-chain-migration, including finishing an" << std::endl;
+        std::cout << "                          interrupted reset." << std::endl;
+        std::cout << "  --backup-chain-on-migration" << std::endl;
+        std::cout << "                          On an automatic chain-relaunch migration, move the old" << std::endl;
+        std::cout << "                          chain directories to <datadir>/old-chain-<timestamp>/" << std::endl;
+        std::cout << "                          instead of deleting them (rename; no extra disk used)." << std::endl;
         std::cout << "  --relay-only          Relay-only mode: skip wallet (for seed nodes)" << std::endl;
         std::cout << "  --public-api          Enable public REST API for light wallets (seed nodes)" << std::endl;
         std::cout << "  --require-seed-migration  Refuse to mine/spend while the wallet's HD seed is" << std::endl;
         std::cout << "                          still stored UNENCRYPTED at rest (fixed bug LP-7)." << std::endl;
         std::cout << "                          Default is warn-only; this opt-in flag hard-gates the" << std::endl;
         std::cout << "                          node until you unlock once to complete the upgrade." << std::endl;
+        std::cout << "  --attestation-seed=<0|1>  Declare whether this node is an attestation seed." << std::endl;
+        std::cout << "                          1: must hold a seed key and --externalip must match a configured seed." << std::endl;
+        std::cout << "                          0: carry a key without being a seed (skips the externalip check)." << std::endl;
+        std::cout << "                          Unset: a key plus an unmatched --externalip is a startup error." << std::endl;
         std::cout << "  --generate-seed-key   Permit minting a NEW seed attestation key if none exists" << std::endl;
         std::cout << "                          (first-time provision only; otherwise the node fails loud)." << std::endl;
         std::cout << "                          Set " << Attestation::SEED_KEY_PASSPHRASE_ENV << " to encrypt it at rest." << std::endl;
@@ -979,6 +1139,8 @@ struct NodeConfig {
         std::cout << "  --no-upnp             Disable UPnP (don't prompt)" << std::endl;
         std::cout << "  --externalip=<ip>     Your public IP (for manual port forwarding)" << std::endl;
         std::cout << "  --maxconnections=<n>  Maximum peer connections (default: 125)" << std::endl;
+        std::cout << "  --maxsendbuffer=<KB>  Per-peer send buffer bound before the peer is not served (default: 1000)" << std::endl;
+        std::cout << "  --maxreceivebuffer=<KB>  Per-peer unprocessed-receive bound before the peer is not read (default: 5000)" << std::endl;
         std::cout << "  --max-connections-per-ip=<n>" << std::endl;
         std::cout << "                        Max inbound connections per IP (default: 2, range: 1-64)" << std::endl;
         std::cout << "  --help, -h            Show this help message" << std::endl;
@@ -1166,7 +1328,7 @@ bool EnsureMIKRegistered(CWallet& wallet, unsigned int nextHeight) {
  * @param mining_address_override Optional address to override wallet address (for --mining-address flag)
  * @return Optional containing template if successful, nullopt if error
  */
-std::optional<CBlockTemplate> BuildMiningTemplate(CBlockchainDB& blockchain, CWallet& wallet, bool verbose = false, const std::string& mining_address_override = "") {
+static std::optional<CBlockTemplate> BuildMiningTemplateUnchecked(CBlockchainDB& blockchain, CWallet& wallet, bool verbose, const std::string& mining_address_override, const TemplateExclusion& excludedTxids) {
     // Get blockchain tip to build on
     uint256 hashBestBlock;
     uint32_t nHeight = 0;
@@ -1322,6 +1484,12 @@ std::optional<CBlockTemplate> BuildMiningTemplate(CBlockchainDB& blockchain, CWa
     std::vector<uint8_t> mikSignature;
     std::vector<uint8_t> mikData;
     bool mikDataIncluded = false;
+    // Where the MIK data sits in the scriptSig, and what is needed to build it again (the
+    // reserved-id re-sign below).
+    size_t mikBegin = 0, mikEnd = 0;
+    bool mikResignRegistration = false;
+    std::vector<uint8_t> mikResignPubkey;
+    uint64_t mikResignNonce = 0;
 
     // Generate MIK if wallet doesn't have one
     if (mikIdentity.IsNull()) {
@@ -1357,8 +1525,13 @@ std::optional<CBlockTemplate> BuildMiningTemplate(CBlockchainDB& blockchain, CWa
                 } else {
                     mikPubkey = regSnap->mikPubkey;
                     uint64_t regNonce = regSnap->regNonce;
+                    mikResignRegistration = true;
+                    mikResignPubkey = mikPubkey;
+                    mikResignNonce = regNonce;
                     if (DFMP::BuildMIKScriptSigRegistration(mikPubkey, mikSignature, regNonce, mikData)) {
+                        mikBegin = scriptSig.size();
                         scriptSig.insert(scriptSig.end(), mikData.begin(), mikData.end());
+                        mikEnd = scriptSig.size();
                         mikDataIncluded = true;
                         if (verbose) {
                             std::cout << "  MIK: Registration (first block with this identity)" << std::endl;
@@ -1368,7 +1541,9 @@ std::optional<CBlockTemplate> BuildMiningTemplate(CBlockchainDB& blockchain, CWa
             } else {
                 // MIK already registered - use reference format
                 if (DFMP::BuildMIKScriptSigReference(mikIdentity, mikSignature, mikData)) {
-                    scriptSig.insert(scriptSig.end(), mikData.begin(), mikData.end());
+                    mikBegin = scriptSig.size();
+                        scriptSig.insert(scriptSig.end(), mikData.begin(), mikData.end());
+                        mikEnd = scriptSig.size();
                     mikDataIncluded = true;
                     if (verbose) {
                         std::cout << "  MIK: Reference (identity already registered)" << std::endl;
@@ -1519,6 +1694,7 @@ std::optional<CBlockTemplate> BuildMiningTemplate(CBlockchainDB& blockchain, CWa
 
         for (const auto& tx : candidateTxs) {
             if (tx->IsCoinBase()) continue;
+            if (excludedTxids.Excludes(tx->GetHash())) continue;  // P1: named by the template self-check (or coinbase-only)
 
             size_t txSize = tx->GetSerializedSize();
             if (currentBlockSize + txSize > MAX_BLOCK_SIZE) continue;
@@ -1672,6 +1848,35 @@ std::optional<CBlockTemplate> BuildMiningTemplate(CBlockchainDB& blockchain, CWa
                   << " DIL, devFund=" << devFundAmount/100000000.0
                   << " DIL -> DJrywx..., devReward=" << devRewardAmount/100000000.0
                   << " DIL -> DRne9y...)" << std::endl;
+    }
+
+    // The finished coinbase's id must stay out of the reserved range. While it is in the range,
+    // sign the MIK data again and rebuild the scriptSig, at most 3 extra times; the pool
+    // transactions are kept. If the id is still in the range when the turns are used up (or the
+    // signing or rebuild failed, or there is no MIK data), this round is dropped here, at any
+    // height; the template self-check is then a second line, not the only one.
+    if (mikDataIncluded) {
+        for (int resignTurn = 0; resignTurn < 3 && IsUndoRangeTxid(coinbaseTx.ComputeHash()); ++resignTurn) {
+            std::vector<uint8_t> newSignature, newMikData;
+            if (!wallet.SignWithMIK(hashBestBlock, nHeight, block.nTime, newSignature)) break;
+            const bool rebuilt = mikResignRegistration
+                ? DFMP::BuildMIKScriptSigRegistration(mikResignPubkey, newSignature, mikResignNonce, newMikData)
+                : DFMP::BuildMIKScriptSigReference(mikIdentity, newSignature, newMikData);
+            if (!rebuilt) break;
+            std::vector<uint8_t>& cbScript = coinbaseTx.vin[0].scriptSig;
+            std::vector<uint8_t> rebuiltScript(cbScript.begin(), cbScript.begin() + mikBegin);
+            rebuiltScript.insert(rebuiltScript.end(), newMikData.begin(), newMikData.end());
+            rebuiltScript.insert(rebuiltScript.end(), cbScript.begin() + mikEnd, cbScript.end());
+            cbScript = rebuiltScript;
+            if (verbose) {
+                std::cout << "  MIK: signed again (coinbase id was in the reserved range)" << std::endl;
+            }
+        }
+    }
+
+    if (IsUndoRangeTxid(coinbaseTx.ComputeHash())) {
+        std::cout << "[Mining] Coinbase id is in the reserved range after the re-sign turns; dropping this round" << std::endl;
+        return std::nullopt;
     }
 
     // Store coinbase transaction globally for callback access
@@ -2052,6 +2257,18 @@ std::optional<CBlockTemplate> BuildMiningTemplate(CBlockchainDB& blockchain, CWa
     return CBlockTemplate(block, hashTarget, nHeight, version);
 }
 
+// P1 (v4.6.0 activation discipline, INV-5 "miner = validator"): every template
+// this node mines first passes the node's own connect checks at its height
+// (Bitcoin Core's TestBlockValidity). A transaction the check names is evicted
+// and the template rebuilt; a template that fails as a block is never mined.
+std::optional<CBlockTemplate> BuildMiningTemplate(CBlockchainDB& blockchain, CWallet& wallet, bool verbose = false, const std::string& mining_address_override = "") {
+    return BuildSelfCheckedTemplate(
+        [&](const TemplateExclusion& excluded) {
+            return BuildMiningTemplateUnchecked(blockchain, wallet, verbose, mining_address_override, excluded);
+        },
+        g_utxo_set.load());
+}
+
 int main(int argc, char* argv[]) {
     // FIRST local in main, so it is the LAST thing destroyed on the way out.
     // This node starts RandomX FULL-mode init in a background thread on any host
@@ -2062,6 +2279,14 @@ int main(int argc, char* argv[]) {
     // Linux) instead of exiting with the code the code below chose. The wallet
     // guard's `return 1` was one of the casualties.
     RandomXShutdownGuard randomx_shutdown_guard;
+
+    // End the process when an allocation fails, instead of throwing bad_alloc
+    // (Bitcoin Core init.cpp new_handler_terminate). Installed before any worker
+    // thread exists, so no code path ever runs a catch handler or a rollback with
+    // the allocator exhausted. See InstallNewHandlerTerminate in util/system.h. The only statement before this is the
+    // construction of randomx_shutdown_guard, whose constructor is defaulted (crypto/randomx_hash.h): it starts no
+    // thread and updates no state, and it stays the first local of main so that it is destroyed last.
+    InstallNewHandlerTerminate();
 
 #ifdef _WIN32
     // Register crash handler to log crash info before terminating
@@ -2112,6 +2337,10 @@ int main(int argc, char* argv[]) {
     else if (!config.ParseArgs(argc, argv)) {
         config.PrintUsage(argv[0]);
         return 1;
+    }
+    if (config.mute_block_announce) {
+        CAsyncBroadcaster::SetRegtestMuteBlockAnnounce(true);
+        std::cout << "[Regtest] block announcements are muted (--regtest-mute-block-announce)" << std::endl;
     }
 
     // Phase 10: Load configuration from dilithion.conf
@@ -2208,6 +2437,29 @@ int main(int argc, char* argv[]) {
         config.reindex = config_parser.GetBool("reindex", false);
     }
     
+    // Attestation seed declaration (only if not set via command-line)
+    if (config.attestation_seed == Attestation::SeedIntent::UNDECLARED) {
+        const std::string conf_att = config_parser.GetString("attestation_seed", "");
+        if (conf_att == "1") {
+            config.attestation_seed = Attestation::SeedIntent::DECLARED_SEED;
+        } else if (conf_att == "0") {
+            config.attestation_seed = Attestation::SeedIntent::DECLARED_NOT_SEED;
+        } else if (!conf_att.empty()) {
+            std::cerr << "ERROR: attestation_seed in config must be 0 or 1" << std::endl;
+            return 1;
+        }
+    }
+    // RPCH L288 (M-1, hoisted to config validation): --attestation-seed=1 declares this
+    // node a seed, but the attestation block runs only on a seed-capable node
+    // (--relay-only or --public-api). A declared seed that is neither would boot as an
+    // ordinary node and silently drop out of the quorum: fail loud, before any network
+    // or wallet start.
+    if (config.attestation_seed == Attestation::SeedIntent::DECLARED_SEED && !(config.relay_only || config.public_api)) {
+        std::cerr << "[Attestation] FATAL: --attestation-seed=1 requires --relay-only or "
+                     "--public-api (a seed node runs one of them). Aborting startup." << std::endl;
+        return 1;
+    }
+
     // Rescan (only if not set via command-line)
     if (!config.rescan) {
         config.rescan = config_parser.GetBool("rescan", false);
@@ -2267,6 +2519,37 @@ int main(int argc, char* argv[]) {
         std::cout << "Network: MAINNET" << std::endl;
     }
 
+    // LOW-1 (VDF connect-path re-review): fail loud at startup if any
+    // assume-valid boundary (script or VDF) is set > 0 without a hash-anchored
+    // checkpoint at that exact height — an unpinned boundary is an IBD theft
+    // window. NOT inert: DilV ships vdfAssumeValidHeight = scriptAssumeValid-
+    // Height = 218800 and DIL ships 84931, each pinned by a checkpoint at that
+    // exact height, so this check PASSES on live values rather than skipping.
+    // (Corrected: it previously read "Inert at the shipped defaults (all
+    // boundaries 0)", which was true only of the fresh-genesis relaunch profile
+    // and would have told the next reader this guard never fires.) A tripwire
+    // for any future misconfiguration.
+    {
+        std::string assumeValidErr;
+        if (!Dilithion::g_chainParams->ValidateAssumeValidCheckpoints(assumeValidErr)) {
+            std::cerr << "FATAL: unsafe assume-valid configuration: " << assumeValidErr << std::endl;
+            return 1;
+        }
+    }
+
+    // v4.6.0 activation discipline (D-DIL-2026-09-24-7): one activation height
+    // per chain. Refuse to start when a height coupled to v460ActivationHeight
+    // disagrees with it (a re-pin that moved one number without the others).
+    {
+        // Fold round 3 (P4): a null g_chainParams refuses too, never a crash.
+        std::string activationErr = "no chain params loaded";
+        if (Dilithion::g_chainParams == nullptr ||
+            !Dilithion::g_chainParams->ValidateActivationHeights(activationErr)) {
+            std::cerr << "FATAL: inconsistent activation heights: " << activationErr << std::endl;
+            return 1;
+        }
+    }
+
     // Phase 10: Set default datadir, ports from chain params if not specified
     // (Config file values already applied above, now apply chain params as final fallback)
     if (config.datadir.empty()) {
@@ -2284,6 +2567,97 @@ int main(int argc, char* argv[]) {
     // every call site.
     g_datadir = config.datadir;
 
+    // ------------------------------------------------------------------
+    // GUARD (F5/F6): a non-mainnet network pointed at ANY mainnet data
+    // directory. Placed HERE -- the first point at which config.datadir is
+    // final, and BEFORE --reset-chain, before the auto_rebuild wipe, and
+    // before the blocks LevelDB is opened -- because every one of those
+    // writes to or deletes from the directory this guard is protecting.
+    //
+    // ParseArgs has a pre-existing gap: `--regtest` does not set
+    // config.testnet and chainparams' own regtest dataDir is never applied,
+    // so `--regtest` with no --datadir resolves to this binary's DEFAULT
+    // data directory -- a MAINNET one. `--regtest --reset-chain` then wipes
+    // a synced mainnet chain on a typo, and automatic migration would do the
+    // same unattended.
+    //
+    // Two review findings reshaped this guard:
+    //  F5 -- it used to compare against GetDefaultDataDir(false), the DIL
+    //        mainnet directory, on BOTH binaries. dilv-node's own default is
+    //        GetDataDir(DILV), so the two could never be equal and the guard
+    //        could not fire on dilv-node at all: `dilv-node --regtest` with
+    //        no --datadir would auto-wipe a synced DilV mainnet chain, and
+    //        the comment claiming otherwise was factually false for that
+    //        binary. Each binary now guards against every mainnet datadir on
+    //        the host, its own included.
+    //  F6 -- it used raw string equality (defeated by a trailing separator, a
+    //        relative spelling, a symlink, a Windows case difference, or a
+    //        datadir arriving from the config file or DILITHION_DATADIR), and
+    //        on a hit it merely set a flag and let startup CONTINUE. Running
+    //        non-mainnet consensus against a mainnet datadir corrupts it with
+    //        or without the migration module, so the outcome is now REFUSE
+    //        AND EXIT, and the comparison is canonicalised.
+    //
+    // std::cerr rather than LogPrintf: this runs before the log subsystem is
+    // guaranteed up, and the operator must see it either way.
+    // ------------------------------------------------------------------
+    {
+        const std::vector<std::string> mainnet_datadirs = {
+            GetDataDir(),                    // DIL mainnet  (~/.dilithion)
+            GetDataDir(Dilithion::DILV),     // DilV mainnet (~/.dilv)
+        };
+        // A DIFFERENT Dilithion chain's data directory, on any network.
+        //
+        // The earlier guard only covered the non-mainnet-network direction
+        // (--regtest/--testnet aimed at a mainnet dir). It does nothing for
+        // `dilithion-node --datadir=~/.dilv`, which is mainnet->mainnet: the scan
+        // then proves a foreign root and the migration WIPES a synced DilV
+        // chain. Catch it here, before the datadir is opened at all.
+        //
+        // `own` is the directory this binary legitimately uses on the selected
+        // network; every other known Dilithion datadir is foreign to it.
+        {
+            const std::string own = config.testnet ? GetDataDir(true) : GetDataDir();
+            const std::vector<std::pair<std::string, std::string>> known = {
+                { "DIL mainnet",  GetDataDir() },
+                { "DIL testnet",  GetDataDir(true) },
+                { "DilV mainnet", GetDataDir(Dilithion::DILV) },
+            };
+            for (const auto& entry : known) {
+                if (entry.second.empty()) continue;
+                if (Dilithion::PathsNameSameDir(own, entry.second)) continue;  // our own
+                if (!Dilithion::PathsNameSameDir(config.datadir, entry.second)) continue;
+                std::cerr
+                    << "\n=========================================================="
+                    << "\nREFUSING TO START: this is another Dilithion chain's data directory"
+                    << "\n=========================================================="
+                    << "\n  Requested data directory : " << config.datadir
+                    << "\n  That directory belongs to: " << entry.first
+                    << "\n  This binary is           : dilithion-node (DIL)"
+                    << "\n"
+                    << "\n  Starting here would treat that chain as a stale copy of this one."
+                    << "\n  It would not be deleted without --allow-chain-migration, but the"
+                    << "\n  wrong datadir is reason enough to stop. Point --datadir at this"
+                    << "\n  chain's own directory."
+                    << "\n"
+                    << "\nNOTHING HAS BEEN DELETED."
+                    << "\n=========================================================="
+                    << std::endl;
+                return 1;
+            }
+        }
+
+        const Dilithion::NetworkDatadirGuard datadir_guard =
+            Dilithion::CheckNonMainnetDatadir(
+                config.testnet || config.regtest,
+                config.regtest ? "--regtest" : "--testnet",
+                config.datadir, mainnet_datadirs);
+        if (datadir_guard.refuse) {
+            std::cerr << datadir_guard.message << std::endl;
+            return 1;
+        }
+    }
+
     // --reset-chain: wipe chain-derived state and exit. Preserves wallet.dat
     // and mik_registration.dat so miners don't lose keys or re-solve PoW.
     if (config.reset_chain) {
@@ -2293,6 +2667,31 @@ int main(int argc, char* argv[]) {
         }
         if (!Dilithion::ConfirmChainReset(config.datadir, config.yes_flag)) {
             return 1;
+        }
+        // F8: the reset removes whole DIRECTORIES, so a wallet an operator put
+        // (or symlinked) inside chainstate/, blocks/, wal/ ... goes with them.
+        // The confirmation prompt cannot be informed consent for destroying key
+        // material the operator does not know is in there, and key loss is
+        // unrecoverable where chain loss is a resync. Refuse; they can move the
+        // file out and run this again.
+        {
+            const auto km = Dilithion::ScanRemovalRootsForKeyMaterial(config.datadir);
+            if (!km.safe_to_delete) {
+                std::cerr << "\n=== --reset-chain REFUSED: key material inside chain state ==="
+                          << std::endl;
+                if (!km.scan_error.empty()) {
+                    std::cerr << "  Problem : " << km.scan_error << std::endl;
+                }
+                for (const auto& f : km.findings) {
+                    std::cerr << "  FOUND : " << f << std::endl;
+                }
+                std::cerr << "\nThe reset removes those directories WHOLE, and anything above "
+                             "would go\nwith them. NOTHING HAS BEEN DELETED. Move the file(s) "
+                             "somewhere outside\nthe chain directories (the data directory "
+                             "itself is never touched) and\nrun --reset-chain again."
+                          << std::endl;
+                return 1;
+            }
         }
         auto report = Dilithion::ResetChainState(config.datadir);
         std::cout << "\n=== Reset complete ===" << std::endl;
@@ -2394,17 +2793,21 @@ int main(int argc, char* argv[]) {
     // Windows console close handler — catches X button, logoff, shutdown.
     // Without this, closing the console window kills the process immediately,
     // leaving stale PID files and potentially corrupting LevelDB.
+    // Ported from Bitcoin Core init.cpp consoleCtrlHandler: EVERY console control
+    // event (C, BREAK, CLOSE, LOGOFF, SHUTDOWN) requests the normal shutdown, then
+    // this handler thread parks forever and returns TRUE. It never returns, so the
+    // OS never runs its default routine (ExitProcess from the handler thread, which
+    // skipped main's shutdown sequence and hung in global destructors for BREAK).
+    // main runs the full shutdown and exits; ExitProcess then ends this parked
+    // thread. For CLOSE/LOGOFF/SHUTDOWN the OS timeout is the only bound.
     SetConsoleCtrlHandler([](DWORD dwCtrlType) -> BOOL {
-        if (dwCtrlType == CTRL_CLOSE_EVENT || dwCtrlType == CTRL_LOGOFF_EVENT ||
-            dwCtrlType == CTRL_SHUTDOWN_EVENT || dwCtrlType == CTRL_C_EVENT) {
-            std::cout << "\nWindows shutdown signal received, cleaning up..." << std::endl;
-            SignalHandler(SIGINT);
-            // Give the shutdown logic a few seconds to flush databases
-            // EPOCH-WAIT-EXEMPT: ⚠️ WINDOWS CONSOLE CONTROL HANDLER THREAD, at SHUTDOWN -- NOT the main thread and NOT startup. This runs when the console window closes, on a thread the OS creates for the handler, to give the shutdown path time to flush LevelDB. That thread never checkpoints and publishes no epoch, so it pins nothing. (Round-8 F50: this was labelled "startup banner countdown" because it SITS NEAR the banner code -- an exemption reason must name the THREAD THAT EXECUTES IT, not the code it is printed next to.)
-            std::this_thread::sleep_for(std::chrono::seconds(3));
-            return TRUE;
-        }
-        return FALSE;
+        (void)dwCtrlType;
+        // No I/O here: a write to a redirected stdout whose reader has stalled can
+        // block before the request is made. main reports the signal via LogShutdownSignal().
+        SignalHandler(SIGINT);
+        // EPOCH-WAIT-EXEMPT: ⚠️ WINDOWS CONSOLE CONTROL HANDLER THREAD (Sleep parks it), at SHUTDOWN -- NOT the main thread and NOT startup. This thread is created by the OS for the handler, parks forever after requesting shutdown (Bitcoin Core consoleCtrlHandler does the same), and is ended by ExitProcess when main finishes. It never checkpoints and publishes no epoch, so it pins nothing. (Round-8 F50: an exemption reason must name the THREAD THAT EXECUTES IT, not the code it is printed next to.)
+        Sleep(INFINITE);
+        return TRUE;
     }, TRUE);
 #endif
 
@@ -2471,14 +2874,63 @@ int main(int argc, char* argv[]) {
                 std::cout << "(wallet.dat and mik_registration.dat are preserved)" << std::endl;
                 std::cout << "==========================================================" << std::endl;
 
-                // Shared preserve-list logic — never touches wallet.dat / peers.dat /
-                // mik_registration.dat. auto_rebuild marker itself is in the remove list.
+                // F8: the reset removes whole DIRECTORIES, so anything an operator
+                // put inside one dies with it. Key loss is unrecoverable where
+                // chain loss is a resync, so refuse rather than trade one for the
+                // other. Same pre-flight the chain-relaunch migration runs.
+                {
+                    const auto km = Dilithion::ScanRemovalRootsForKeyMaterial(config.datadir);
+                    if (!km.safe_to_delete) {
+                        std::cerr << "\n[AUTO-REBUILD] REFUSED: key material sits inside the "
+                                     "chain directories this wipe would remove.\n";
+                        if (!km.scan_error.empty()) {
+                            std::cerr << "  Problem : " << km.scan_error << "\n";
+                        }
+                        for (const auto& f : km.findings) {
+                            std::cerr << "  FOUND : " << f << "\n";
+                        }
+                        std::cerr << "\nNOTHING HAS BEEN DELETED. Move those file(s) out of the "
+                                     "chain directories\nand restart; the auto_rebuild marker is "
+                                     "still in place.\n";
+                        LogPrintf(ALL, ERROR,
+                                  "Auto-rebuild refused: key material inside chain state");
+                        pidfile.Release();
+                        return 1;
+                    }
+                }
+
+                // Shared preserve-list logic -- never touches wallet.dat / peers.dat /
+                // mik_registration.dat. The auto_rebuild marker is removed dead last,
+                // and only if every other removal succeeded.
                 auto report = Dilithion::ResetChainState(config.datadir);
                 for (const auto& p : report.removed) {
                     std::cout << "  [OK] Removed: " << p << std::endl;
                 }
                 for (const auto& p : report.preserved) {
                     std::cout << "  [OK] Preserved: " << p << std::endl;
+                }
+                if (!report.errors.empty()) {
+                    // A PARTIAL wipe is the worst outcome available: startup would
+                    // otherwise continue and build a fresh chain on top of whatever
+                    // survived. The auto_rebuild marker is deliberately still on disk
+                    // (it is removed only when errors are empty), so the next start
+                    // retries rather than starting a new chain on the leftovers.
+                    std::cerr << "\n[AUTO-REBUILD] FAILED -- chain state is only PARTIALLY "
+                                 "removed:\n";
+                    for (const auto& e : report.errors) {
+                        std::cerr << "    " << e << "\n";
+                    }
+                    std::cerr << "  Wallet files were not touched.\n"
+                                 "  The auto_rebuild marker has been LEFT IN PLACE so the next "
+                                 "start\n  retries instead of building a new chain on the "
+                                 "leftovers.\n"
+                                 "  Stop any other node using this data directory, then "
+                                 "restart.\n";
+                    LogPrintf(ALL, ERROR,
+                              "Auto-rebuild wipe partially failed (%zu error(s)); exiting",
+                              report.errors.size());
+                    pidfile.Release();
+                    return 1;
                 }
                 std::cout << "  Resyncing from network..." << std::endl;
                 std::cout << "==========================================================" << std::endl;
@@ -2500,9 +2952,121 @@ int main(int argc, char* argv[]) {
         LogPrintf(ALL, INFO, "Blockchain database opened successfully");
         std::cout << "  [OK] Blockchain database opened" << std::endl;
 
-        // IBD BLOCK FIX #3: New blocks are stored with dual hashes (FastHash + RandomX)
-        // Existing nodes should clear their DB and re-sync to get dual-hash storage
-        // The migration function exists but is not called automatically due to LevelDB issues
+        // =================================================================
+        // CHAIN-RELAUNCH MIGRATION (genesis mismatch -> automatic reset)
+        // =================================================================
+        // A relaunched chain ships a binary with a NEW compiled genesis. Met
+        // with a datadir holding the OLD chain, the genesis-init block further
+        // down takes its "genesis absent -> write it" branch: it writes the new
+        // genesis, activates it as the tip and overwrites the `bestblock`
+        // pointer, while every old block, the whole old UTXO set, headers/,
+        // dna_registry/, dfmp_identity/, the heat files and the WAL survive
+        // untouched and unreferenced. The node then reports height 0 on the new
+        // chain while carrying an old-chain UTXO set. Detect that here and wipe
+        // chain-derived state properly instead -- but ONLY with the operator's
+        // consent (--allow-chain-migration). An operator who merely updates
+        // their binary now gets a full report and a clean exit, NOT a silent
+        // wipe; this comment used to promise "no manual step", which was the
+        // pre-opt-in behaviour and is exactly the expectation the consent gate
+        // was added to remove.
+        //
+        // POSITION IS LOAD-BEARING: this runs while ONLY the blocks LevelDB is
+        // open. The reset deletes chainstate/, dfmp_identity/ and wal/, and on
+        // Windows a live LevelDB handle inside those directories would make the
+        // delete fail and leave the datadir half-wiped. Do not move this below
+        // the utxo_set.Open() / InitializeDFMP() / InitializeWAL() calls.
+        {
+            // DELIBERATELY NOT Genesis::GetGenesisHash() HERE.
+            //
+            // RandomX is not initialised yet at this point in startup (that
+            // happens ~200 lines below, right before the genesis load), and on a
+            // legacy chain -- MAINNET -- the genesis hash is a RandomX hash:
+            // randomx_hash_fast() throws "RandomX VM not initialized" when the VM
+            // is absent (crypto/randomx_hash.cpp). Worse, GetGenesisHash() wraps
+            // its compute in std::call_once, and its own comment records that a
+            // throw out of that lambda DEADLOCKS later callers under MinGW
+            // winpthreads. Priming that memo early would therefore be a
+            // node-bricking bug on Windows mainnet.
+            //
+            // Instead: use the chainparams PIN when there is one (mainnet, DilV),
+            // which is the canonical value GetGenesisHash() itself trusts over its
+            // own recompute and which needs no VM. Fall back to a direct compute
+            // only on VDF-from-genesis chains (testnet, regtest), whose genesis
+            // hashes with SHA3-256 and needs no RandomX either. A legacy chain
+            // with no pin cannot be judged this early -- so we skip, and skipping
+            // never deletes anything.
+            uint256 compiledGenesis;
+            bool haveCompiledGenesis = false;
+            if (Dilithion::g_chainParams != nullptr) {
+                if (!Dilithion::g_chainParams->genesisHash.empty()) {
+                    compiledGenesis = uint256S(Dilithion::g_chainParams->genesisHash);
+                    haveCompiledGenesis = !compiledGenesis.IsNull();
+                } else if (Dilithion::g_chainParams->IsVdfFromGenesis()) {
+                    try {
+                        compiledGenesis = Genesis::CreateGenesisBlockForChain().GetHash();
+                        haveCompiledGenesis = !compiledGenesis.IsNull();
+                    } catch (const std::exception& e) {
+                        std::cerr << "[CHAIN MIGRATION] skipped: genesis compute failed ("
+                                  << e.what() << ")" << std::endl;
+                    }
+                }
+            }
+            if (!haveCompiledGenesis) {
+                // No trustworthy expectation => no business judging the datadir,
+                // and certainly no business deleting anything.
+                std::cerr << "[CHAIN MIGRATION] skipped: this binary's genesis hash is "
+                             "not available this early in startup" << std::endl;
+            }
+
+            // The --regtest/--testnet-against-a-mainnet-datadir guard (F5/F6)
+            // does NOT live here: it runs much earlier, right after
+            // config.datadir is finalised, so that it also covers
+            // --reset-chain and the auto_rebuild wipe. Search for
+            // CheckNonMainnetDatadir.
+
+            if (haveCompiledGenesis) {
+                Dilithion::MigrationOptions migopts;
+                migopts.refuse = config.no_chain_migration;
+                migopts.backup = config.backup_chain_on_migration;
+                migopts.skip_scan = config.skip_chain_migration_check;
+                migopts.consent_to_delete = config.allow_chain_migration;
+
+                Dilithion::MigrationOutcome mig = Dilithion::MaybeMigrateForChainRelaunch(
+                    blockchain, config.datadir, config.datadir + "/blocks",
+                    compiledGenesis, migopts, std::cout, std::cerr);
+
+                switch (mig.action) {
+                    case Dilithion::MigrationAction::None:
+                        break;  // datadir agrees with this binary (or is fresh)
+                    case Dilithion::MigrationAction::Migrated:
+                        LogPrintf(ALL, INFO,
+                                  "Chain-relaunch migration: reset chain state (stored genesis %s, "
+                                  "binary genesis %s); wallet and MIK registration preserved",
+                                  mig.scan.stored_genesis.GetHex().c_str(),
+                                  mig.scan.expected_genesis.GetHex().c_str());
+                        break;
+                    case Dilithion::MigrationAction::RefusedByOperator:
+                        LogPrintf(ALL, WARN,
+                                  "Chain-relaunch migration refused (no --allow-chain-migration consent, or --no-chain-migration set); nothing deleted; exiting");
+                        pidfile.Release();
+                        return 1;
+                    case Dilithion::MigrationAction::Failed:
+                        LogPrintf(ALL, ERROR, "Chain-relaunch migration failed: %s",
+                                  mig.error.c_str());
+                        pidfile.Release();
+                        return 1;
+                }
+            }
+        }
+
+        // NOTE: this used to claim blocks are "stored with dual hashes (FastHash +
+        // RandomX)". They are not, and have not been: CBlockchainDB::WriteBlock
+        // stores each block under exactly ONE "b" key -- "SIMPLIFICATION: Store
+        // block under the hash passed to us... We use RandomX hash everywhere,
+        // eliminating hash type mismatch issues" (blockchain_storage.cpp). The
+        // stale comment is worth naming because a reviewer read it,
+        // believed the block store held a second height-0 entry under a FastHash
+        // alias, and reported a fleet-wide auto-wipe that does not exist.
 
         std::cout << "Initializing mempool..." << std::endl;
         CTxMemPool mempool;
@@ -2562,23 +3126,53 @@ int main(int argc, char* argv[]) {
                     std::cout << "REINDEX: Incomplete reorg detected, rebuilding chain..." << std::endl;
                     std::cout << "==========================================================" << std::endl;
 
-                    // Delete WAL file
-                    std::string walPath = config.datadir + "/wal";
-                    std::remove(walPath.c_str());
-                    std::cout << "  [OK] Deleted incomplete reorg WAL" << std::endl;
+                    // The reorg WAL record is deleted LAST, below, after the chain
+                    // data it describes: a crash in between must leave the record
+                    // in place, so the next start refuses again instead of
+                    // adopting a half-deleted datadir. (This used to be a
+                    // std::remove() of the "wal" DIRECTORY, which fails while the
+                    // record is inside it: the record was never deleted, and
+                    // -reindex wiped the chain and then refused to start again.)
 
-                    // Delete blocks and chainstate directories
+                    // Delete chainstate and blocks directories.
+                    //
+                    // ORDER IS LOAD-BEARING, for the same reason it is in
+                    // util/chain_reset.cpp: blocks/ holds the only evidence of
+                    // WHICH chain this data directory held, and chainstate/ is
+                    // state derived from it. Deleting blocks/ first (which this
+                    // did) left a window in which a crash produced no blocks and
+                    // a surviving old UTXO set -- the silent-corruption shape,
+                    // with the evidence already destroyed. Derived state first,
+                    // blocks/ last.
                     std::string blocksPath = config.datadir + "/blocks";
                     std::string chainstPath = config.datadir + "/chainstate";
 
-                    // Remove blocks directory recursively
-                    std::filesystem::remove_all(blocksPath);
-                    std::cout << "  [OK] Deleted blocks directory" << std::endl;
-
-                    // Remove chainstate directory recursively
-                    std::filesystem::remove_all(chainstPath);
+                    std::error_code reidx_ec;
+                    std::filesystem::remove_all(chainstPath, reidx_ec);
+                    if (reidx_ec) {
+                        std::cerr << "[ERROR] REINDEX: could not delete " << chainstPath
+                                  << " (" << reidx_ec.message() << "). blocks/ has NOT been "
+                                     "touched, so nothing is half-removed. Stop any other node "
+                                     "using this data directory and restart." << std::endl;
+                        return 1;
+                    }
                     std::cout << "  [OK] Deleted chainstate directory" << std::endl;
 
+                    std::filesystem::remove_all(blocksPath, reidx_ec);
+                    if (reidx_ec) {
+                        std::cerr << "[ERROR] REINDEX: could not delete " << blocksPath
+                                  << " (" << reidx_ec.message() << ")." << std::endl;
+                        return 1;
+                    }
+                    std::cout << "  [OK] Deleted blocks directory" << std::endl;
+
+                    if (!CReorgWAL::DiscardRecordFiles(config.datadir)) {
+                        std::cerr << "[ERROR] REINDEX: could not delete the reorg WAL record under "
+                                  << config.datadir << "/wal. Delete reorg_pending.dat there by hand "
+                                     "and restart." << std::endl;
+                        return 1;
+                    }
+                    std::cout << "  [OK] Deleted incomplete reorg WAL" << std::endl;
                     std::cout << "  [OK] Chain data cleared - will sync fresh from network" << std::endl;
                     std::cout << "==========================================================" << std::endl;
 
@@ -2726,6 +3320,76 @@ load_genesis_block:  // Bug #29: Label for automatic retry after blockchain wipe
         uint256 genesisHash = Genesis::GetGenesisHash();
 
         if (!blockchain.BlockExists(genesisHash)) {
+            // ---- GATE: never bootstrap a genesis on top of an existing chain --
+            //
+            // BlockExists() is `return status.ok()` (blockchain_storage.cpp),
+            // which is false for NotFound, Corruption AND IOError alike. So a
+            // transient read error on the genesis key -- or a genesis record
+            // lost while the rest of the store survived -- lands here on a
+            // datadir holding a fully synced chain. Without this gate the
+            // branch below then writes a genesis, indexes it at height 0 with
+            // a null parent, and calls WriteBestBlock(genesisHash), resetting
+            // the tip to height 0 ON TOP OF ~85,000 blocks whose index and
+            // UTXO set are still on disk.
+            //
+            // The chain-migration scan cannot be relied on to have caught
+            // this: it correctly returns Match here (the chain IS ours, and
+            // must not be reset), and it is skipped entirely when this binary
+            // has no usable compiled genesis. The check therefore lives at the
+            // point of danger rather than being plumbed to it from a distance.
+            //
+            // "No genesis record" and "fresh data directory" are different
+            // claims. Only the second one licenses writing a genesis.
+            {
+                uint256 existingBest;
+                const bool haveBest =
+                    blockchain.ReadBestBlock(existingBest) && !existingBest.IsNull();
+                std::vector<uint256> storedBlocks;
+                const bool enumerated = blockchain.GetAllBlockHashes(storedBlocks);
+
+                const std::string residue = Dilithion::DatadirChainResidue(config.datadir);
+                if (!Dilithion::GenesisBootstrapIsSafe(
+                        /*genesis_record_present=*/false, haveBest,
+                        enumerated, storedBlocks.size(), residue)) {
+                    std::cerr
+                        << "\n=========================================================="
+                        << "\nREFUSING TO START: genesis block record is missing, but this"
+                        << "\ndata directory is NOT empty."
+                        << "\n=========================================================="
+                        << "\n  Data directory : " << config.datadir
+                        << "\n  Expected genesis: " << genesisHash.GetHex()
+                        << "\n  Best-block ptr  : "
+                        << (haveBest ? existingBest.GetHex() : std::string("(none)"))
+                        << "\n  Other chain data: "
+                        << (residue.empty() ? std::string("(none)") : residue)
+                        << "\n  Blocks in store : "
+                        << (enumerated ? std::to_string(storedBlocks.size())
+                                       : std::string("could not enumerate"))
+                        << "\n"
+                        << "\n  Writing a new genesis here would reset this node's tip to"
+                        << "\n  height 0 on top of the chain that is still stored, which is"
+                        << "\n  silent corruption. That is not being done."
+                        << "\n"
+                        << "\nNOTHING HAS BEEN DELETED OR WRITTEN."
+                        << "\n"
+                        << "\n  Most likely this is a read error on the block database"
+                        << "\n  rather than genuinely missing data. Check the disk and the"
+                        << "\n  filesystem first, and restore from backup if it is failing."
+                        << "\n  If you intend to discard the chain here and resync, say so"
+                        << "\n  explicitly with --reset-chain (wallet.dat and"
+                        << "\n  mik_registration.dat are preserved)."
+                        << "\n==========================================================\n";
+                    LogPrintf(ALL, ERROR,
+                              "Refusing to bootstrap genesis over a non-empty datadir "
+                              "(best=%s, blocks=%s)",
+                              haveBest ? existingBest.GetHex().c_str() : "none",
+                              enumerated ? std::to_string(storedBlocks.size()).c_str()
+                                         : "unenumerable");
+                    delete Dilithion::g_chainParams;
+                    return 1;
+                }
+            }
+
             std::cout << "Initializing blockchain with genesis block..." << std::endl;
 
             // Save genesis block
@@ -2849,6 +3513,63 @@ load_genesis_block:  // Bug #29: Label for automatic retry after blockchain wipe
             // BUG #5 FIX: If best block not set, initialize it to genesis
             // This handles the case where genesis block exists but best block pointer is missing
             if (!blockchain.ReadBestBlock(hashBestBlock)) {
+                // GATE: the sibling of the genesis-bootstrap gate above.
+                // ReadBestBlock is false for NotFound, Corruption, IOError AND
+                // an empty value alike, so "no tip pointer" can mean "the disk
+                // hiccuped" on a datadir holding a synced chain. Answering that
+                // with WriteBestBlock(genesisHash) resets the tip to height 0
+                // while the whole index and UTXO set stay on disk -- the same
+                // corruption the genesis gate prevents, through the other door.
+                // The legitimate BUG #5 shape has exactly one block in the
+                // store: more than one block with no tip pointer is damage, not
+                // a fresh bootstrap, and truncating a chain to genesis is never
+                // the right answer to a failed READ.
+                //
+                // (An earlier version of this comment justified the bound by
+                // citing WriteBlockWithIndex's atomic block+bestblock batch.
+                // That function has ZERO production callers and its body never
+                // populates the values it writes -- it is a stub. The gate
+                // direction was right; the reason given for it was not.)
+                std::vector<uint256> bbBlocks;
+                const bool bbEnumerated = blockchain.GetAllBlockHashes(bbBlocks);
+                const std::string bbResidue =
+                    Dilithion::DatadirChainResidue(config.datadir);
+                if (!Dilithion::BestBlockRepairIsSafe(/*best_pointer_present=*/false,
+                                                      bbEnumerated, bbBlocks.size(),
+                                                      bbResidue)) {
+                    std::cerr
+                        << "\n=========================================================="
+                        << "\nREFUSING TO START: the best-block pointer could not be read,"
+                        << "\nbut this data directory holds a chain."
+                        << "\n=========================================================="
+                        << "\nData directory : " << config.datadir
+                        << "\nBlocks in store : "
+                        << (bbEnumerated ? std::to_string(bbBlocks.size())
+                                         : std::string("could not enumerate"))
+                        << "\n"
+                        << "\nSetting the tip to genesis here would declare this chain to"
+                        << "\nbe one block long while its index and UTXO set remain on"
+                        << "\ndisk. That is not being done."
+                        << "\n"
+                        << "\nNOTHING HAS BEEN DELETED OR WRITTEN."
+                        << "\n"
+                        << "\nThis is far more likely to be a read error than genuinely"
+                        << "\nmissing data: the pointer is rewritten every time the tip"
+                        << "\nadvances, so a chain this size has stored one many times over."
+                        << "\nCheck the disk first. If the database really is damaged,"
+                        << "\ndiscard the chain here and resync with --reset-chain"
+                        << "\n(wallet.dat and mik_registration.dat are preserved)."
+                        << "\nNOT --reindex: RebuildBlockIndex enumerates the block keys,"
+                        << "\nlogs success and rebuilds nothing, and the reindex branch runs"
+                        << "\nbefore this read anyway -- it would loop you back here."
+                        << "\n==========================================================\n";
+                    LogPrintf(ALL, ERROR,
+                              "Refusing to reset the tip to genesis over a %s-block store",
+                              bbEnumerated ? std::to_string(bbBlocks.size()).c_str()
+                                           : "unenumerable");
+                    delete Dilithion::g_chainParams;
+                    return 1;
+                }
                 std::cout << "  Best block not set, initializing to genesis..." << std::endl;
                 if (!blockchain.WriteBestBlock(genesisHash)) {
                     std::cerr << "ERROR: Failed to set genesis as best block!" << std::endl;
@@ -2890,6 +3611,7 @@ load_genesis_block:  // Bug #29: Label for automatic retry after blockchain wipe
                     CBlockIndex blockIndexFromDB;
                     if (!blockchain.ReadBlockIndex(currentHash, blockIndexFromDB)) {
                         std::cerr << "ERROR: Cannot load block index " << currentHash.GetHex().substr(0, 16) << std::endl;
+                        std::cerr << "To recover, run dilithion-node --reset-chain (with the same network and --datadir options you normally start it with, such as --testnet), then start the node again to resync from the network. wallet.dat and mik_registration.dat are not touched." << std::endl;
                         delete Dilithion::g_chainParams;
                         return 1;
                     }
@@ -2910,6 +3632,7 @@ load_genesis_block:  // Bug #29: Label for automatic retry after blockchain wipe
                     CBlockIndex blockIndexFromDB;
                     if (!blockchain.ReadBlockIndex(blockHash, blockIndexFromDB)) {
                         std::cerr << "ERROR: Cannot load block index " << blockHash.GetHex().substr(0, 16) << std::endl;
+                        std::cerr << "To recover, run dilithion-node --reset-chain (with the same network and --datadir options you normally start it with, such as --testnet), then start the node again to resync from the network. wallet.dat and mik_registration.dat are not touched." << std::endl;
                         delete Dilithion::g_chainParams;
                         return 1;
                     }
@@ -3100,19 +3823,28 @@ load_genesis_block:  // Bug #29: Label for automatic retry after blockchain wipe
                                       << failure.height << " hash=" << failure.blockHash.GetHex()
                                       << " cause=" << failure.cause << std::endl;
                             std::cerr << "This node cannot perform reorgs without manual recovery."
-                                      << " Writing auto_rebuild marker — node will wipe and resync"
-                                      << " on next launch." << std::endl;
+                                      << std::endl;
                             std::cerr << "==========================================================" << std::endl;
 
-                            const std::string reason =
-                                "Startup integrity check failed at height "
-                                + std::to_string(failure.height)
-                                + " cause=" + failure.cause
-                                + " hash=" + failure.blockHash.GetHex();
-                            Dilithion::WriteAutoRebuildMarker(config.datadir, reason);
+                            // ⚠️ CON-11 (2026-09-09): this used to write the wipe
+                            // marker so the NEXT launch destroyed the datadir. A
+                            // failed startup integrity check is a statement about
+                            // THIS NODE's stored data — damaged undo records — and
+                            // never a verdict on any block, so it is a LOCAL fault
+                            // like the other ten.
+                            //
+                            // Fail-stopping in-process while still wiping on the
+                            // next boot would have been cosmetic for exactly the
+                            // operator who restarts, which is the whole point of
+                            // the class ruling.
+                            std::cerr << "[CRITICAL] RECOVERY REQUIRED: this node will NOT start "
+                                      << "and has written NOTHING — your chain data is untouched. "
+                                      << "Investigate the disk/filesystem first. If you conclude "
+                                      << "the local chain data really is damaged, resync "
+                                      << "deliberately with -reindex." << std::endl;
 
                             delete Dilithion::g_chainParams;
-                            return 2;  // Distinguishable exit code; wrapper restarts and wipes
+                            return 2;  // Distinguishable exit code; node refuses to start
                         }
                         std::cout << "  [OK] Startup integrity check passed: "
                                   << (toHeight - fromHeight + 1)
@@ -3262,17 +3994,38 @@ load_genesis_block:  // Bug #29: Label for automatic retry after blockchain wipe
         struct NodeContextShutdownGuard {
             int timeout_seconds;
             ~NodeContextShutdownGuard() {
+                // Lane E fold (E3): a signal whose flag the main loop never saw
+                // (the scope ended by an early exit) is logged here, since the
+                // handler itself does no I/O. A no-op when the main loop
+                // already logged it or no signal arrived.
+                LogShutdownSignal();
                 const bool owned = Dilithion::ShutdownProgress::ArmWatchdog(timeout_seconds);
-                if (owned) {
+                // Lane E fold (E1): on an unwind the first NodeQuiesceGuard's
+                // StopProducers() normally owns the watchdog already (it runs
+                // BEFORE this guard); name this stage whenever the unwind owns it.
+                if (owned || g_node_context.unwind_owns_shutdown.load()) {
                     Dilithion::ShutdownProgress::Stage(
                         "NodeContext::Shutdown (early-return / unwind path)");
                 }
+                // Frees the CNodes (CConnman::StopNodes) -- AFTER every local
+                // declared below this guard is destroyed, including the P2P
+                // maintenance thread's joiner, the async broadcaster and the
+                // RPC server, all of which hold raw CNode* (lane E, E2).
                 g_node_context.Shutdown();
                 // No Disarm even when owned: RandomXShutdownGuard destructs
                 // after this guard and owns the final Disarm, so the deadline
                 // also covers its randomx thread joins on the unwind path.
             }
         } node_context_shutdown_guard{config.shutdown_timeout};
+
+        // v4.6.0 lane E fold (E1, E5, E6): BEFORE the first NodeQuiesceGuard.
+        // The first StopProducers() reached on an early return or an exception
+        // arms the watchdog with this deadline and names each join as a stage;
+        // a producer stop that cannot be confirmed ends the process without
+        // teardown instead of freeing under a live thread; and every detach
+        // also clears this main's legacy g_node_state / g_async_broadcaster
+        // copies. scripts/check_shutdown_order.sh pins this line.
+        g_node_context.AdoptNodeMainShutdownPolicy(config.shutdown_timeout, &DetachLegacyNodeState);
 
         // Phase 2: Initialize async block validation queue for IBD performance
         std::cout << "Initializing async block validation queue..." << std::endl;
@@ -3303,6 +4056,19 @@ load_genesis_block:  // Bug #29: Label for automatic retry after blockchain wipe
         // IBD HANG FIX #14: Register blockchain_db for block serving
         g_node_context.blockchain_db = &blockchain;
 
+        // Panel 16b8b807 (L1): ONE scope-exit teardown for both indexes. It
+        // is declared HERE -- after `blockchain` and `utxo_set`, before the
+        // first index is created, in main's try-scope -- so on EVERY exit
+        // from this scope (each early `return` below, any added later, or an
+        // exception) it stops and releases g_tx_index and g_coin_stats_index
+        // BEFORE `utxo_set` and `blockchain` are destroyed (reverse
+        // declaration order). The normal teardown still resets both
+        // explicitly before blockchain.Close(); the guard is then a no-op.
+        // An early exit that deletes Dilithion::g_chainParams calls
+        // ReleaseNodeIndexes() BEFORE the delete (the guard would run after
+        // it). Position pinned by scripts/check_index_teardown_guard.sh.
+        NodeIndexTeardownGuard index_teardown_guard;
+
         // PR-3: Optional transaction index. Default OFF; --txindex opts in.
         // On a non-empty chain a cold index requires --reindex to acknowledge
         // the multi-hour rebuild (N2). Callbacks register with chain so future
@@ -3324,10 +4090,21 @@ load_genesis_block:  // Bug #29: Label for automatic retry after blockchain wipe
             }
             int last = g_tx_index->LastIndexedHeight();
             int tip = g_chainstate.GetTip() ? g_chainstate.GetTip()->nHeight : 0;
-            if (last == -1 && tip > 0 && !config.reindex) {
+            // Fold r1 (MEDIUM-2): the N2 predicate lives in the class so both
+            // binaries share it, and a schema-v1 migration (Init wiped the
+            // index "wipe AND rebuild") is exempt: the rebuild is
+            // automatic, the node keeps starting, the index resyncs behind.
+            if (g_tx_index->WipedThisStart()) {
+                // Fold r2 (MEDIUM-3): name the ACTUAL reason; the N2 gate below
+                // is exempt because the rebuild is already unavoidable.
+                std::cerr << "[txindex] index wiped at startup (" << g_tx_index->StartupWipeReason()
+                          << "); rebuilding the index from genesis in the background (chain tip "
+                          << tip << ")" << std::endl;
+            }
+            if (g_tx_index->RequiresReindexAcknowledgement(tip, config.reindex)) {
                 std::cerr << "[txindex] -txindex=1 on a non-empty chain requires -reindex "
                           << "to acknowledge a multi-hour rebuild. Aborting." << std::endl;
-                g_tx_index.reset();
+                ReleaseTxIndexGlobal();   // lane A (A2): never a bare reset
                 return 1;
             }
             if (last >= 0 && tip > last) {
@@ -3335,32 +4112,19 @@ load_genesis_block:  // Bug #29: Label for automatic retry after blockchain wipe
                           << " (chain tip " << tip << ", gap=" << (tip - last)
                           << " blocks)" << std::endl;
             }
-            // PR-7G R1: live connect/disconnect callbacks are GATED on
-            // IsSynced(). While the reindex thread is catching up
+            // PR-7G R1: live connect/disconnect callbacks are GATED on the
+            // index's m_synced latch (and !m_corrupted; not IsSynced(), which
+            // is the readers' check -- panel 16b8b807 R11). While the reindex
+            // thread is catching up
             // (m_synced=false), incoming chain blocks are NOT written by
-            // these lambdas — the reindex thread's outer loop in SyncLoop
-            // catches them via tip-rebase. This is the Bitcoin Core
-            // BaseIndex pattern; it closes the FA-HI-1 leapfrog vector
-            // by separating reindex and live writers temporally rather
-            // than relying on the C1 monotonicity guard alone.
-            g_chainstate.RegisterBlockConnectCallback(
-                [](const CBlock& b, int h, const uint256& hh) {
-                    if (g_tx_index && g_tx_index->IsSynced() &&
-                        !g_tx_index->WriteBlock(b, h, hh)) {
-                        std::cerr << "[txindex] WriteBlock failed at height " << h
-                                  << " (hash " << hh.GetHex().substr(0, 16) << "...) "
-                                  << "-- index now lagging chain" << std::endl;
-                    }
-                });
-            g_chainstate.RegisterBlockDisconnectCallback(
-                [](const CBlock& b, int h, const uint256& hh) {
-                    if (g_tx_index && g_tx_index->IsSynced() &&
-                        !g_tx_index->EraseBlock(b, h, hh)) {
-                        std::cerr << "[txindex] EraseBlock failed at height " << h
-                                  << " (hash " << hh.GetHex().substr(0, 16) << "...) "
-                                  << "-- index may contain stale entries" << std::endl;
-                    }
-                });
+            // the callbacks — the sync thread's cs_main-held final
+            // re-check catches them. This is the Bitcoin Core BaseIndex
+            // pattern; it closes the FA-HI-1 leapfrog vector by separating
+            // reindex and live writers temporally rather than relying on
+            // the C1 monotonicity guard alone. The callback BODIES live in
+            // CTxIndex (BlockConnected / BlockDisconnected) so both node
+            // binaries register the same code from ONE site.
+            CTxIndex::RegisterChainCallbacks(g_chainstate);
             g_tx_index->StartBackgroundSync();
             std::cout << "  [OK] Transaction index initialized" << std::endl;
         }
@@ -3391,6 +4155,8 @@ load_genesis_block:  // Bug #29: Label for automatic retry after blockchain wipe
         // sees the confirms first; the order is irrelevant since
         // processBlock only inspects its own tracked-set, not the mempool.
         std::unique_ptr<policy::fee_estimator::CBlockPolicyEstimator> fee_estimator_owner;
+        // v4.6.0 lane E: scope-exit quiesce for the local above (g_fee_estimator; read by mempool callers, the expiration thread and a chain callback).
+        NodeQuiesceGuard quiesce_fee_estimator{NodeContext::DETACH_FEE_ESTIMATOR};
         if (config.feeestimates) {
             fee_estimator_owner = std::make_unique<policy::fee_estimator::CBlockPolicyEstimator>();
             g_fee_estimator = fee_estimator_owner.get();
@@ -3428,7 +4194,7 @@ load_genesis_block:  // Bug #29: Label for automatic retry after blockchain wipe
             // gate releases on a fully-decayed (effectively empty) state and
             // operators see "no bucket met success_threshold" instead of the
             // accurate "still accumulating". Mirrors the pattern at
-            // g_tx_index's callback above (which also gates on IsSynced()).
+            // g_tx_index's callback above (which gates on its m_synced latch).
             // We use the IBD coordinator since it owns the canonical
             // synced-vs-still-catching-up signal for the live chain.
             // During IBD the live mempool admit path is also degenerate
@@ -3471,7 +4237,7 @@ load_genesis_block:  // Bug #29: Label for automatic retry after blockchain wipe
         // PR-BA-2: Optional UTXO-set statistics index. Default OFF;
         // --coinstatsindex opts in. Mirrors the txindex lifecycle exactly:
         // -reindex required for cold rebuild on warm chain (N2); live
-        // callbacks gated on IsSynced (PR-7G R1); reset() runs BEFORE
+        // callbacks gated on the m_synced latch (PR-7G R1); reset() runs BEFORE
         // blockchain.Close() and BEFORE chainParams cleanup (R3).
         if (config.coinstatsindex_enabled) {
             g_coin_stats_index = std::make_unique<CCoinStatsIndex>();
@@ -3488,11 +4254,17 @@ load_genesis_block:  // Bug #29: Label for automatic retry after blockchain wipe
             }
             int last_cs = g_coin_stats_index->LastIndexedHeight();
             int tip_cs = g_chainstate.GetTip() ? g_chainstate.GetTip()->nHeight : 0;
-            if (last_cs == -1 && tip_cs > 0 && !config.reindex) {
+            if (g_coin_stats_index->WipedThisStart()) {
+                std::cerr << "[coinstatsindex] index wiped at startup ("
+                          << g_coin_stats_index->StartupWipeReason()
+                          << "); rebuilding the index from genesis in the background (chain tip "
+                          << tip_cs << ")" << std::endl;
+            }
+            if (g_coin_stats_index->RequiresReindexAcknowledgement(tip_cs, config.reindex)) {
                 std::cerr << "[coinstatsindex] -coinstatsindex=1 on a non-empty "
                           << "chain requires -reindex to acknowledge a multi-hour "
                           << "rebuild. Aborting." << std::endl;
-                g_coin_stats_index.reset();
+                ReleaseCoinStatsIndexGlobal();   // lane A (A2): never a bare reset
                 return 1;
             }
             if (last_cs >= 0 && tip_cs > last_cs) {
@@ -3500,25 +4272,9 @@ load_genesis_block:  // Bug #29: Label for automatic retry after blockchain wipe
                           << " (chain tip " << tip_cs << ", gap=" << (tip_cs - last_cs)
                           << " blocks)" << std::endl;
             }
-            // Live callbacks gated on IsSynced (BaseIndex pattern).
-            g_chainstate.RegisterBlockConnectCallback(
-                [](const CBlock& b, int h, const uint256& hh) {
-                    if (g_coin_stats_index && g_coin_stats_index->IsSynced() &&
-                        !g_coin_stats_index->WriteBlock(b, h, hh)) {
-                        std::cerr << "[coinstatsindex] WriteBlock failed at height "
-                                  << h << " (hash " << hh.GetHex().substr(0, 16) << "...)"
-                                  << " -- index now lagging chain" << std::endl;
-                    }
-                });
-            g_chainstate.RegisterBlockDisconnectCallback(
-                [](const CBlock& b, int h, const uint256& hh) {
-                    if (g_coin_stats_index && g_coin_stats_index->IsSynced() &&
-                        !g_coin_stats_index->EraseBlock(b, h, hh)) {
-                        std::cerr << "[coinstatsindex] EraseBlock failed at height "
-                                  << h << " (hash " << hh.GetHex().substr(0, 16) << "...)"
-                                  << " -- index may contain stale entries" << std::endl;
-                    }
-                });
+            // Live callbacks gated on the m_synced latch (BaseIndex pattern); bodies live
+            // in CCoinStatsIndex, registered from ONE site for both binaries.
+            CCoinStatsIndex::RegisterChainCallbacks(g_chainstate);
             g_coin_stats_index->StartBackgroundSync();
             std::cout << "  [OK] Coinstatsindex initialized" << std::endl;
         }
@@ -3578,8 +4334,27 @@ load_genesis_block:  // Bug #29: Label for automatic retry after blockchain wipe
         // OnBlockActivated) without inverting against cs_main.
         g_chainstate.RegisterTipUpdateCallback([](const CBlockHeader& header, const uint256& hash) {
             if (g_node_context.headers_manager) {
-                g_node_context.headers_manager->OnBlockActivated(header, hash);
+                // The block index is the record of height and chainwork. Read
+                // both by value (cs_main taken and released inside the accessor),
+                // then hand them to the manager, which takes cs_headers. The two
+                // locks are never held together. No index entry (-1, null) keeps
+                // the manager's parent-derived fallback.
+                int indexHeight = -1;
+                uint256 indexChainWork;
+                if (!g_chainstate.GetBlockHeightAndChainWorkByHash(hash, indexHeight, indexChainWork)) {
+                    indexHeight = -1;
+                    indexChainWork = uint256();
+                }
+                // Only the final tip of an ActivateBestChain call reaches this callback: back-fill the
+                // intermediate blocks of a body-only reorg first (cs_main and cs_headers never nested).
+                g_node_context.headers_manager->BackfillActivatedAncestors(g_chainstate, header);
+                g_node_context.headers_manager->OnBlockActivated(header, hash, indexHeight, indexChainWork);
             }
+            // R4-2 (Core v28.0 UpdatedBlockTip m_recent_rejects.reset()): verdicts
+            // taken against the old tip are void. Runs from the drain with
+            // cs_main RELEASED; ClearRecentlyRejected takes only the relay's own
+            // leaf mutex, so it adds no lock edge.
+            if (auto* relay = g_tx_relay_manager.load()) relay->ClearRecentlyRejected();
         });
         std::cout << "  [OK] Chain tip callback registered for HeadersManager" << std::endl;
 
@@ -3902,12 +4677,16 @@ load_genesis_block:  // Bug #29: Label for automatic retry after blockchain wipe
         // Phase 1.2: Store in NodeContext (Bitcoin Core pattern)
         g_node_context.connman = std::move(connman);
         g_node_context.message_processor = &message_processor;
+        // v4.6.0 lane E: scope-exit quiesce for the local above (net threads and RPC relay read it through g_node_context and g_message_processor).
+        NodeQuiesceGuard quiesce_message_processor{NodeContext::DETACH_MESSAGE_PROCESSOR};
 
         // Phase 5: Create and start async broadcaster for non-blocking message broadcasting
         // Now uses CConnman instead of CConnectionManager
         CAsyncBroadcaster async_broadcaster(g_node_context.connman.get());
         g_async_broadcaster = &async_broadcaster;  // Legacy global
         g_node_context.async_broadcaster = &async_broadcaster;
+        // v4.6.0 lane E: scope-exit quiesce for the local above (the VDF block-found callback reads it; StopProducers() stops it through this pointer).
+        NodeQuiesceGuard quiesce_async_broadcaster{NodeContext::DETACH_ASYNC_BROADCASTER};
 
         // Phase 1.2: Store node state flags in NodeContext
         // Note: atomic values must use .load() when copying
@@ -3934,10 +4713,15 @@ load_genesis_block:  // Bug #29: Label for automatic retry after blockchain wipe
         // CVE-2026-RPC-CORS: gate all-interfaces bind on --public-api
         CHttpServer http_server(api_port, config.public_api);
         g_node_state.http_server = &http_server;
+        g_node_context.http_server = &http_server;  // lane E: StopProducers() stops it
+        // v4.6.0 lane E: scope-exit quiesce for the local above (StopProducers() stops the HTTP server through this pointer).
+        NodeQuiesceGuard quiesce_http_server{NodeContext::DETACH_HTTP_SERVER};
 
         // STRESS TEST FIX: Create cached stats for lock-free API responses
         // Stats are updated every 1 second by background thread, never blocking API
         CCachedChainStats cached_stats;
+        // v4.6.0 lane E: scope-exit quiesce for the local above (the HTTP stats handler captures it by reference; the HTTP workers must stop first).
+        NodeQuiesceGuard quiesce_cached_stats{NodeContext::DETACH_NONE};
         cached_stats.Start([]() -> CCachedChainStats::UpdateData {
             CCachedChainStats::UpdateData data;
 
@@ -4117,7 +4901,7 @@ load_genesis_block:  // Bug #29: Label for automatic retry after blockchain wipe
                     // BUG #148 FIX: Also update CNode::state to prevent state drift
                     // This ensures both CPeer and CNode states stay synchronized
                     if (g_node_context.peer_manager) {
-                        CNode* node = g_node_context.peer_manager->GetNode(peer_id);
+                        auto node = g_node_context.peer_manager->GetNode(peer_id);
                         if (node && node->state.load() < CNode::STATE_VERSION_SENT) {
                             node->state.store(CNode::STATE_VERSION_SENT);
                         }
@@ -4176,20 +4960,15 @@ load_genesis_block:  // Bug #29: Label for automatic retry after blockchain wipe
                 return;
             }
 
-            // BUG #62 FIX: Compare our height with peer's announced height
-            int ourHeight = g_chainstate.GetTip() ? g_chainstate.GetTip()->nHeight : 0;
-            int peerHeight = g_node_context.headers_manager->GetPeerStartHeight(peer_id);
-
-            // Request headers if peer is ahead OR if we're at genesis
-            // Header requests are managed by IBD coordinator - don't request here.
-            // Requesting from every peer on VERSION causes header racing.
-            (void)peerHeight;  // Suppress unused warning
-            (void)ourHeight;
+            // Ask this peer for headers once when the node is synced (the per-peer GETHEADERS limit applies).
+            // While not synced the IBD coordinator's single headers sync peer keeps the pipeline, and
+            // CIbdCoordinator::UpdateState asks every connected peer once when the node becomes synced.
+            RequestHeadersOnHandshake(g_node_context, peer_id);
 
             // BIP 130: Send sendheaders to request HEADERS instead of INV for new blocks
             // This reduces latency by 1 round trip when peer announces new blocks
             if (g_node_context.connman && g_node_context.message_processor) {
-                CNode* node = g_node_context.connman->GetNode(peer_id);
+                auto node = g_node_context.connman->GetNode(peer_id);
                 if (node && !node->fSentSendHeaders.load()) {
                     CNetMessage sendheaders_msg = g_node_context.message_processor->CreateSendHeadersMessage();
                     g_node_context.connman->PushMessage(peer_id, sendheaders_msg);
@@ -4203,7 +4982,7 @@ load_genesis_block:  // Bug #29: Label for automatic retry after blockchain wipe
             // high_bandwidth=true means we want unsolicited compact blocks for new blocks
             // version=1 is the only supported version (version 2 is for segwit)
             if (g_node_context.connman && g_node_context.message_processor) {
-                CNode* node = g_node_context.connman->GetNode(peer_id);
+                auto node = g_node_context.connman->GetNode(peer_id);
                 if (node && !node->fSentSendCmpct.load()) {
                     // Request high-bandwidth mode: peer sends cmpctblock immediately on new blocks
                     CNetMessage sendcmpct_msg = g_node_context.message_processor->CreateSendCmpctMessage(true, 1);
@@ -4296,16 +5075,17 @@ load_genesis_block:  // Bug #29: Label for automatic retry after blockchain wipe
             // Request headers from them - use a large assumed height since peer will only
             // send headers they actually have. The peer's best_known_height will be updated
             // automatically when we receive their headers (in headers_manager.cpp).
-            // NOTE: Use force=true to bypass dedup check - INV announcements indicate new
-            // blocks exist that we haven't requested yet, regardless of tracking state.
+            // NOTE: The dedup check is bypassed - INV announcements indicate new blocks exist that we
+            // haven't requested yet, regardless of tracking state. The request goes through the per-peer
+            // GETHEADERS limiter (POLLGAP D1-6): a peer with a request outstanding is not asked again.
             if (hasUnknownBlocks && g_node_context.headers_manager) {
                 int our_header_height = g_node_context.headers_manager->GetBestHeight();
                 // Use large number - peer sends whatever they actually have (up to 2000 per batch)
                 int assumed_peer_height = our_header_height + 2000;
                 if (g_verbose.load(std::memory_order_relaxed))
                     std::cout << "[INV-SYNC] Unknown block announced by peer " << peer_id
-                              << ", requesting headers (force=true)" << std::endl;
-                g_node_context.headers_manager->SyncHeadersFromPeer(peer_id, assumed_peer_height, true);
+                              << ", requesting headers" << std::endl;
+                g_node_context.headers_manager->RequestHeadersOnAnnouncement(peer_id, assumed_peer_height);
             }
 
             // DISABLED: Legacy inv-based block requests
@@ -4323,53 +5103,23 @@ load_genesis_block:  // Bug #29: Label for automatic retry after blockchain wipe
         });
 
         // Register getdata handler to serve blocks to requesting peers
+        // NETH-1 R2i: the serving logic is the shared HandleGetData (block_processing.cpp),
+        // registered by both node binaries; the tests drive the same function.
         message_processor.SetGetDataHandler([&blockchain](
             int peer_id, const std::vector<NetProtocol::CInv>& requested_items) {
-
-            for (const auto& item : requested_items) {
-                if (item.type == NetProtocol::MSG_BLOCK_INV) {
-                    // Look up block in database by RandomX hash
-                    // SIMPLIFICATION: We now use RandomX hash everywhere, so direct lookup should work
-                    CBlock block;
-                    bool found = blockchain.ReadBlock(item.hash, block);
-
-                    if (found) {
-                        // Send block to requesting peer
-                        if (g_node_context.connman && g_node_context.message_processor) {
-                            CNetMessage blockMsg = g_node_context.message_processor->CreateBlockMessage(block);
-                            auto serialized = blockMsg.Serialize();
-                            if (g_verbose.load(std::memory_order_relaxed)) {
-                                std::cout << "[BLOCK-SERVE] Sending block " << item.hash.GetHex().substr(0, 16)
-                                          << "... to peer " << peer_id
-                                          << " (vtx=" << block.vtx.size() << " bytes, msg=" << serialized.size() << " bytes)" << std::endl;
-                            }
-                            g_node_context.connman->PushMessage(peer_id, blockMsg);
-                            if (g_verbose.load(std::memory_order_relaxed))
-                                std::cout << "[BLOCK-SERVE] PushMessage SUCCEEDED for block to peer " << peer_id << std::endl;
-                        }
-                    } else {
-                        std::cout << "[P2P] Peer " << peer_id << " requested unknown block: "
-                                  << item.hash.GetHex().substr(0, 16) << "..." << std::endl;
-                        // DEBUG: Check if block exists in chainstate under this hash
-                        if (g_verbose.load(std::memory_order_relaxed)) {
-                            CBlockIndex* pindex = g_chainstate.GetBlockIndex(item.hash);
-                            if (pindex) {
-                                std::cout << "[DEBUG] Block IS in chainstate at height " << pindex->nHeight
-                                          << " but NOT in block database!" << std::endl;
-                            } else {
-                                std::cout << "[DEBUG] Block NOT in chainstate either - hash doesn't exist" << std::endl;
-                            }
-                        }
-                    }
-                }
-                // Phase 5: Transaction relay - implement MSG_TX_INV handling after testnet stabilizes
-            }
+            HandleGetData(g_node_context, blockchain, peer_id, requested_items);
         });
 
         // Register block handler to validate and save received blocks
         // Uses ProcessNewBlock() extracted function for reusability (BIP 152 compact blocks)
-        message_processor.SetBlockHandler([&blockchain](int peer_id, const CBlock& block) {
+        message_processor.SetBlockHandler([&blockchain](int peer_id, const CBlock& block, const CPeerDownloadClock::Stamp& stamp) {
             auto result = ProcessNewBlock(g_node_context, blockchain, peer_id, block);
+            // a held block releases every cmpctblock in-flight mark for
+            // it (Core 5064 + 3622): the getdata-pending mark this block answers,
+            // and any other peer's parked partial. A block pooled as an ORPHAN is a good
+            // delivery and ends the slot the same way; only a block that validation
+            // REJECTED is judged by the slot state (E11 / E12a).
+            ReleaseCmpctInFlightOrReject(g_node_context, blockchain, peer_id, block.GetHash(), result, stamp);
             // Note: Invalid PoW tracking is handled inside ProcessNewBlock
             if (g_verbose.load(std::memory_order_relaxed))
                 std::cout << "[BLOCK-HANDLER] Result: " << BlockProcessResultToString(result) << std::endl;
@@ -4416,62 +5166,28 @@ load_genesis_block:  // Bug #29: Label for automatic retry after blockchain wipe
                 }
             }
 
-            // Collect up to 2000 headers starting from hashStart
-            std::vector<CBlockHeader> headers;
+            // Collect up to MAX_HEADERS_RESULTS headers after the common block
             CBlockIndex* pindex = g_chainstate.GetBlockIndex(hashStart);
+            CBlockIndex* pTip = pindex ? g_chainstate.GetTip() : nullptr;
 
-            if (pindex) {
-                // BUG FIX: Check if common block is on the active chain.
-                // If it's on a fork, pnext will be NULL and we'd send 0 headers.
-                // Instead, find the fork point and send active chain headers.
-                CBlockIndex* pTip = g_chainstate.GetTip();
-                if (pTip) {
-                    CBlockIndex* pActiveAtHeight = pTip->GetAncestor(pindex->nHeight);
-                    if (pActiveAtHeight && pActiveAtHeight->GetBlockHash() != pindex->GetBlockHash()) {
-                        // Common block is on a fork - walk back to find fork point
-                        int forkHeight = pindex->nHeight;
-                        CBlockIndex* pForkWalk = pindex;
-                        while (forkHeight > 0 && pForkWalk && pForkWalk->pprev) {
-                            forkHeight--;
-                            pForkWalk = pForkWalk->pprev;
-                            CBlockIndex* pActiveCheck = pTip->GetAncestor(forkHeight);
-                            if (pActiveCheck && pActiveCheck->GetBlockHash() == pForkWalk->GetBlockHash()) {
-                                // Found the fork point
-                                break;
-                            }
-                        }
-                        if (g_verbose.load(std::memory_order_relaxed))
-                            std::cout << "[IBD] Common block at height " << pindex->nHeight
-                                      << " is on a fork, fork point at height " << forkHeight << std::endl;
-                        // Send headers from active chain starting after fork point
-                        for (int h = forkHeight + 1; h <= pTip->nHeight && headers.size() < 2000; h++) {
-                            CBlockIndex* pBlock = pTip->GetAncestor(h);
-                            if (pBlock) {
-                                headers.push_back(pBlock->header);
-                            }
-                        }
-                    } else {
-                        // Common block is on active chain - walk forward via active chain
-                        for (int h = pindex->nHeight + 1; h <= pTip->nHeight && headers.size() < 2000; h++) {
-                            CBlockIndex* pBlock = pTip->GetAncestor(h);
-                            if (pBlock) {
-                                headers.push_back(pBlock->header);
-                            }
-                            // Stop if we reach the stop hash
-                            if (!msg.hashStop.IsNull() && pBlock && pBlock->GetBlockHash() == msg.hashStop) {
-                                break;
-                            }
-                        }
-                    }
+            // Always send HEADERS response, even if empty (Bitcoin Core protocol requirement).
+            // A repeat of a deep window already served twice in the window gets no reply (GetHeadersBrake).
+            auto send = [peer_id](const std::vector<CBlockHeader>& headers) {
+                if (g_verbose.load(std::memory_order_relaxed))
+                    std::cout << "[IBD] Sending " << headers.size() << " header(s) to peer " << peer_id << std::endl;
+                if (g_node_context.connman && g_node_context.message_processor) {
+                    CNetMessage headersMsg = g_node_context.message_processor->CreateHeadersMessage(headers);
+                    g_node_context.connman->PushMessage(peer_id, headersMsg);
                 }
-            }
-
-            // Always send HEADERS response, even if empty (Bitcoin Core protocol requirement)
-            if (g_verbose.load(std::memory_order_relaxed))
-                std::cout << "[IBD] Sending " << headers.size() << " header(s) to peer " << peer_id << std::endl;
-            if (g_node_context.connman && g_node_context.message_processor) {
-                CNetMessage headersMsg = g_node_context.message_processor->CreateHeadersMessage(headers);
-                g_node_context.connman->PushMessage(peer_id, headersMsg);
+            };
+            if (g_node_context.connman) {
+                g_node_context.connman->WithPinnedNode(peer_id, [&](CNode& node) {
+                    if (!ServeGetHeaders(pTip, pindex, msg.hashStop, node.m_getheaders_brake, GetTime(), send, nullptr) &&
+                        node.m_getheaders_brake.ShouldLogRefusal()) {
+                        LogPrintf(NET, INFO, "[IBD] GETHEADERS from peer %d: the same range was already served %d times in %d s; no reply to repeats until the window ends\n",
+                                  peer_id, GetHeadersBrake::kServesPerWindow, static_cast<int>(GetHeadersBrake::kWindowSecs));
+                    }
+                });
             }
         });
 
@@ -4480,6 +5196,8 @@ load_genesis_block:  // Bug #29: Label for automatic retry after blockchain wipe
         // Background thread handles hash computation and validation
         message_processor.SetHeadersHandler([](int peer_id, const std::vector<CBlockHeader>& headers) {
             if (headers.empty()) {
+                // POLLGAP P1: an empty HEADERS message is the peer's answer to our request (upstream clears on it).
+                if (g_node_context.headers_manager) g_node_context.headers_manager->OnEmptyHeadersReply(peer_id);
                 return;
             }
 
@@ -4509,7 +5227,7 @@ load_genesis_block:  // Bug #29: Label for automatic retry after blockchain wipe
         // instead of INV (saves 1 round trip)
         message_processor.SetSendHeadersHandler([](int peer_id) {
             if (g_node_context.connman) {
-                CNode* node = g_node_context.connman->GetNode(peer_id);
+                auto node = g_node_context.connman->GetNode(peer_id);
                 if (node) {
                     node->fPreferHeaders.store(true);
                     if (g_verbose.load(std::memory_order_relaxed))
@@ -4529,7 +5247,7 @@ load_genesis_block:  // Bug #29: Label for automatic retry after blockchain wipe
             }
 
             if (g_node_context.connman) {
-                CNode* node = g_node_context.connman->GetNode(peer_id);
+                auto node = g_node_context.connman->GetNode(peer_id);
                 if (node) {
                     node->fSupportsCompactBlocks.store(true);
                     node->fHighBandwidth.store(high_bandwidth);
@@ -4542,226 +5260,23 @@ load_genesis_block:  // Bug #29: Label for automatic retry after blockchain wipe
 
         // BIP 152: Handle cmpctblock (compact block) from peers
         // Phase 4: Full mempool-based block reconstruction
-        message_processor.SetCmpctBlockHandler([&blockchain, &message_processor](int peer_id, const CBlockHeaderAndShortTxIDs& cmpctblock) {
-            uint256 blockHash = cmpctblock.header.GetHash();
-            if (g_verbose.load(std::memory_order_relaxed))
-                std::cout << "[BIP152] Received CMPCTBLOCK from peer " << peer_id
-                          << " (hash=" << blockHash.GetHex().substr(0, 16) << "..."
-                          << ", prefilled=" << cmpctblock.prefilledtxn.size()
-                          << ", shorttxids=" << cmpctblock.shorttxids.size() << ")" << std::endl;
-
-            // Check if we already have this block
-            CBlockIndex* pindex = g_chainstate.GetBlockIndex(blockHash);
-            if (pindex) {
-                if (g_verbose.load(std::memory_order_relaxed))
-                    std::cout << "[BIP152] Already have block " << blockHash.GetHex().substr(0, 16)
-                              << "... at height " << pindex->nHeight << std::endl;
-                return;
-            }
-
-            // Phase 4: Full mempool reconstruction
-            // 1. Get mempool transactions
-            CTxMemPool* mempool = g_mempool.load();
-            std::vector<CTransaction> mempool_txs;
-            if (mempool) {
-                auto tx_refs = mempool->GetOrderedTxs();
-                mempool_txs.reserve(tx_refs.size());
-                for (const auto& tx_ref : tx_refs) {
-                    if (tx_ref) {
-                        mempool_txs.push_back(*tx_ref);
-                    }
-                }
-                if (g_verbose.load(std::memory_order_relaxed))
-                    std::cout << "[BIP152] Attempting reconstruction with " << mempool_txs.size() << " mempool txns" << std::endl;
-            }
-
-            // 2. Create PartiallyDownloadedBlock and fill from mempool
-            auto partial_block = std::make_unique<PartiallyDownloadedBlock>();
-            ReadStatus status = partial_block->InitData(cmpctblock, mempool_txs);
-
-            if (status == ReadStatus::OK) {
-                // 3a. Fully reconstructed - extract and validate block
-                CBlock block;
-                if (!partial_block->GetBlock(block)) {
-                    if (g_verbose.load(std::memory_order_relaxed))
-                        std::cout << "[BIP152] Block reconstruction failed (merkle mismatch) - requesting full block" << std::endl;
-                    // Merkle root mismatch - request full block as fallback
-                    if (g_node_context.connman && g_node_context.message_processor) {
-                        NetProtocol::CInv block_inv(NetProtocol::MSG_BLOCK_INV, blockHash);
-                        std::vector<NetProtocol::CInv> inv_vec = {block_inv};
-                        CNetMessage getdata_msg = g_node_context.message_processor->CreateGetDataMessage(inv_vec);
-                        g_node_context.connman->PushMessage(peer_id, getdata_msg);
-                    }
-                    return;
-                }
-
-                if (g_verbose.load(std::memory_order_relaxed))
-                    std::cout << "[BIP152] Block fully reconstructed from mempool!" << std::endl;
-
-                // Process the reconstructed block using ProcessNewBlock with precomputed hash
-                auto result = ProcessNewBlock(g_node_context, blockchain, peer_id, block, &blockHash);
-                if (g_verbose.load(std::memory_order_relaxed))
-                    std::cout << "[BIP152] ProcessNewBlock result: " << BlockProcessResultToString(result) << std::endl;
-
-            } else if (status == ReadStatus::EXTRA_TXN) {
-                // 3b. Need missing transactions - send GETBLOCKTXN
-                auto missing_indices = partial_block->GetMissingTxIndices();
-                size_t missing_count = missing_indices.size();
-                size_t total_txns = cmpctblock.prefilledtxn.size() + cmpctblock.shorttxids.size();
-
-                if (g_verbose.load(std::memory_order_relaxed))
-                    std::cout << "[BIP152] Need " << missing_count << "/" << total_txns
-                              << " missing transactions - sending GETBLOCKTXN" << std::endl;
-
-                // Store partial block for completion when BLOCKTXN arrives
-                {
-                    std::lock_guard<std::mutex> lock(g_node_context.cs_partial_blocks);
-                    g_node_context.partial_blocks[blockHash.GetHex()] =
-                        std::make_pair(peer_id, std::move(partial_block));
-                }
-
-                // Send GETBLOCKTXN request
-                if (g_node_context.connman && g_node_context.message_processor) {
-                    BlockTransactionsRequest req;
-                    req.blockhash = blockHash;
-                    req.indexes = missing_indices;
-                    CNetMessage getblocktxn_msg = g_node_context.message_processor->CreateGetBlockTxnMessage(req);
-                    g_node_context.connman->PushMessage(peer_id, getblocktxn_msg);
-                }
-
-            } else {
-                // 3c. Invalid compact block - request full block as fallback
-                if (g_verbose.load(std::memory_order_relaxed))
-                    std::cout << "[BIP152] Compact block invalid (status=" << static_cast<int>(status)
-                              << ") - requesting full block" << std::endl;
-                if (g_node_context.connman && g_node_context.message_processor) {
-                    NetProtocol::CInv block_inv(NetProtocol::MSG_BLOCK_INV, blockHash);
-                    std::vector<NetProtocol::CInv> inv_vec = {block_inv};
-                    CNetMessage getdata_msg = g_node_context.message_processor->CreateGetDataMessage(inv_vec);
-                    g_node_context.connman->PushMessage(peer_id, getdata_msg);
-                }
-            }
+        message_processor.SetCmpctBlockHandler([&blockchain](int peer_id, const CBlockHeaderAndShortTxIDs& cmpctblock) {
+            HandleCmpctBlock(g_node_context, blockchain, peer_id, cmpctblock);
         });
 
         // BIP 152: Handle getblocktxn (request for missing transactions)
         // Peer needs specific transactions from a block we sent as compact
-        message_processor.SetGetBlockTxnHandler([&blockchain, &message_processor](int peer_id, const BlockTransactionsRequest& req) {
-            if (g_verbose.load(std::memory_order_relaxed))
-                std::cout << "[BIP152] Received GETBLOCKTXN from peer " << peer_id
-                          << " (block=" << req.blockhash.GetHex().substr(0, 16)
-                          << "..., " << req.indexes.size() << " txns requested)" << std::endl;
-
-            // Load the requested block
-            CBlock block;
-            if (!blockchain.ReadBlock(req.blockhash, block)) {
-                if (g_verbose.load(std::memory_order_relaxed))
-                    std::cout << "[BIP152] Don't have requested block " << req.blockhash.GetHex().substr(0, 16) << "..." << std::endl;
-                return;
-            }
-
-            // Deserialize transactions from block
-            std::vector<CTransaction> transactions;
-            if (!DeserializeTransactionsFromVtx(block.vtx, transactions)) {
-                if (g_verbose.load(std::memory_order_relaxed))
-                    std::cout << "[BIP152] Failed to deserialize transactions from block" << std::endl;
-                return;
-            }
-
-            // Build response with requested transactions
-            BlockTransactions resp;
-            resp.blockhash = req.blockhash;
-
-            for (uint16_t idx : req.indexes) {
-                if (idx >= transactions.size()) {
-                    if (g_verbose.load(std::memory_order_relaxed))
-                        std::cout << "[BIP152] Peer requested invalid tx index " << idx
-                                  << " (block has " << transactions.size() << " txns)" << std::endl;
-                    // Misbehave
-                    if (g_node_context.peer_manager) {
-                        g_node_context.peer_manager->Misbehaving(peer_id, 10, MisbehaviorType::PARSE_FAILURE);
-                    }
-                    return;
-                }
-                resp.txn.push_back(transactions[idx]);
-            }
-
-            // Send blocktxn response
-            if (g_node_context.connman && g_node_context.message_processor) {
-                CNetMessage blocktxn_msg = g_node_context.message_processor->CreateBlockTxnMessage(resp);
-                g_node_context.connman->PushMessage(peer_id, blocktxn_msg);
-                if (g_verbose.load(std::memory_order_relaxed))
-                    std::cout << "[BIP152] Sent BLOCKTXN with " << resp.txn.size() << " transactions to peer " << peer_id << std::endl;
-            }
+        message_processor.SetGetBlockTxnHandler([&blockchain](int peer_id, const BlockTransactionsRequest& req) {
+            // NETH-1 R2d: the serving logic is the shared HandleGetBlockTxn
+            // (block_processing.cpp), so a test drives the production code.
+            HandleGetBlockTxn(g_node_context, blockchain, peer_id, req);
         });
 
         // BIP 152: Handle blocktxn (missing transactions response)
         // Phase 4: Complete block reconstruction with received transactions
-        message_processor.SetBlockTxnHandler([&blockchain](int peer_id, const BlockTransactions& resp) {
-            if (g_verbose.load(std::memory_order_relaxed))
-                std::cout << "[BIP152] Received BLOCKTXN from peer " << peer_id
-                          << " (block=" << resp.blockhash.GetHex().substr(0, 16)
-                          << "..., " << resp.txn.size() << " txns)" << std::endl;
-
-            // Find pending partial block
-            std::unique_ptr<PartiallyDownloadedBlock> partial_block;
-            int original_peer_id = -1;
-            {
-                std::lock_guard<std::mutex> lock(g_node_context.cs_partial_blocks);
-                auto it = g_node_context.partial_blocks.find(resp.blockhash.GetHex());
-                if (it == g_node_context.partial_blocks.end()) {
-                    if (g_verbose.load(std::memory_order_relaxed))
-                        std::cout << "[BIP152] No pending partial block for " << resp.blockhash.GetHex().substr(0, 16)
-                                  << "... (may have been completed or timed out)" << std::endl;
-                    return;
-                }
-                original_peer_id = it->second.first;
-                partial_block = std::move(it->second.second);
-                g_node_context.partial_blocks.erase(it);
-            }
-
-            // Verify response is from the peer we requested from
-            if (g_verbose.load(std::memory_order_relaxed) && peer_id != original_peer_id) {
-                std::cout << "[BIP152] BLOCKTXN from unexpected peer " << peer_id
-                          << " (expected " << original_peer_id << ") - accepting anyway" << std::endl;
-            }
-
-            // Fill in missing transactions
-            ReadStatus status = partial_block->FillMissingTxs(resp.txn);
-            if (status != ReadStatus::OK) {
-                if (g_verbose.load(std::memory_order_relaxed))
-                    std::cout << "[BIP152] Failed to fill missing transactions (status=" << static_cast<int>(status)
-                              << ") - requesting full block" << std::endl;
-                // Fall back to full block request
-                if (g_node_context.connman && g_node_context.message_processor) {
-                    NetProtocol::CInv block_inv(NetProtocol::MSG_BLOCK_INV, resp.blockhash);
-                    std::vector<NetProtocol::CInv> inv_vec = {block_inv};
-                    CNetMessage getdata_msg = g_node_context.message_processor->CreateGetDataMessage(inv_vec);
-                    g_node_context.connman->PushMessage(peer_id, getdata_msg);
-                }
-                return;
-            }
-
-            // Extract reconstructed block
-            CBlock block;
-            if (!partial_block->GetBlock(block)) {
-                if (g_verbose.load(std::memory_order_relaxed))
-                    std::cout << "[BIP152] Block reconstruction failed (merkle mismatch) - requesting full block" << std::endl;
-                if (g_node_context.connman && g_node_context.message_processor) {
-                    NetProtocol::CInv block_inv(NetProtocol::MSG_BLOCK_INV, resp.blockhash);
-                    std::vector<NetProtocol::CInv> inv_vec = {block_inv};
-                    CNetMessage getdata_msg = g_node_context.message_processor->CreateGetDataMessage(inv_vec);
-                    g_node_context.connman->PushMessage(peer_id, getdata_msg);
-                }
-                return;
-            }
-
-            if (g_verbose.load(std::memory_order_relaxed))
-                std::cout << "[BIP152] Block fully reconstructed with " << resp.txn.size() << " received transactions!" << std::endl;
-
-            // Process the reconstructed block using ProcessNewBlock with precomputed hash
-            auto result = ProcessNewBlock(g_node_context, blockchain, peer_id, block, &resp.blockhash);
-            if (g_verbose.load(std::memory_order_relaxed))
-                std::cout << "[BIP152] ProcessNewBlock result: " << BlockProcessResultToString(result) << std::endl;
+        message_processor.SetBlockTxnHandler([&blockchain](int peer_id, const BlockTransactions& resp, const CPeerDownloadClock::Stamp& stamp) {
+            // Only THIS peer's PARKED entry is eligible (Core 3639-3651).
+            HandleBlockTxn(g_node_context, blockchain, peer_id, resp, stamp);
         });
 
         // Digital DNA P2P Handlers: Clock drift and bandwidth measurement protocol
@@ -4905,9 +5420,34 @@ load_genesis_block:  // Bug #29: Label for automatic retry after blockchain wipe
             // Check by MIK (not address) to match how discovery decides what to request.
             auto existing = g_node_context.dna_registry->get_identity_by_mik(mik);
             if (!existing) {
-                // First time seeing this MIK — accept without rate-limiting, as the
-                // miner's initial-registration broadcast establishes the peer_id→MIK
-                // mapping that subsequent samples rely on for plausibility.
+                // H-1: rate-cap unsolicited new-MIK registrations per peer.
+                // The first-seen path otherwise returns before the existing-MIK
+                // pipeline's per-peer token bucket, letting one peer send a stream of distinct
+                // MIKs (each = a permanent registry write + Sybil-compare work). A
+                // legitimate miner broadcasting its own single registration consumes
+                // one token; a stream of them is held to the bucket rate.
+                //
+                // The bucket is keyed by peer_id and is the SAME per-peer bucket the
+                // existing-MIK path below spends from (consume_peer_bucket, one
+                // shared state). Effect: a peer that sends many samples of any kind
+                // uses up its own tokens and so throttles only ITS OWN first-seen
+                // registrations; other peers' buckets are untouched.
+                if (!g_dna_sample_limiter.consume_peer_bucket(peer_id, now_sec)) {
+                    // Log at most one line per peer per 60 s so a stream of drops
+                    // cannot itself fill the log.
+                    static digital_dna::DropLogThrottle s_drop_log;
+                    const bool log_it = s_drop_log.should_log(peer_id, now_sec);
+                    if (log_it) {
+                        std::cout << "[DNA] RATE-LIMITED: dropped first-seen DNA registration from peer "
+                                  << peer_id << " (per-peer sample budget spent; at most one such line per peer per 60s)"
+                                  << std::endl;
+                    }
+                    return;
+                }
+                // First time seeing this MIK: registered once the peer's bucket
+                // allows it. The miner's initial-registration broadcast establishes
+                // the peer_id→MIK mapping that subsequent samples rely on for
+                // plausibility.
                 //
                 // Signed trailer is intentionally ignored on first-registration:
                 // the pubkey may not be in our identity DB yet (if the chain hasn't
@@ -5165,6 +5705,9 @@ load_genesis_block:  // Bug #29: Label for automatic retry after blockchain wipe
                             std::thread::hardware_concurrency();
         CMiningController miner(mining_threads);
         g_node_state.miner = &miner;
+        g_node_context.miner = &miner;  // lane E: StopProducers() stops it
+        // v4.6.0 lane E: scope-exit quiesce for the local above (StopProducers() stops the RandomX miner through this pointer).
+        NodeQuiesceGuard quiesce_miner{NodeContext::DETACH_MINER};
         std::cout << "  [OK] Mining controller initialized (" << mining_threads << " threads)" << std::endl;
 
         // Phase 3b: Initialize VDF mining subsystem
@@ -5179,9 +5722,13 @@ load_genesis_block:  // Bug #29: Label for automatic retry after blockchain wipe
             Dilithion::g_chainParams->vdfCooldownActiveWindow : CCooldownTracker::ACTIVE_WINDOW;
         CCooldownTracker cooldown_tracker(vdf_cooldown_window);
         g_node_context.cooldown_tracker = &cooldown_tracker;
+        // v4.6.0 lane E: scope-exit quiesce for the local above (ConnectTip gates the VDF cooldown consensus check on it, under cs_main).
+        NodeQuiesceGuard quiesce_cooldown_tracker{NodeContext::DETACH_COOLDOWN_TRACKER};
 
         CVDFMiner vdf_miner;
         g_node_context.vdf_miner = &vdf_miner;
+        // v4.6.0 lane E: scope-exit quiesce for the local above (StopProducers() stops the VDF miner through this pointer).
+        NodeQuiesceGuard quiesce_vdf_miner{NodeContext::DETACH_VDF_MINER};
 
         // VDF miner configuration (set up later after wallet is ready)
         uint64_t vdf_iterations = Dilithion::g_chainParams ?
@@ -5276,6 +5823,8 @@ load_genesis_block:  // Bug #29: Label for automatic retry after blockchain wipe
         // BUG #56 FIX: Full wallet persistence with Bitcoin Core pattern
         CWallet wallet;
         g_node_state.wallet = &wallet;
+        // v4.6.0 lane E: scope-exit quiesce for the local above (the [&wallet] chain callbacks and the miners' block-found callbacks capture it by reference, and the validation queue fires them: E4).
+        NodeQuiesceGuard quiesce_wallet{NodeContext::DETACH_WALLET};
         // LP-7 L1 (opt-in, default OFF): when --require-seed-migration is set, the
         // wallet refuses to sign spends while the HD seed is still plaintext-at-rest.
         wallet.SetRequireSeedMigration(config.require_seed_migration);
@@ -5287,8 +5836,25 @@ load_genesis_block:  // Bug #29: Label for automatic retry after blockchain wipe
         bool wallet_loaded = false;
 
         if (config.relay_only) {
+            // T5: the relay-only branch never creates or restores a wallet, so a
+            // --restore-mnemonic here used to be dropped without a word. Say so and
+            // stop (same operator-recovery contract as the L-1 gate in the full-wallet branch).
+            if (!config.restore_mnemonic.empty()) {
+                std::cerr << "[Wallet] FATAL: --restore-mnemonic was given but --relay-only never "
+                             "creates or restores a wallet. Run without --relay-only to restore (move "
+                             "any existing wallet.dat aside, do not delete it), or pass no "
+                             "--restore-mnemonic. Aborting startup." << std::endl;
+                return 1;
+            }
             // Relay-only mode: load existing wallet but skip interactive creation
-            if (std::filesystem::exists(wallet_path)) {
+            if (std::filesystem::exists(wallet_path) &&
+                ClassifyWalletFileOnce(wallet_path, nullptr) == WalletFileState::NewerFormat) {
+                // Made by a newer Dilithion: say so, copy nothing, change nothing,
+                // and carry on as a relay without a wallet. A relay node must relay.
+                std::cerr << "  WARNING: " << kNewerWalletMessage
+                          << " Continuing relay-only WITHOUT a wallet." << std::endl;
+                std::cerr.flush();
+            } else if (std::filesystem::exists(wallet_path)) {
                 std::cout << "Initializing wallet (relay-only, load-only)..." << std::endl;
                 if (wallet.Load(wallet_path)) {
                     wallet_loaded = true;
@@ -5307,12 +5873,11 @@ load_genesis_block:  // Bug #29: Label for automatic retry after blockchain wipe
                     // Incremental rescan to sync wallet with chain tip
                     int32_t wallet_height = wallet.GetBestBlockHeight();
                     int chain_height = g_chainstate.GetHeight();
-                    if (wallet_height < 0 || wallet_height > chain_height) {
-                        std::cout << "  Rescanning blockchain (full)..." << std::endl;
-                        wallet.RescanFromHeight(g_chainstate, blockchain, 0, chain_height);
-                    } else if (wallet_height < chain_height) {
-                        std::cout << "  Rescanning blocks " << (wallet_height + 1) << " to " << chain_height << "..." << std::endl;
-                        wallet.RescanFromHeight(g_chainstate, blockchain, wallet_height + 1, chain_height);
+                    // WAL-1: same discovery-then-scan sequence as the full-wallet branch
+                    // (an existing wallet.dat may be HD; --rescan must discover before scanning).
+                    const WalletRescan::SyncResult relay_sync = WalletRescan::SyncWalletAtLoad(wallet, utxo_set, g_chainstate, blockchain, false, config.rescan, wallet_height, chain_height);
+                    if (relay_sync.mode != WalletRescan::SyncMode::NONE && !relay_sync.scanOk) {
+                        std::cerr << "  WARNING: Rescan failed" << std::endl;
                     }
                     unsigned int h = static_cast<unsigned int>(g_chainstate.GetHeight());
                     int64_t mature = wallet.GetAvailableBalance(utxo_set, h);
@@ -5375,6 +5940,13 @@ load_genesis_block:  // Bug #29: Label for automatic retry after blockchain wipe
                 wallet_unreadable = true;
                 wallet_locked = true;
                 break;
+            case WalletFileState::NewerFormat:
+                // Made by a newer Dilithion. Stop before anything is copied,
+                // created or replaced, and do not suggest either flag that
+                // would replace the file.
+                std::cerr << std::endl << "  ERROR: " << kNewerWalletMessage << std::endl;
+                std::cerr.flush();
+                return 1;
             case WalletFileState::Invalid:
                 wallet_unreadable = true;
                 break;
@@ -5484,12 +6056,28 @@ load_genesis_block:  // Bug #29: Label for automatic retry after blockchain wipe
             }
         }
 
+        // WAL-1: set when a recovery-phrase restore succeeds on this boot; drives
+        // gap-limit address discovery + a full rescan at the BUG #56 site below.
+        bool restored_this_boot = false;
+
+        // L-1: --restore-mnemonic over an existing, loadable wallet.dat used to be ignored
+        // without a word (the restore branch below runs only for an empty wallet). Say so and
+        // stop, so an operator recovering funds is never left on the wrong wallet.
+        if (!config.restore_mnemonic.empty() && !wallet.GetAddresses().empty()) {
+            std::cerr << "[Wallet] FATAL: --restore-mnemonic was given but wallet.dat already exists and "
+                         "loaded (" << wallet.GetAddresses().size() << " addresses). Move wallet.dat "
+                         "aside (do not delete it), or pass no --restore-mnemonic to use the existing "
+                         "wallet. Aborting startup." << std::endl;
+            return 1;
+        }
+
         // Generate HD wallet if wallet is empty (new wallet creation) or restore from mnemonic
         if (wallet.GetAddresses().empty()) {
             // Check if restoring from mnemonic via command line
             if (!config.restore_mnemonic.empty()) {
                 std::cout << "  Restoring wallet from provided recovery phrase..." << std::endl;
                 if (wallet.InitializeHDWallet(config.restore_mnemonic, "")) {
+                    restored_this_boot = true;
                     std::cout << "  [OK] Wallet restored successfully from recovery phrase!" << std::endl;
 
                     // Generate and display first receiving address
@@ -5631,6 +6219,7 @@ load_genesis_block:  // Bug #29: Label for automatic retry after blockchain wipe
                 std::cout << "  Restoring wallet from recovery phrase..." << std::endl;
 
                 if (wallet.InitializeHDWallet(normalized, "")) {
+                    restored_this_boot = true;
                     std::cout << "  [OK] Wallet restored successfully!" << std::endl;
 
                     CDilithiumAddress addr = wallet.GetNewHDAddress();
@@ -5889,11 +6478,13 @@ load_genesis_block:  // Bug #29: Label for automatic retry after blockchain wipe
         std::cout << "  Wallet best block: " << wallet_height << ", Chain height: " << chain_height << std::endl;
         std::cout.flush();
 
-        if (wallet_height < 0 || wallet_height > chain_height) {
-            // Full rescan needed: new wallet OR wallet ahead of chain (possible reorg)
-            std::cout << "  Rescanning blockchain (full scan from genesis)..." << std::endl;
-            std::cout.flush();
-            if (wallet.RescanFromHeight(g_chainstate, blockchain, 0, chain_height)) {
+        // WAL-1: after a recovery-phrase restore (or --rescan) first discover every
+        // used receive/change address (gap limit 20) from the UTXO set, THEN scan
+        // the chain from genesis so the discovered addresses' history is found.
+        const WalletRescan::SyncResult wallet_sync = WalletRescan::SyncWalletAtLoad(wallet, utxo_set, g_chainstate, blockchain, restored_this_boot, config.rescan, wallet_height, chain_height);
+        std::cout.flush();
+        if (wallet_sync.mode == WalletRescan::SyncMode::FULL) {
+            if (wallet_sync.scanOk) {
                 unsigned int height = static_cast<unsigned int>(chain_height);
                 // BUG #114 FIX: Use GetAvailableBalance() for consistency with RPC
                 // Previously used GetBalance() - GetImmatureBalance() which could differ
@@ -5911,12 +6502,9 @@ load_genesis_block:  // Bug #29: Label for automatic retry after blockchain wipe
             } else {
                 std::cerr << "  WARNING: Rescan failed" << std::endl;
             }
-        } else if (wallet_height < chain_height) {
-            // Incremental rescan: scan only blocks since wallet's last sync
-            std::cout << "  Rescanning blocks " << (wallet_height + 1) << " to " << chain_height
-                      << " (incremental)..." << std::endl;
-            std::cout.flush();
-            if (wallet.RescanFromHeight(g_chainstate, blockchain, wallet_height + 1, chain_height)) {
+        } else if (wallet_sync.mode == WalletRescan::SyncMode::INCREMENTAL) {
+            // Incremental rescan ran inside SyncWalletAtLoad: only blocks since the wallet's last sync
+            if (wallet_sync.scanOk) {
                 unsigned int height = static_cast<unsigned int>(chain_height);
                 // BUG #114 FIX: Use GetAvailableBalance() for consistency with RPC
                 int64_t mature = wallet.GetAvailableBalance(utxo_set, height);
@@ -6307,7 +6895,14 @@ load_genesis_block:  // Bug #29: Label for automatic retry after blockchain wipe
                             auto existing = g_node_context.dna_registry->get_identity_by_mik(mikArr);
                             if (existing) {
                                 auto localHash = existing->hash();
-                                if (localHash != mikData.dna_hash) {
+                                // Mismatch is EXPECTED with the current DNA maturity (per-node
+                                // behavioural registries legitimately disagree — the reason
+                                // dnaHashEnforcementHeight is disabled) and it fires on a large
+                                // fraction of blocks, so it is noise for operators, not signal.
+                                // Verbose-only; the DNA reliability review is
+                                // tracked on the operations board.
+                                if (localHash != mikData.dna_hash &&
+                                    g_verbose.load(std::memory_order_relaxed)) {
                                     std::cout << "[DNA] Block " << height
                                               << ": DNA commitment mismatch for MIK (soft check, not rejected)"
                                               << std::endl;
@@ -6318,6 +6913,23 @@ load_genesis_block:  // Bug #29: Label for automatic retry after blockchain wipe
                 }
             }
         });
+
+        // HOSTLOOP C5: give each stamped child of the active tip one full connect under the rules this release
+        // applies. Once, on this thread, after the last block-connect callback and before the network starts, so
+        // nothing else can move the chain while it runs; g_node_context.sync_coordinator is still unset here.
+        (void)RejudgeStampedTipChildren(g_node_context, blockchain, g_chainstate);
+
+        // TEST-ONLY: DILITHION_TEST_LOG_DEBUG=1 raises the log level to DEBUG before the network starts.
+        if (TestLogDebugRequested(std::getenv("DILITHION_TEST_LOG_DEBUG"))) {
+            CLoggingConfig::GetInstance().SetLogLevel(LogLevel::LVL_DEBUG);
+            LogPrintf(ALL, INFO, "DILITHION_TEST_LOG_DEBUG=1: log level raised to DEBUG (test run)\n");
+        }
+
+        // TEST-ONLY: DILITHION_TEST_DNA_PUSH_SECS changes the DNA re-broadcast interval; say so once.
+        if (DnaPushIntervalSecs() != DNA_PUSH_DEFAULT_SECS) {
+            LogPrintf(ALL, INFO, "DILITHION_TEST_DNA_PUSH_SECS: DNA broadcast interval is %lld seconds (test run)\n",
+                      static_cast<long long>(DnaPushIntervalSecs()));
+        }
 
         // NOW start CConnman (after all interactive wallet prompts are complete)
         // This runs for BOTH normal mode and relay-only mode
@@ -6776,6 +7388,8 @@ load_genesis_block:  // Bug #29: Label for automatic retry after blockchain wipe
         // Initialize socket layer (required for Windows)
         std::cerr.flush();
         CSocketInit socket_init;
+        // v4.6.0 lane E: scope-exit quiesce for the local above (its destructor tears the socket layer down; every socket user must stop first).
+        NodeQuiesceGuard quiesce_socket_init{NodeContext::DETACH_NONE};
         std::cerr.flush();
 
         // Phase 5: CConnman handles socket binding and listening internally
@@ -6805,7 +7419,12 @@ load_genesis_block:  // Bug #29: Label for automatic retry after blockchain wipe
 
         // Initiate outbound connections for --connect nodes (manual=true for auto-reconnect)
         if (!config.connect_nodes.empty()) {
-            std::cout << "Initiating outbound connections..." << std::endl;
+            // --connect mode: ONLY connect to specified peers — skip hardcoded seeds + AddrMan.
+            // Ported from dilv-node d690e7db (2026-03-25); the shared connman guard existed but
+            // dilithion-node never SET the flag, so --connect nodes still reached mainnet seeds
+            // (surfaced 2026-08-14 when an isolated test node connected to live seeds in ~20s).
+            g_node_context.connman->m_connect_only = true;
+            std::cout << "Initiating outbound connections (connect-only mode)..." << std::endl;
             for (const auto& node_addr : config.connect_nodes) {
                 std::cout << "  Connecting to " << node_addr << "..." << std::endl;
 
@@ -6892,6 +7511,10 @@ load_genesis_block:  // Bug #29: Label for automatic retry after blockchain wipe
                     g_node_state.running = false;  // break the maintenance loop
                     // EPOCH-WAIT-EXEMPT: MAIN THREAD, SHUTDOWN, AND THE BOUND IS CHECKABLE: the P2P-maintenance thread sleeps in 1 SECOND STEPS and re-tests g_node_state.running each step (see its loop), so this join returns within ~1 s of the flag clearing. ⚠️ The earlier reason was "nothing drains after this" -- true, but unfalsifiable from the site and therefore worthless to the next reader; round-9 F58. The 1 s tick is the fact that can be read and can become false
                     t.join();
+                    // v4.6.0 lane E: COMPLETION marker (a CNode* holder has
+                    // exited); the unwind-order arm asserts it precedes the
+                    // CNode free. A destructor must not throw.
+                    try { LogPrintf(ALL, INFO, "[Shutdown] joined: P2P maintenance thread"); } catch (...) {}
                 }
             }
         } p2p_maint_joiner{p2p_maint_thread};
@@ -6919,9 +7542,11 @@ load_genesis_block:  // Bug #29: Label for automatic retry after blockchain wipe
                     // Periodic transaction rebroadcast (every 60 seconds)
                     // Only rebroadcast txs older than 2 minutes (already had a chance to propagate).
                     // BATCHED: Send up to 8 txs per cycle as a single INV message per peer
-                    // to stay well under the INV rate limit (10 messages/sec) on the receiving side.
+                    // to keep one message per peer per cycle; the receiving side allows 200 INV messages per peer per second.
+                    // The batch is the next 8 by txid after a cursor (wrapping), so over successive cycles every waiting tx is reached.
                     {
                         static auto last_tx_rebroadcast = std::chrono::steady_clock::now();
+                        static uint256 rebroadcast_cursor;
                         auto now = std::chrono::steady_clock::now();
                         auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(now - last_tx_rebroadcast).count();
                         if (elapsed >= 60) {
@@ -6931,16 +7556,17 @@ load_genesis_block:  // Bug #29: Label for automatic retry after blockchain wipe
                                 auto txs = mempool->GetUnconfirmedOlderThan(120);
                                 if (!txs.empty()) {
                                     const size_t MAX_REBROADCAST = 8;
+                                    auto batch = SelectRebroadcastBatch(txs, rebroadcast_cursor, MAX_REBROADCAST);
                                     std::vector<NetProtocol::CInv> inv_vec;
                                     size_t count = 0;
-                                    for (const auto& tx : txs) {
+                                    for (const auto& tx : batch) {
                                         inv_vec.push_back(NetProtocol::CInv(NetProtocol::MSG_TX_INV, tx->GetHash()));
                                         if (auto coll = g_node_context.GetDNACollector()) {
                                             auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                                 std::chrono::system_clock::now().time_since_epoch()).count();
                                             coll->on_tx_relayed(static_cast<uint64_t>(now_ms));
                                         }
-                                        if (++count >= MAX_REBROADCAST) break;
+                                        ++count;
                                     }
                                     // Send single batched INV to all peers
                                     if (!inv_vec.empty()) {
@@ -7041,9 +7667,9 @@ load_genesis_block:  // Bug #29: Label for automatic retry after blockchain wipe
                     {
                         static auto last_dna_push = std::chrono::steady_clock::now();
                         auto now_push = std::chrono::steady_clock::now();
-                        auto push_elapsed = std::chrono::duration_cast<std::chrono::minutes>(
+                        auto push_elapsed = std::chrono::duration_cast<std::chrono::seconds>(
                             now_push - last_dna_push).count();
-                        if (push_elapsed >= 15 &&
+                        if (push_elapsed >= DnaPushIntervalSecs() &&
                             g_node_context.dna_registry &&
                             g_node_context.connman &&
                             g_node_context.message_processor) {
@@ -7091,10 +7717,12 @@ load_genesis_block:  // Bug #29: Label for automatic retry after blockchain wipe
                                         if (!dup) known_miks.push_back(m);
                                     }
                                 }
-                                auto nodes = g_node_context.connman->GetNodes();
                                 std::vector<int> peer_ids;
-                                for (auto* n : nodes) {
-                                    if (n && n->IsConnected()) peer_ids.push_back(n->id);
+                                {
+                                    auto nodes = g_node_context.connman->GetNodes();
+                                    for (const CNodeRef& n : nodes) {
+                                        if (n && n->IsConnected()) peer_ids.push_back(n->id);
+                                    }
                                 }
 
                                 if (!peer_ids.empty()) {
@@ -7167,10 +7795,12 @@ load_genesis_block:  // Bug #29: Label for automatic retry after blockchain wipe
                             g_node_context.connman && g_node_context.message_processor) {
 
                             // Collect peer IDs once for both operations
-                            auto nodes = g_node_context.connman->GetNodes();
                             std::vector<int> peer_ids;
-                            for (auto* n : nodes) {
-                                if (n && n->IsConnected()) peer_ids.push_back(n->id);
+                            {
+                                auto nodes = g_node_context.connman->GetNodes();
+                                for (const CNodeRef& n : nodes) {
+                                    if (n && n->IsConnected()) peer_ids.push_back(n->id);
+                                }
                             }
 
                             // Clock drift: send dnatsync to random peer every 5 minutes
@@ -7243,26 +7873,35 @@ load_genesis_block:  // Bug #29: Label for automatic retry after blockchain wipe
 #endif
 
                     // Sleep for 30 seconds between maintenance cycles, polled in
-                    // 1s steps. This thread is JOINED on the way out (see the
+                    // 100 ms steps. This thread is JOINED on the way out (see the
                     // joiner where it is declared); an uninterruptible 30s sleep
                     // would add up to 30s to every exit, error returns included.
-                    for (int maint_tick = 0; maint_tick < 30 && g_node_state.running; ++maint_tick) {
-                        // EPOCH-WAIT-EXEMPT: ⚠️ P2P-MAINTENANCE THREAD, a long-lived concurrent thread that runs AFTER start -- NOT the main thread and NOT before any checkpoint. It sleeps 30 x 1 s between maintenance cycles. It never calls EpochCheckpoint and resolves no CBlockIndex*, so it publishes no epoch and pins nothing; the 1 s stepping exists so a join at exit is prompt. (Round-8 F50: was labelled "before the main loop's first checkpoint", which described where the code SITS, not which thread runs it.)
-                        std::this_thread::sleep_for(std::chrono::seconds(1));
+                    for (int maint_tick = 0; maint_tick < 300 && g_node_state.running; ++maint_tick) {
+                        // EPOCH-WAIT-EXEMPT: ⚠️ P2P-MAINTENANCE THREAD, a long-lived concurrent thread that runs AFTER start -- NOT the main thread and NOT before any checkpoint. It sleeps 300 x 100 ms between maintenance cycles. It never calls EpochCheckpoint and resolves no CBlockIndex*, so it publishes no epoch and pins nothing; the 100 ms stepping exists so a join at exit is prompt. (Round-8 F50: was labelled "before the main loop's first checkpoint", which described where the code SITS, not which thread runs it.)
+                        std::this_thread::sleep_for(std::chrono::milliseconds(100));
                     }
                 } catch (const std::system_error& e) {
                     std::cerr << "[P2P-Maint] System error in maintenance loop: " << e.what()
                               << " (code: " << e.code() << ")" << std::endl;
-                    // EPOCH-WAIT-EXEMPT: ⚠️ P2P-MAINTENANCE THREAD, a long-lived concurrent thread that runs AFTER start -- NOT the main thread and NOT before any checkpoint. It sleeps 30 x 1 s between maintenance cycles. It never calls EpochCheckpoint and resolves no CBlockIndex*, so it publishes no epoch and pins nothing; the 1 s stepping exists so a join at exit is prompt. (Round-8 F50: was labelled "before the main loop's first checkpoint", which described where the code SITS, not which thread runs it.)
-                    std::this_thread::sleep_for(std::chrono::seconds(5));
+                    // Error backoff: 5 s total, polled in 100 ms steps so a join at exit stays prompt.
+                    for (int backoff_tick = 0; backoff_tick < 50 && g_node_state.running; ++backoff_tick) {
+                        // EPOCH-WAIT-EXEMPT: ⚠️ P2P-MAINTENANCE THREAD, a long-lived concurrent thread that runs AFTER start -- NOT the main thread and NOT before any checkpoint. This is its error backoff: 50 x 100 ms (5 s) after a caught exception, re-testing the run flag each step so a join at exit is prompt. It never calls EpochCheckpoint and resolves no CBlockIndex*, so it publishes no epoch and pins nothing.
+                        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                    }
                 } catch (const std::exception& e) {
                     std::cerr << "[P2P-Maint] Exception in maintenance loop: " << e.what() << std::endl;
-                    // EPOCH-WAIT-EXEMPT: ⚠️ P2P-MAINTENANCE THREAD, a long-lived concurrent thread that runs AFTER start -- NOT the main thread and NOT before any checkpoint. It sleeps 30 x 1 s between maintenance cycles. It never calls EpochCheckpoint and resolves no CBlockIndex*, so it publishes no epoch and pins nothing; the 1 s stepping exists so a join at exit is prompt. (Round-8 F50: was labelled "before the main loop's first checkpoint", which described where the code SITS, not which thread runs it.)
-                    std::this_thread::sleep_for(std::chrono::seconds(5));
+                    // Error backoff: 5 s total, polled in 100 ms steps so a join at exit stays prompt.
+                    for (int backoff_tick = 0; backoff_tick < 50 && g_node_state.running; ++backoff_tick) {
+                        // EPOCH-WAIT-EXEMPT: ⚠️ P2P-MAINTENANCE THREAD, a long-lived concurrent thread that runs AFTER start -- NOT the main thread and NOT before any checkpoint. This is its error backoff: 50 x 100 ms (5 s) after a caught exception, re-testing the run flag each step so a join at exit is prompt. It never calls EpochCheckpoint and resolves no CBlockIndex*, so it publishes no epoch and pins nothing.
+                        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                    }
                 } catch (...) {
                     std::cerr << "[P2P-Maint] Unknown exception in maintenance loop" << std::endl;
-                    // EPOCH-WAIT-EXEMPT: ⚠️ P2P-MAINTENANCE THREAD, a long-lived concurrent thread that runs AFTER start -- NOT the main thread and NOT before any checkpoint. It sleeps 30 x 1 s between maintenance cycles. It never calls EpochCheckpoint and resolves no CBlockIndex*, so it publishes no epoch and pins nothing; the 1 s stepping exists so a join at exit is prompt. (Round-8 F50: was labelled "before the main loop's first checkpoint", which described where the code SITS, not which thread runs it.)
-                    std::this_thread::sleep_for(std::chrono::seconds(5));
+                    // Error backoff: 5 s total, polled in 100 ms steps so a join at exit stays prompt.
+                    for (int backoff_tick = 0; backoff_tick < 50 && g_node_state.running; ++backoff_tick) {
+                        // EPOCH-WAIT-EXEMPT: ⚠️ P2P-MAINTENANCE THREAD, a long-lived concurrent thread that runs AFTER start -- NOT the main thread and NOT before any checkpoint. This is its error backoff: 50 x 100 ms (5 s) after a caught exception, re-testing the run flag each step so a join at exit is prompt. It never calls EpochCheckpoint and resolves no CBlockIndex*, so it publishes no epoch and pins nothing.
+                        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                    }
                 }
                 }
 
@@ -7295,6 +7934,9 @@ load_genesis_block:  // Bug #29: Label for automatic retry after blockchain wipe
         std::cout << "[4/6] Initializing RPC server..." << std::flush;
         CRPCServer rpc_server(config.rpcport);
         g_node_state.rpc_server = &rpc_server;
+        g_node_context.rpc_server = &rpc_server;  // lane E: StopProducers() stops it
+        // v4.6.0 lane E: scope-exit quiesce for the local above (StopProducers() stops the RPC server through this pointer; the session-accepted chain callbacks read g_node_state.rpc_server).
+        NodeQuiesceGuard quiesce_rpc_server{NodeContext::DETACH_RPC_SERVER};
 
         // Register components with RPC server
         rpc_server.RegisterWallet(&wallet);
@@ -7306,7 +7948,10 @@ load_genesis_block:  // Bug #29: Label for automatic retry after blockchain wipe
         rpc_server.SetTestnet(config.testnet);
         rpc_server.SetPublicAPI(config.public_api);  // Light wallet REST API (for seed nodes)
         rpc_server.SetAttestationRateLimit(config.attestation_rate_limit);  // Sybil defense Phase 0
-        rpc_server.SetDataDir(Dilithion::g_chainParams->dataDir);  // For swap state persistence
+        // OPS-1/WAL-4 fix: pass config.datadir, NOT g_chainParams->dataDir —
+        // the chainparams field ignores --datadir=PATH (same class as the
+        // MaybeTriggerChainRebuild fix below, M1 H1 / RT F-5).
+        rpc_server.SetDataDir(config.datadir);  // For swap state persistence
         rpc_server.SetPersistMempool(config.persistmempool);  // PR-MP-FIX F#8: gate savemempool RPC
 
         // T1.B: wake any RPC worker parked on the wait-* condition variable.
@@ -7337,7 +7982,13 @@ load_genesis_block:  // Bug #29: Label for automatic retry after blockchain wipe
         static Attestation::CSeedAttestationKey seedAttestKey;
         static CASNDatabase asnDatabase;
         if (seedCapable && Dilithion::g_chainParams) {
-            std::string dataDir = Dilithion::g_chainParams->dataDir;
+            // OPS-1/WAL-4 fix: pass config.datadir, NOT g_chainParams->dataDir
+            // — the chainparams field ignores --datadir=PATH, so with
+            // --generate-seed-key this previously minted a NEW consensus
+            // attestation key into the compiled-default directory instead of
+            // the operator's --datadir (same class as the MaybeTriggerChain
+            // Rebuild fix below, M1 H1 / RT F-5).
+            std::string dataDir = config.datadir;
 
             // Load ASN database from data directory (or project root)
             std::string asnPath = dataDir + "/ip2asn-v4.tsv";
@@ -7351,7 +8002,7 @@ load_genesis_block:  // Bug #29: Label for automatic retry after blockchain wipe
             }
 
             if (asnDatabase.IsLoaded()) {
-                // Finding B + Fix 1 (extreview PR#121): the datacenter ASN list is a
+                // Finding B + Fix 1 (external review): the datacenter ASN list is a
                 // SEPARATE defense from attestation capacity — it powers the
                 // datacenter-IP Sybil ban via IsDatacenterIP(). An EMPTY datacenter
                 // set makes IsDatacenterIP() fail OPEN (always false). On a
@@ -7387,7 +8038,7 @@ load_genesis_block:  // Bug #29: Label for automatic retry after blockchain wipe
             // v1 plaintext key is migrated to v2 when the passphrase is set, and
             // refused (fatal) when no passphrase + no --allow-plaintext-seed-key.
             //
-            // LP-13 (extreview HIGH): PRESENCE test (stat), not ifstream::good()
+            // LP-13 (review): PRESENCE test (stat), not ifstream::good()
             // readability — a present-but-unreadable key must still be treated as
             // present so genuineFailure fires (fail loud, M-1). See SeedKeyFilePresent.
             bool keyFileExists = Attestation::SeedKeyFilePresent(dataDir);
@@ -7404,8 +8055,26 @@ load_genesis_block:  // Bug #29: Label for automatic retry after blockchain wipe
                                  "without a usable consensus signing key. Aborting startup." << std::endl;
                     return 1;
                 }
-                std::cerr << "[Attestation] No seed attestation key and minting not requested; "
-                             "this relay will not serve attestations." << std::endl;
+                // RPCH L288: absent key is INFO (LoadOrGenerate already logged it),
+                // unless the operator declared --attestation-seed=1.
+                if (Attestation::ResolveSeedIdentity(
+                        Dilithion::g_chainParams->seedAttestationIPs,
+                        Dilithion::g_chainParams->seedAttestationPubkeys,
+                        config.external_ip, std::vector<uint8_t>(),
+                        asnDatabase.IsLoaded(),
+                        Dilithion::g_chainParams->attestationDatacenterBan,
+                        asnDatabase.DatacenterASNCount() > 0,
+                        config.attestation_seed, /*keyPresent=*/false).decision ==
+                    Attestation::SeedIdentityDecision::FATAL_DECLARED_UNRESOLVED) {
+                    std::cerr << "[Attestation] FATAL: --attestation-seed=1 was given but there is no "
+                                 "usable seed attestation key. Provision one (--generate-seed-key) or "
+                                 "drop the flag. Aborting startup." << std::endl;
+                    return 1;
+                }
+                std::cerr << "[Attestation] INFO: this node will not serve attestations "
+                             "(no seed key at " << dataDir << "/" << Attestation::SEED_KEY_FILENAME
+                          << ", minting not requested; pass --generate-seed-key to provision a "
+                             "seed key)." << std::endl;
             } else {
                 // M-1/M-2 (seed key-identity validation, fail-LOUD) + HIGH-1/HIGH-2
                 // fold. Resolve our --externalip to a seed_id and decide the
@@ -7425,7 +8094,9 @@ load_genesis_block:  // Bug #29: Label for automatic retry after blockchain wipe
                     seedIPs, seedPubkeys, config.external_ip, seedAttestKey.GetPubKey(),
                     asnDatabase.IsLoaded(),
                     Dilithion::g_chainParams->attestationDatacenterBan,
-                    asnDatabase.DatacenterASNCount() > 0);
+                    asnDatabase.DatacenterASNCount() > 0,
+                    config.attestation_seed, /*keyPresent=*/true,
+                    /*keyIsV1Plaintext=*/seedAttestKey.LoadedPlaintext());
 
                 bool registerSeed = false;
                 switch (ident.decision) {
@@ -7441,6 +8112,31 @@ load_genesis_block:  // Bug #29: Label for automatic retry after blockchain wipe
                                      "minted key not registered in chainparams). Aborting startup."
                                   << std::endl;
                         return 1;
+                    case Attestation::SeedIdentityDecision::FATAL_DECLARED_UNRESOLVED:
+                        // RPCH L288: a key is loaded but --externalip matches no
+                        // configured seed slot. A real seed would silently leave the
+                        // attestation quorum; fail loud with both remedies.
+                        {
+                            std::string slotList;
+                            for (const auto& slotIp : seedIPs) {
+                                if (!slotList.empty()) slotList += ", ";
+                                slotList += slotIp;
+                            }
+                            std::cerr << "[Attestation] Configured seed slots (seedAttestationIPs): "
+                                      << (slotList.empty() ? std::string("(none)") : slotList)
+                                      << std::endl;
+                        }
+                        std::cerr << "[Attestation] FATAL: a seed attestation key is loaded but "
+                                     "--externalip (\"" << config.external_ip << "\") matches no "
+                                     "configured seed slot (seedAttestationIPs, listed above). Either set "
+                                     "--externalip to this seed's configured public IP, or pass "
+                                     "--attestation-seed=0 if this node is NOT an attestation seed. "
+                                     "Relay-only nodes running v4.4.x minted this key automatically "
+                                     "(" << dataDir << "/" << Attestation::SEED_KEY_FILENAME << "); if "
+                                     "this node is not one of the configured seeds, start it with "
+                                     "--attestation-seed=0 or remove that file. "
+                                     "Aborting startup." << std::endl;
+                        return 1;
                     case Attestation::SeedIdentityDecision::SKIP_NOT_A_SEED:
                         // HIGH-1 fix: a configured seed set is present but this node's
                         // --externalip matches no configured seed slot. This node is
@@ -7449,6 +8145,25 @@ load_genesis_block:  // Bug #29: Label for automatic retry after blockchain wipe
                         // file). Do NOT register and do NOT abort — a non-seed's
                         // attestations are rejected by consensus anyway, so skipping
                         // is correct and keeps the node available (zero security loss).
+                        if (ident.legacyKeyNotSeed) {
+                            std::cerr << "[Attestation] WARNING: an old seed attestation key (created "
+                                         "automatically by v4.4.x relay builds) is loaded, but "
+                                         "--externalip matches no configured seed, so this node is not a "
+                                         "seed and will not sign attestations. Start with "
+                                         "--attestation-seed=0 to silence this; do not delete "
+                                      << dataDir << "/" << Attestation::SEED_KEY_FILENAME << "."
+                                      << std::endl;
+                            break;
+                        }
+                        if (ident.seedId >= 0) {
+                            // --attestation-seed=0 wins even when the identity resolved.
+                            std::cerr << "[Attestation] WARNING: --externalip resolved to configured "
+                                         "seed slot " << ident.seedId << ", but --attestation-seed=0 "
+                                         "declares this node is not a seed; not registering as an "
+                                         "attestation seed (continuing to run normally)."
+                                      << std::endl;
+                            break;
+                        }
                         std::cerr << "[Attestation] WARNING: this node's --externalip does not match a "
                                      "configured seed; not registering as an attestation seed "
                                      "(continuing to run normally). Set --externalip=<this seed's "
@@ -7478,7 +8193,7 @@ load_genesis_block:  // Bug #29: Label for automatic retry after blockchain wipe
                             ident.seedId, CRPCServer::SeedDegradedReason::NO_ASN);
                         break;
                     case Attestation::SeedIdentityDecision::DEGRADED_NO_DATACENTER_LIST:
-                        // Fix 1 (extreview PR#121): valid identity, ASN DB loaded,
+                        // Fix 1 (external review): valid identity, ASN DB loaded,
                         // but a datacenter-ban chain with an EMPTY datacenter ASN list
                         // (IsDatacenterIP would fail OPEN). Mirror DEGRADED_NO_ASN: do
                         // NOT abort, do NOT register attestation, loud ERROR, distinct
@@ -7523,6 +8238,8 @@ load_genesis_block:  // Bug #29: Label for automatic retry after blockchain wipe
 
         // Register Digital DNA RPC commands
         std::unique_ptr<digital_dna::DigitalDNARpc> dna_rpc;
+        // v4.6.0 lane E: scope-exit quiesce for the local above (the RPC handlers registered from it capture a raw pointer; the RPC workers must stop first).
+        NodeQuiesceGuard quiesce_dna_rpc{NodeContext::DETACH_NONE};
         if (g_node_context.dna_registry) {
             dna_rpc = std::make_unique<digital_dna::DigitalDNARpc>(*g_node_context.dna_registry);
             dna_rpc->register_commands();
@@ -7885,10 +8602,13 @@ load_genesis_block:  // Bug #29: Label for automatic retry after blockchain wipe
             }
         }
 
-        // Phase 4: Initialize WebSocket server if configured
+        // Phase 4: Initialize WebSocket server if configured. It authenticates
+        // like the HTTP RPC and refuses browser pages whose Origin is not
+        // listed in rpcwebsocketorigin= (see CRPCServer::InitializeWebSocket).
         int64_t ws_port = config_parser.GetInt64("rpcwebsocketport", 0);
         if (ws_port > 0 && ws_port <= 65535) {
-            if (!rpc_server.InitializeWebSocket(static_cast<uint16_t>(ws_port))) {
+            if (!rpc_server.InitializeWebSocket(static_cast<uint16_t>(ws_port),
+                                                config_parser.GetList("rpcwebsocketorigin"))) {
                 std::cerr << "WARNING: Failed to initialize WebSocket server, continuing without WebSocket" << std::endl;
             }
         }
@@ -7898,6 +8618,75 @@ load_genesis_block:  // Bug #29: Label for automatic retry after blockchain wipe
             return 1;
         }
         std::cout << "  [OK] RPC server listening on port " << config.rpcport << std::endl;
+#ifdef DILITHION_SHUTDOWN_UNWIND_SEAM
+        // TEST BINARY ONLY: dilithion-node-unwindtest, built by `make
+        // shutdown_unwind_order_test` from this file with the macro; the
+        // production dilithion-node is compiled without it. It leaves main's
+        // try-scope HERE -- CConnman, the P2P maintenance thread, the async
+        // broadcaster and the RPC workers (every CNode* holder) are all live --
+        // by an early return or an exception, so
+        // scripts/shutdown_unwind_order_test.sh can pin the real unwind order on
+        // this binary (lane E fold, E1/E2). Neither exit is reachable from real
+        // inputs at this point: no natural input exits here, and none throws.
+        if (const char* unwind_test = std::getenv("DILITHION_TEST_UNWIND")) {
+            // Let every CNode* holder's threads reach their loops first (the
+            // RPC workers were created by the Start() just above): the arm
+            // requires each holder to report "running when the stop began" >= 1,
+            // and must measure the stop order, not thread start-up latency.
+            // VEU fold R1: a BOUNDED POLL (30 s) for each holder's expected live
+            // population (not just nonzero) on every holder the arm measures, replacing the fixed 1 s settle.
+            // On timeout it says so loudly and the arm FAILS the case; it never
+            // passes it.
+            {
+                // VEU fold R1: the barrier waits for each holder's EXPECTED
+                // population, not merely a nonzero count: CConnman's 5 thread
+                // identities, the RPC pool's announced size, the headers
+                // manager's spawned hash workers + processor (>= 2), the
+                // broadcaster 1 and the validation queue 1.
+                const auto barrier_start = std::chrono::steady_clock::now();
+                // kConnmanThreads = 5: the five CConnman thread bodies that hold a LiveThreadScope
+                // (src/net/connman.cpp: ThreadSocketHandler:1033, ThreadMessageHandler:1075,
+                // HeadersWorkerThread:1285, BlocksWorkerThread:1347 (NUM_BLOCK_WORKERS=1, connman.h:481),
+                // ThreadOpenConnections:1445), spawned in CConnman::Start at connman.cpp:284-334.
+                constexpr int kConnmanThreads = 5;
+                const int rpc_expected = static_cast<int>(rpc_server.WorkerPoolSize());
+                const auto live_all = [&]() {
+                    if (!g_node_context.connman || !g_node_context.headers_manager || !g_node_context.validation_queue) return false;
+                    const int hm_expected = g_node_context.headers_manager->SpawnedThreadCount();
+                    return g_node_context.connman->LiveThreadCount() == kConnmanThreads
+                        && async_broadcaster.LiveThreadCount() == 1
+                        && hm_expected >= 2 && g_node_context.headers_manager->LiveThreadCount() == hm_expected
+                        && g_node_context.validation_queue->LiveThreadCount() == 1
+                        && rpc_expected >= 1 && rpc_server.LiveThreadCount() == rpc_expected;
+                };
+                while (!live_all() && std::chrono::steady_clock::now() - barrier_start < std::chrono::seconds(30)) {
+                    // EPOCH-WAIT-EXEMPT: TEST BINARY ONLY (DILITHION_SHUTDOWN_UNWIND_SEAM, absent from the production node): the MAIN thread, before its main loop, polls every 20 ms for at most 30 s, then leaves main's try-scope for good -- a bounded pause on an exit path, never a steady-state pin.
+                    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                }
+                const long long barrier_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - barrier_start).count();
+                std::ostringstream pops;
+                pops << "connman=" << (g_node_context.connman ? g_node_context.connman->LiveThreadCount() : -1) << "/" << kConnmanThreads
+                     << " broadcaster=" << async_broadcaster.LiveThreadCount() << "/1"
+                     << " headers=" << (g_node_context.headers_manager ? g_node_context.headers_manager->LiveThreadCount() : -1) << "/"
+                     << (g_node_context.headers_manager ? g_node_context.headers_manager->SpawnedThreadCount() : -1)
+                     << " queue=" << (g_node_context.validation_queue ? g_node_context.validation_queue->LiveThreadCount() : -1) << "/1"
+                     << " rpc=" << rpc_server.LiveThreadCount() << "/" << rpc_expected;
+                if (live_all()) {
+                    std::cout << "[unwind-test] startup barrier: every holder at its expected population after " << barrier_ms << " ms (" << pops.str() << ")" << std::endl;
+                } else {
+                    std::cout << "[unwind-test] STARTUP BARRIER TIMEOUT after " << barrier_ms << " ms: a holder never reached its expected population (" << pops.str() << ")" << std::endl;
+                }
+            }
+            if (std::strcmp(unwind_test, "return") == 0) {
+                std::cout << "[unwind-test] early return from main's try-scope" << std::endl;
+                return 1;
+            }
+            if (std::strcmp(unwind_test, "throw") == 0) {
+                throw std::runtime_error("[unwind-test] exception out of main's try-scope");
+            }
+        }
+#endif
 
         // Start mining if requested
         // BUG #54 FIX: Don't block here - let main loop run for block downloads
@@ -8075,6 +8864,8 @@ load_genesis_block:  // Bug #29: Label for automatic retry after blockchain wipe
         // Phase 5.1: Initialize IBD Coordinator (must be after all components are ready)
         CIbdCoordinator ibd_coordinator(g_chainstate, g_node_context);
         g_node_context.ibd_coordinator = &ibd_coordinator;  // Register for IsSynced() access
+        // v4.6.0 lane E: scope-exit quiesce for the local above (ibd_coordinator and the sync_coordinator adapter over it; the validation queue reads the adapter outside cs_main: E2).
+        NodeQuiesceGuard quiesce_ibd_coordinator{NodeContext::DETACH_IBD_COORDINATOR};
 
         // v4.3.4 cut Block 7+8: sync_coordinator always backs onto legacy
         // CIbdCoordinator via CIbdCoordinatorAdapter. port::CPeerManager
@@ -8252,7 +9043,11 @@ load_genesis_block:  // Bug #29: Label for automatic retry after blockchain wipe
             // the claim is corrected.
             {
                 EpochOfflineScope offline(&g_chainstate);
-                std::this_thread::sleep_for(std::chrono::seconds(1));
+                // One-second tick in 50 ms slices: a shutdown request clears
+                // g_node_state.running and is seen within 50 ms, not up to 1 s.
+                for (int tick_slice = 0; tick_slice < 20 && g_node_state.running; ++tick_slice) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                }
             }
 
             // v4.0.18: keep the RegistrationManager driving on every iteration.
@@ -9037,6 +9832,9 @@ load_genesis_block:  // Bug #29: Label for automatic retry after blockchain wipe
         }
 
         // Shutdown
+        // Lane E fold (E3): the main loop saw the flag; say which signal set
+        // it, if one did (the handler itself does no I/O).
+        LogShutdownSignal();
         std::cout << std::endl;
         std::cout << "[Shutdown] Initiating graceful shutdown..." << std::endl;
         // J1: from here on, every stage boundary is recorded and timed, and a
@@ -9047,11 +9845,25 @@ load_genesis_block:  // Bug #29: Label for automatic retry after blockchain wipe
         Dilithion::ShutdownProgress::ArmWatchdog(config.shutdown_timeout);
         Dilithion::ShutdownProgress::Stage("miners + VDF");
 
-        // Clear ibd_coordinator pointer before local variable goes out of scope
-        g_node_context.ibd_coordinator = nullptr;
-        // Phase 6 PR6.5a: also reset the sync_coordinator adapter (it holds
-        // a reference to the about-to-go-out-of-scope ibd_coordinator).
-        g_node_context.sync_coordinator.reset();
+        // v4.6.0 lane E (E1, E2): NOTHING is nulled or reset in this stage any
+        // more. It used to null g_node_context.cooldown_tracker and
+        // ibd_coordinator and reset sync_coordinator HERE -- before CConnman,
+        // RPC and the block validation queue were stopped, and without cs_main.
+        // ConnectTip reads cooldown_tracker under cs_main as the GATE of the VDF
+        // cooldown consensus check and then dereferences it; a VDF block
+        // connected in that window either skipped the check (null at the gate)
+        // or dereferenced null. The queue worker dereferences sync_coordinator
+        // after every connect, outside cs_main. Those pointers are now detached
+        // by g_node_context.QuiesceAndDetach() below, AFTER every producer is
+        // joined, under cs_main.
+
+        // Ask the DNA collection thread to wind down NOW (non-blocking). It is
+        // joined, as before, when NodeContext::Shutdown() releases the collector;
+        // without this the join waited out whatever measurement step was running
+        // (seconds, in the first minute after start).
+        if (auto dna_collector = g_node_context.GetDNACollector()) {
+            dna_collector->request_stop();
+        }
 
         if (vdf_miner.IsRunning()) {
             std::cout << "[Shutdown] Stopping VDF miner..." << std::flush;
@@ -9063,11 +9875,14 @@ load_genesis_block:  // Bug #29: Label for automatic retry after blockchain wipe
             miner.StopMining();
             std::cout << " done" << std::endl;
         }
+        // The MIK registration worker holds a CWallet& into `wallet`; it used
+        // to run until static destruction.
+        if (s_registrationManager) {
+            s_registrationManager->Shutdown();
+        }
         if (vdf_available) {
             vdf::shutdown();
         }
-        g_node_context.vdf_miner = nullptr;
-        g_node_context.cooldown_tracker = nullptr;
 
         // REMOVED: CMessageProcessorQueue shutdown (no longer used)
 
@@ -9077,23 +9892,99 @@ load_genesis_block:  // Bug #29: Label for automatic retry after blockchain wipe
             g_resource_monitor = nullptr;
         }
 
-        Dilithion::ShutdownProgress::Stage("CConnman::Stop (P2P sockets + net threads)");
-        std::cout << "[Shutdown] Stopping P2P server..." << std::flush;
-        // Phase 5: Stop CConnman (handles all socket cleanup internally)
-        if (g_node_context.connman) {
-            g_node_context.connman->Stop();
+        // Moved up from after NodeContext::Shutdown(), and ahead of CConnman:
+        // this thread reads peer_manager, connman, message_processor,
+        // dna_registry, trust_manager, verification_manager, cooldown_tracker
+        // and (through BroadcastDNASample) wallet, and it drives feeler
+        // connects and INV pushes through connman. Shutdown() frees or nulls
+        // those and QuiesceAndDetach() below nulls cooldown_tracker and wallet.
+        // The flag is cleared first so the join is bounded on every way out of
+        // the main loop, as MaintThreadJoiner does on the unwind path.
+        Dilithion::ShutdownProgress::Stage("p2p maintenance thread join");
+        g_node_state.running = false;
+        if (p2p_maint_thread.joinable()) {
+            // EPOCH-WAIT-EXEMPT: MAIN THREAD, SHUTDOWN SEQUENCE (ShutdownProgress::Stage brackets it). Bounded the same way: the thread being joined ticks in 1 s steps against the run flag, so the join is ~1 s, not unbounded. Stated as a readable fact rather than "nothing drains after this"
+            p2p_maint_thread.join();
         }
-        // p2p_socket removed - CConnman handles socket cleanup
-        std::cout << " done" << std::endl;
 
         // PR-MP-2: Stop the RPC server BEFORE DumpMempool so a tx admitted
         // via `sendrawtransaction` between the two cannot land in the
         // mempool but be missed by the dump. Mirrors Bitcoin Core's
         // shutdown sequence (init.cpp Shutdown()).
+        // Lane E fold (E2): and BEFORE CConnman, as in Core (StopHTTPRPC /
+        // StopRPC / StopHTTPServer precede connman->Stop()): an RPC handler
+        // holds raw CNode* (getpeerinfo's and getpeertrust's pnode->fInbound). This used to stop
+        // CConnman -- and free every CNode -- with the RPC workers still live.
         Dilithion::ShutdownProgress::Stage("CRPCServer::Stop (RPC + WebSocket threads)");
         std::cout << "[Shutdown] Stopping RPC server..." << std::flush;
         rpc_server.Stop();
         std::cout << " done" << std::endl;
+
+        // v4.6.0 lane E: the REST/HTTP server was never stopped on this path --
+        // only by the signal handler -- so after an RPC `stop` its workers kept
+        // serving through DFMP persist, the database closes and the
+        // g_chainParams delete, and the stats thread read peer_manager /
+        // headers_manager after NodeContext::Shutdown() freed them.
+        Dilithion::ShutdownProgress::Stage("HTTP API server + stats thread");
+        http_server.Stop();
+        cached_stats.Stop();
+
+        // Lane E fold (E2): the net THREADS only. The CNodes are freed by
+        // CConnman::StopNodes() below the quiesce, once the async broadcaster
+        // and the headers-manager threads -- which also hold raw CNode* -- are
+        // joined too. CConnman::Stop() here used to free them under both.
+        Dilithion::ShutdownProgress::Stage("CConnman net threads (P2P; CNodes freed after the quiesce)");
+        std::cout << "[Shutdown] Stopping P2P server..." << std::flush;
+        if (g_node_context.connman) {
+            g_node_context.connman->StopThreads();
+        }
+        std::cout << " done" << std::endl;
+
+        // v4.6.0 lane E (E2, E3): the block validation queue used to be stopped
+        // only inside NodeContext::Shutdown(), i.e. AFTER the fee estimator and
+        // the batch signature verifier were freed and after sync_coordinator was
+        // reset -- all of which its worker reads.
+        Dilithion::ShutdownProgress::Stage("block validation queue + headers-manager threads");
+        if (g_node_context.validation_queue) {
+            g_node_context.validation_queue->Stop();
+        }
+        if (g_node_context.headers_manager) {
+            g_node_context.headers_manager->StopValidationThread();
+        }
+
+        // The periodic integrity walk reads the UTXO set; it was stopped only
+        // by its destructor at scope end, i.e. after utxo_set.Close().
+        Dilithion::ShutdownProgress::Stage("chainstate integrity monitor");
+        if (integrity_monitor) {
+            integrity_monitor->Stop();
+        }
+
+        // v4.6.0 lane E (E1, E2, E3): every producer is joined above;
+        // QuiesceAndDetach() re-runs StopProducers() (a no-op now, and the
+        // reason no reordering above can detach under a live producer), then
+        // detaches -- under cs_main -- cooldown_tracker, ibd_coordinator +
+        // sync_coordinator, g_fee_estimator and the other producer pointers,
+        // and destroys sync_coordinator outside the lock. Everything below
+        // this line may free what it likes. (Lane E fold, E5: if a producer
+        // cannot be confirmed stopped, StopProducers() ends the process
+        // without teardown under this main's policy, so it never returns here
+        // to free under a live thread.)
+        Dilithion::ShutdownProgress::Stage("quiesce + detach chain readers (cs_main)");
+        g_node_context.QuiesceAndDetach(NodeContext::DETACH_ALL);
+
+        // Lane E fold (E2): NOW free the CNodes -- every CNode* holder is
+        // stopped: the maintenance thread (joined above), the RPC workers, the
+        // net threads, the headers-manager threads and the async broadcaster
+        // (the last two inside the quiesce).
+        Dilithion::ShutdownProgress::Stage("CConnman CNode free (P2P sockets)");
+        // Forget the peer manager's node index first, so CPeerManager::GetNode cannot pin a
+        // node StopNodes is about to free (port-review F-1).
+        if (g_node_context.peer_manager) {
+            g_node_context.peer_manager->DetachAllNodes();
+        }
+        if (g_node_context.connman) {
+            g_node_context.connman->StopNodes();
+        }
 
         // PR-MP-2: Save mempool to disk. Runs AFTER P2P + RPC stops (no new
         // txs can arrive while we dump) and BEFORE blockchain.Close(). The
@@ -9135,7 +10026,8 @@ load_genesis_block:  // Bug #29: Label for automatic retry after blockchain wipe
         //       thread.
         //   (2) Dump fee estimates (estimator still alive, expiration
         //       thread joined: no concurrent mutators).
-        //   (3) Null g_fee_estimator (any other late callsite sees null).
+        //   (3) g_fee_estimator is ALREADY null: QuiesceAndDetach() above
+        //       nulled it under cs_main after joining every producer.
         //   (4) Explicitly reset() fee_estimator_owner so the destructor
         //       runs INSIDE this shutdown block, not on stack unwind --
         //       removes any residual ordering ambiguity.
@@ -9144,8 +10036,12 @@ load_genesis_block:  // Bug #29: Label for automatic retry after blockchain wipe
         // Worst case the operator restarts with a fresh accumulation
         // window; estimates simply take ~25 blocks to come back.
         //
-        // P2P + RPC are already stopped above. Stopping the expiration
-        // thread here closes the last live caller into the estimator.
+        // v4.6.0 lane E (E3): this used to say "P2P + RPC are already
+        // stopped; stopping the expiration thread closes the last live
+        // caller". It did not: the block validation queue was still running
+        // (it stopped only inside NodeContext::Shutdown()), and its connects
+        // feed the estimator through a chain callback. The queue is joined
+        // above now, before anything here runs.
         mempool.StopExpirationThread();
         if (config.feeestimates && fee_estimator_owner) {
             const auto dump_result = policy::fee_persist::DumpFeeEstimates(
@@ -9160,7 +10056,6 @@ load_genesis_block:  // Bug #29: Label for automatic retry after blockchain wipe
                           << dump_result.tracked_tx_count << " tracked txs)"
                           << std::endl;
             }
-            g_fee_estimator = nullptr;
             fee_estimator_owner.reset();  // F#1: force destruction now
         }
 
@@ -9190,13 +10085,8 @@ load_genesis_block:  // Bug #29: Label for automatic retry after blockchain wipe
         std::cout << "[Shutdown] NodeContext shutdown complete" << std::endl;
         g_node_context.Shutdown();
         
-        // Phase 5: p2p_thread and p2p_recv_thread removed - handled by CConnman
-        // Only join maintenance thread
-        Dilithion::ShutdownProgress::Stage("p2p maintenance thread join");
-        if (p2p_maint_thread.joinable()) {
-            // EPOCH-WAIT-EXEMPT: MAIN THREAD, SHUTDOWN SEQUENCE (ShutdownProgress::Stage brackets it). Bounded the same way: the thread being joined ticks in 1 s steps against the run flag, so the join is ~1 s, not unbounded. Stated as a readable fact rather than "nothing drains after this"
-            p2p_maint_thread.join();
-        }
+        // Phase 5: p2p_thread and p2p_recv_thread removed - handled by CConnman.
+        // The maintenance thread is joined BEFORE this point (lane E).
 
         // Clear global P2P networking pointers (NW-005)
         // P0-5 FIX: Use .store() for atomic pointers
@@ -9214,19 +10104,27 @@ load_genesis_block:  // Bug #29: Label for automatic retry after blockchain wipe
         std::cout << "  Shutting down DFMP..." << std::endl;
         DFMP::ShutdownDFMP(config.datadir, g_chainstate.GetHeight());
 
-        Dilithion::ShutdownProgress::Stage("UTXO database close");
-        std::cout << "  Closing UTXO database..." << std::endl;
-        utxo_set.Close();
-
         // PR-3 N4: tx_index must be released BEFORE blockchain.Close() so that
         // the destructor's [txindex] shutting down log line precedes any
         // chain-shutdown line and so the index never holds a dangling
         // CBlockchainDB* across blockchain teardown.
-        g_tx_index.reset();
-        // PR-BA-2: same teardown ordering as g_tx_index. Must release before
-        // blockchain.Close() so the index never holds a dangling
-        // CBlockchainDB* / CUTXOSet* across blockchain teardown.
-        g_coin_stats_index.reset();
+        // PR-BA-2: the coinstats index has the same requirement.
+        //
+        // Panel fold 4 (item 3): and BEFORE utxo_set.Close() too. The reset
+        // is what JOINS each index's sync thread (the destructor Stop()s it),
+        // and the coinstats sync thread READS the UTXO set -- so closing the
+        // UTXO database first left a live thread reading a closed CUTXOSet
+        // for the length of that join. The two main-locals the index threads
+        // read are `utxo_set` and `blockchain`; both are now closed AFTER
+        // this release, and the NodeIndexTeardownGuard (declared after both)
+        // keeps that true on every early exit, where these lines never run.
+        Dilithion::ShutdownProgress::Stage("index release (sync-thread join)");
+        std::cout << "  Releasing transaction / coinstats indexes..." << std::endl;
+        ReleaseNodeIndexes();
+
+        Dilithion::ShutdownProgress::Stage("UTXO database close");
+        std::cout << "  Closing UTXO database..." << std::endl;
+        utxo_set.Close();
 
         Dilithion::ShutdownProgress::Stage("blockchain database close");
         std::cout << "  Closing blockchain database..." << std::endl;
@@ -9290,9 +10188,10 @@ load_genesis_block:  // Bug #29: Label for automatic retry after blockchain wipe
         // GetBlockIndex) is joined before any global it depends on can
         // be torn down by the static destructor sequence. Mirrors the
         // normal-shutdown ordering at line 7725.
-        g_tx_index.reset();
-        // PR-BA-2: same R3 ordering applies to coinstatsindex.
-        g_coin_stats_index.reset();
+        // PR-BA-2: same R3 ordering applies to coinstatsindex. v4.6.0 lane A
+        // (A2): both through ReleaseNodeIndexes() -- detach under cs_main,
+        // destroy outside it -- never a bare reset.
+        ReleaseNodeIndexes();
 
         // Cleanup on error (P0-5 FIX: use load/store for atomic)
         auto* relay_mgr = g_tx_relay_manager.load();
@@ -9347,8 +10246,7 @@ load_genesis_block:  // Bug #29: Label for automatic retry after blockchain wipe
 
         // PR-7G R3: release tx_index before chainParams cleanup. See the
         // matching note in the std::exception catch above.
-        g_tx_index.reset();
-        g_coin_stats_index.reset();
+        ReleaseNodeIndexes();
 
         // Cleanup on error (P0-5 FIX: use load/store for atomic)
         auto* relay_mgr = g_tx_relay_manager.load();

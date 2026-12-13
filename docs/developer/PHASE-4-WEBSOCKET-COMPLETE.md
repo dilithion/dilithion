@@ -62,97 +62,101 @@ Phase 4 implements WebSocket protocol (RFC 6455) support for the RPC server, ena
 ### Configuration File (`dilithion.conf`)
 
 ```ini
-# Enable WebSocket server
+# Enable WebSocket server (127.0.0.1 only)
 rpcwebsocketport=8333
+
+# Optional, repeatable: a browser origin allowed to open the transport.
+# Exact scheme://host[:port]; "null" and "*" are refused.
+rpcwebsocketorigin=https://dashboard.example:8443
 ```
 
 **Note:** WebSocket port should be different from RPC port to avoid conflicts.
 
-### SSL/TLS for WebSocket
+### TLS
 
-If SSL is enabled for RPC, WebSocket automatically uses WSS (secure WebSocket):
+The WebSocket listener does not use the RPC TLS settings
+(`rpcsslcertificatechainfile` / `rpcsslprivatekeyfile`): it serves plain
+`ws://` on 127.0.0.1. For remote access, tunnel it (e.g. SSH port forwarding).
 
-```ini
-rpcsslcertificatechainfile=/path/to/cert.pem
-rpcsslprivatekeyfile=/path/to/key.pem
-rpcwebsocketport=8333
-```
+## Authentication, permissions, rate limits and Origin (v4.6.0)
+
+Before v4.6.0 this transport authenticated nothing: any process on the machine
+-- and, because browsers let any web page open a WebSocket to a loopback port,
+any web page the operator visited -- could call every RPC method, wallet
+methods included. It now applies the HTTP RPC server's checks:
+
+- **Credentials at the handshake.** The opening handshake must carry exactly
+  one `Authorization: Basic base64(user:password)` header -- the same
+  credentials as the HTTP RPC (rpcuser/rpcpassword or the cookie), checked by
+  the same code. Without them the server answers `401` and does not upgrade.
+  (It sends no `WWW-Authenticate` challenge, so a browser never caches a
+  credential for this port.)
+- **Per-method permissions** on every message, exactly as HTTP: a denied method
+  returns a JSON-RPC error with `error_code` `RPC-PERMISSION-DENIED`. The check
+  reads the user's CURRENT role, so a role change applies to the next message
+  on an open connection. The password is checked once, at the handshake: a
+  password change does not end a connection that is already open.
+- **Rate limits**: the lockout after repeated failed authentications and the
+  per-IP limit at the handshake; the per-IP and per-method limits on every
+  message. (The shared limiter exempts loopback clients from the per-IP and
+  per-method buckets and from the lockout, as it does for HTTP; the listener is
+  loopback-only.)
+- **Host allowlist** (anti-DNS-rebinding), as HTTP: loopback names plus
+  `rpcallowhost=` entries.
+- **Origin**: a handshake carrying an `Origin` (or legacy
+  `Sec-WebSocket-Origin`) header is refused with `403` unless the origin is
+  allowed. Allowed are this listener's own loopback origins
+  (`http[s]://127.0.0.1:<port>`, `http[s]://localhost:<port>`,
+  `http[s]://[::1]:<port>` -- no page can have one, since the listener serves no
+  pages, and some clients send it by default) and each `rpcwebsocketorigin=`
+  entry. A client that sends no Origin is not a browser page, and still has to
+  authenticate.
+- **Handshake bounds.** The opening handshake must be a real WebSocket upgrade
+  (`GET`, `HTTP/1.1`, `Upgrade: websocket`, `upgrade` among the `Connection`
+  tokens, `Sec-WebSocket-Version: 13`, one `Sec-WebSocket-Key` of 16 base64
+  bytes), at most 8 KiB, and complete within 10 s of the connection (an
+  absolute deadline, not a per-read timeout).
+- **Frames.** A frame declaring more than 2 MiB of payload (the HTTP body
+  bound) closes the connection (status 1009). Fragmented messages are not
+  supported: a frame with FIN=0, a continuation frame, an unmasked frame, a
+  frame with RSV bits set, an unknown opcode, or a control frame over 125 bytes
+  closes the connection with status 1002 and is never run. Once a frame has
+  started, the rest of it must arrive within 30 s.
+- **One client at a time.** The listener serves one connection at a time on
+  one thread; the others wait until it disconnects. A connected client that
+  stays idle holds the transport for as long as it stays connected.
+
+Browser script cannot attach an `Authorization` header to a WebSocket
+handshake, so the supported clients are scripts and services, as below.
 
 ## Usage
 
-### JavaScript Client Example
-
-```javascript
-// Connect to WebSocket server
-const ws = new WebSocket('ws://localhost:8333');
-
-ws.onopen = function() {
-    console.log('WebSocket connected');
-    
-    // Send JSON-RPC request
-    ws.send(JSON.stringify({
-        jsonrpc: "2.0",
-        method: "getbalance",
-        params: [],
-        id: 1
-    }));
-};
-
-ws.onmessage = function(event) {
-    const response = JSON.parse(event.data);
-    console.log('Received:', response);
-};
-
-ws.onerror = function(error) {
-    console.error('WebSocket error:', error);
-};
-
-ws.onclose = function() {
-    console.log('WebSocket closed');
-};
-```
-
-### Python Client Example
+### Python Client Example (`websocket-client`)
 
 ```python
-import websocket
+import base64
 import json
+import websocket
 
-def on_message(ws, message):
-    response = json.loads(message)
-    print("Received:", response)
-
-def on_error(ws, error):
-    print("Error:", error)
-
-def on_close(ws):
-    print("Connection closed")
-
-def on_open(ws):
-    # Send JSON-RPC request
-    request = {
-        "jsonrpc": "2.0",
-        "method": "getbalance",
-        "params": [],
-        "id": 1
-    }
-    ws.send(json.dumps(request))
-
-ws = websocket.WebSocketApp("ws://localhost:8333",
-                            on_message=on_message,
-                            on_error=on_error,
-                            on_close=on_close)
-ws.on_open = on_open
-ws.run_forever()
+auth = base64.b64encode(b"rpcuser:rpcpassword").decode()
+ws = websocket.create_connection("ws://127.0.0.1:8333",
+                                 header=["Authorization: Basic " + auth])
+ws.send(json.dumps({"jsonrpc": "2.0", "method": "getblockcount",
+                    "params": [], "id": 1}))
+print(json.loads(ws.recv()))
+ws.close()
 ```
 
-### Secure WebSocket (WSS)
+### Node.js Client Example (`ws`)
 
 ```javascript
-// Connect to secure WebSocket
-const ws = new WebSocket('wss://localhost:8333', {
-    rejectUnauthorized: false  // For self-signed certificates
-});
+const WebSocket = require('ws');
+const auth = Buffer.from('rpcuser:rpcpassword').toString('base64');
+const ws = new WebSocket('ws://127.0.0.1:8333',
+                         { headers: { Authorization: 'Basic ' + auth } });
+ws.on('open', () => ws.send(JSON.stringify(
+    { jsonrpc: '2.0', method: 'getblockcount', params: [], id: 1 })));
+ws.on('message', (data) => console.log(JSON.parse(data)));
 ```
 
 ## Files Modified
@@ -178,31 +182,19 @@ const ws = new WebSocket('wss://localhost:8333', {
 6. Test close handshake
 7. Test with SSL enabled (WSS)
 
-**Example Test:**
-```bash
-# Start node with WebSocket
-./dilithion-node --rpcport=8332
-
-# In browser console or Node.js:
-const ws = new WebSocket('ws://localhost:8333');
-ws.onopen = () => {
-    ws.send(JSON.stringify({
-        jsonrpc: "2.0",
-        method: "getbalance",
-        params: [],
-        id: 1
-    }));
-};
-ws.onmessage = (e) => console.log(JSON.parse(e.data));
-```
+**Automated tests:** `src/test/rpc_websocket_tests.cpp` (Boost suite
+`rpc_websocket_tests`) drives the real transport: refused unauthenticated and
+wrong-credential handshakes, a permitted and a denied method, cross-origin and
+DNS-rebinding refusals, session-token expiry, rate limits and oversized frames,
+the handshake deadline and size cap, upgrade-header validation, refused frame
+shapes, the frame deadline, Stop() during a handshake, and per-message role
+checks. `src/test/rpc_client_ip_tests.cpp` checks that `getmikattestation`
+judges the caller's own address over HTTP, HTTP batch and WebSocket.
 
 ## Security Notes
 
-1. **Localhost Only**: WebSocket server binds to localhost by default (same as RPC)
-2. **SSL/TLS**: Use WSS (secure WebSocket) for remote access
-3. **Authentication**: WebSocket connections should authenticate via RPC auth if needed
-4. **Rate Limiting**: Consider adding rate limiting for WebSocket connections
-5. **Message Size Limits**: Implement message size limits to prevent DoS
+See "Authentication, permissions, rate limits and Origin (v4.6.0)" above. The
+listener binds 127.0.0.1 only and serves one client at a time.
 
 ## Performance Impact
 
@@ -221,8 +213,8 @@ ws.onmessage = (e) => console.log(JSON.parse(e.data));
 ## Integration with RPC
 
 WebSocket connections can send JSON-RPC requests just like HTTP connections:
-- Same authentication (if enabled)
-- Same permission checking
+- Same credential check (at the handshake)
+- Same per-method permission and rate-limit checks (per message)
 - Same method execution
 - Responses sent back via WebSocket
 

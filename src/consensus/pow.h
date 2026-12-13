@@ -44,8 +44,29 @@ const int EDA_REDUCTION_DENOMINATOR = 4;
 /** Maximum number of reduction steps (cap at ~97% reduction) */
 const int EDA_MAX_STEPS = 20;
 
+/**
+ * Expand a compact nBits and decide whether it is an ACCEPTABLE PoW target:
+ * rejects a zero/overflow expansion and a target EASIER than powLimit
+ * (CompactToBig(MAX_DIFFICULTY_BITS)). Shared by CheckProofOfWork and
+ * CheckProofOfWorkDFMP so every seam agrees. On success `target` holds the
+ * expanded value. Bit-23 ("negative") mantissas are NOT rejected — see the
+ * definition for why (canonical DIL history carries them; CompactToBig masks
+ * them deterministically).
+ */
+bool IsValidPoWTarget(uint32_t nBits, uint256& target);
+
 /** Check whether a block hash satisfies the proof-of-work requirement */
 bool CheckProofOfWork(uint256 hash, uint32_t nBits);
+
+/**
+ * STATELESS version/height rule: a VDF (v>=4) block is only legal at or after
+ * vdfActivationHeight, and a legacy block is illegal at or after
+ * vdfExclusiveHeight. Depends on nothing but the header and its height, so it
+ * is authoritative wherever it is evaluated — including the arrival-time sites
+ * where the tip-relative DFMP verdict is advisory only (audit CON-1). One
+ * definition; CheckProofOfWorkDFMP applies it first.
+ */
+bool IsBlockVersionValidAtHeight(const CBlockHeader& header, int height);
 
 /**
  * Check proof-of-work with DFMP difficulty adjustment
@@ -58,14 +79,74 @@ bool CheckProofOfWork(uint256 hash, uint32_t nBits);
  * @param nBits Compact difficulty target
  * @param height Block height
  * @param activationHeight DFMP activation height (0 = always active)
+ * @param fInitialBlockDownload True iff the node is in initial block download.
+ * @param fCheckpointAnchored   True iff the block is a proven ancestor of a
+ *                              shipped checkpoint at height >= `height`
+ *                              (CChainState::IsCheckpointAnchored).
  * @return true if PoW meets DFMP-adjusted difficulty
+ *
+ * DFMP assume-valid (round-2b, HIGH): the penalty-multiplier / MIK-lookup
+ * skip for blocks at/below dfmpAssumeValidHeight uses the SAME predicate as
+ * ConnectTip's DFMP-family skip — ConnectPathMaySkipDFMPChecks(height, AVH,
+ * fInitialBlockDownload, fCheckpointAnchored) — so a SYNCED node handed an
+ * unanchored low-height block runs the full check. Both flags default to
+ * false (the SAFE side: never skip) so a caller that cannot know IBD state
+ * gets full validation. Base PoW (hash < target) always runs.
+ *
+ * @param pfStateUnavailable (optional out) set to TRUE
+ * when the check could not be COMPLETED because local node state was missing
+ * — currently only the "identity DB not initialized" arm. That is a statement
+ * about THIS NODE, not about the block: a synced DIL node whose identity DB
+ * failed to open would otherwise brand a rule-conformant block
+ * BLOCK_FAILED_VALID and permanently exile it (plus every descendant as
+ * BLOCK_FAILED_CHILD), unrecoverable without index surgery. Callers must
+ * refuse the connect WITHOUT persisting a verdict and WITHOUT banning the
+ * peer. Every other failure arm is a genuine verdict about the block and
+ * leaves this false. Same contract as CheckMIKExpiration (F3) and
+ * ConnectBlockChecks (F4).
  */
 bool CheckProofOfWorkDFMP(
     const CBlock& block,
     const uint256& hash,
     uint32_t nBits,
     int height,
-    int activationHeight = 0
+    int activationHeight = 0,
+    bool fInitialBlockDownload = false,
+    bool fCheckpointAnchored = false,
+    bool* pfStateUnavailable = nullptr
+);
+
+/** The DFMP IDENTITY verdict (see CheckDFMPIdentity). */
+enum class DFMPIdentityVerdict {
+    PASS,               // the identity checks pass (or do not apply to this block)
+    FAIL,               // a verdict about the block
+    STATE_UNAVAILABLE   // a statement about this node (its identity DB), not the block
+};
+
+/**
+ * The IDENTITY prefix of CheckProofOfWorkDFMP, and nothing after it: the same
+ * stateless version/target rules, coinbase form, MIK parse, registration /
+ * reference public key, MIK signature and registration proof-of-work, with
+ * the same assume-valid skip (same arguments, same predicate). The heat /
+ * maturity / multiplied-target half is NOT evaluated. It is the same code as
+ * CheckProofOfWorkDFMP (one implementation, stopped before the heat half), so
+ * it cannot disagree with the connect verdict about the identity half.
+ *
+ * Used for the uniform ARRIVAL verdict (v4.6.0 activation discipline, D-15):
+ * v4.5.2 rejected a block whose identity fails whatever its arrival order;
+ * the heat half reads tip-relative state and stays advisory at arrival.
+ * VDF blocks at a height where they are legal: PASS (CheckProofOfWorkDFMP
+ * returns before the identity checks for them, in this version and in
+ * v4.5.2); both arrival callers skip VDF blocks.
+ */
+DFMPIdentityVerdict CheckDFMPIdentity(
+    const CBlock& block,
+    const uint256& hash,
+    uint32_t nBits,
+    int height,
+    int activationHeight,
+    bool fInitialBlockDownload,
+    bool fCheckpointAnchored
 );
 
 /** Get target from compact difficulty representation */
@@ -157,7 +238,13 @@ bool ChainWorkGreaterThan(const uint256& work1, const uint256& work2);
  * @param nBlockTime Timestamp of the new block (0 = no EDA check, backward compatible)
  * @return The new difficulty target in compact format (nBits)
  */
-uint32_t GetNextWorkRequired(const CBlockIndex* pindexLast, int64_t nBlockTime = 0);
+/**
+ * pfAnchorMissing (optional): set true when the ASERT anchor could not be found
+ * and the function fell back to the parent's nBits. That fallback is STATE
+ * UNAVAILABLE, not a rule answer; a connect-time equality check must not turn
+ * it into a persisted verdict (audit CON-13(a)).
+ */
+uint32_t GetNextWorkRequired(const CBlockIndex* pindexLast, int64_t nBlockTime = 0, bool* pfAnchorMissing = nullptr);
 
 /**
  * Calculate median-time-past for timestamp validation
@@ -181,5 +268,36 @@ int64_t GetMedianTimePast(const CBlockIndex* pindex);
  * @return true if timestamp is valid, false otherwise
  */
 bool CheckBlockTimestamp(const CBlockHeader& block, const CBlockIndex* pindexPrev, int blockHeight = -1);
+
+/**
+ * CheckMinTimestampGap — Rule 3 of the timestamp rules, as ONE predicate
+ * (added 2026-09-03).
+ *
+ * The rule: for every block at height >= gapActivationHeight, when minGap > 0,
+ *     nTime >= prevTime + minGap.
+ * Anything else (minGap <= 0, or height below the activation) is "rule not in
+ * force at this height" and passes.
+ *
+ * Before this predicate existed the rule lived only inside CheckBlockTimestamp,
+ * which is called at ARRIVAL (ProcessNewBlock) and only when the parent is
+ * already indexed — so a block whose parent was unknown when it arrived (an
+ * orphan later resolved, or a competing-branch block reached through the reorg
+ * loop) was never judged against it. The connect site (ConnectTip, where pprev
+ * is always known) now applies the SAME predicate on every path; the arrival
+ * site keeps calling it as defense-in-depth. Two call sites, one rule: they
+ * cannot drift.
+ *
+ * Pure function of its arguments (no globals) so it is directly unit-testable
+ * and can be replayed over stored history by a tool (tools/check_tsgap_history).
+ *
+ * @param nTime               The block's own timestamp.
+ * @param prevTime            The parent's timestamp.
+ * @param height              Height the block is being judged at.
+ * @param minGap              chainParams->minBlockTimestampGap (<= 0 disables).
+ * @param gapActivationHeight chainParams->minBlockTimestampGapHeight.
+ * @return true iff the rule is not in force at `height`, or the gap is satisfied.
+ */
+bool CheckMinTimestampGap(int64_t nTime, int64_t prevTime, int height,
+                          int minGap, int gapActivationHeight);
 
 #endif // DILITHION_CONSENSUS_POW_H

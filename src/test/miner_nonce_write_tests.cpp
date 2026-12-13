@@ -47,6 +47,7 @@
 #include <primitives/block.h>
 #include <consensus/pow.h>
 #include <crypto/randomx_hash.h>
+#include <test/scoped_randomx_key.h>
 
 #include <chrono>
 #include <cstring>
@@ -174,8 +175,10 @@ BOOST_AUTO_TEST_CASE(real_miner_submits_blocks_that_validate)
     // LIGHT-mode RandomX. The miner's per-thread VM and randomx_hash_for_validation
     // below both draw on THIS cache, so miner and validator are hashing with the
     // same key by construction.
-    const char* kKey = "Dilithion-RandomX-v1";
-    randomx_init_validation_mode(kKey, std::strlen(kKey));
+    // randomx_hash_fast prefers the validation VM once ready, so leaving it on this
+    // key would re-key every later suite; the guard puts the fixture key back.
+    dilithion_test::ScopedRandomXKey rxKeyGuard(dilithion_test::ProductionRandomXKey(),
+                                                dilithion_test::RandomXVm::Validation);
 
     // Target: top byte < 0x08 (HashLessThan compares data[31] first), i.e. about
     // 1 in 32 hashes wins. Not all-0x00 and not all-0xFF, both of which
@@ -230,7 +233,7 @@ BOOST_AUTO_TEST_CASE(real_miner_submits_blocks_that_validate)
         blocks = found;
     }
 
-    // A miner that produced nothing at a 1-in-32 target within 3 minutes means a
+    // A miner that produced nothing at a 1-in-32 target within 10 minutes means a
     // broken environment (no RandomX cache, no worker threads) — the test cannot
     // conclude anything and must say so rather than pass vacuously.
     BOOST_REQUIRE_MESSAGE(blocks.size() >= SUBMITS_REQUIRED,

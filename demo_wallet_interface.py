@@ -324,7 +324,7 @@ def display_wallet_status():
     print()
 
     print(f"Auto-Backup: {COLOR_GREEN}Enabled{COLOR_RESET}")
-    print("  Directory: C:\\Users\\will\\.dilithion\\backups")
+    print("  Directory: <datadir>\\backups")
     print("  Interval: 60 minutes")
     print()
 

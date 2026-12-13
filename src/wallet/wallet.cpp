@@ -22,6 +22,7 @@
 #include <consensus/sighash_preimage.h>  // Single-source ML-DSA sighash preimage builder
 #include <consensus/validation.h>  // BUG #112 FIX: For CBlockValidator::DeserializeBlockTransactions
 #include <core/chainparams.h>  // CHAIN-ID FIX: For replay protection
+#include <consensus/activation.h>  // CoinbaseMaturityForCoin
 
 #include <algorithm>
 #include <random>  // WALLET-007 FIX: For std::shuffle
@@ -366,14 +367,30 @@ bool CWallet::HasKey(const CDilithiumAddress& address) const {
 bool CWallet::VerifyRecordMAC(CCrypter& crypter,
                              const std::vector<uint8_t>& ciphertext,
                              const std::vector<uint8_t>& mac) const {
-    const bool isV7 = (m_loadedFileVersion >= WALLET_FILE_VERSION_7);
+    // PREDICATE DRIFT, FOUND BY ALL THREE ROUND-2 SEATS -- and the header had
+    // already warned about this exact failure: LegacyRecordKeying() is labelled
+    // "Single source of truth for that predicate -- it has drifted/bitten twice."
+    // This was the third.
+    //
+    // This function used to derive its own version test, `m_loadedFileVersion >= 7`,
+    // which DISAGREES with LegacyRecordKeying() at exactly one value: ZERO.
+    //   LegacyRecordKeying() = (version != 0 && version < 7) -> at 0: NOT legacy => v7 keying
+    //   the old local isV7   = (version >= 7)                -> at 0: not v7    => LEGACY
+    // A freshly-created in-memory wallet (version 0) was therefore KEYED as v7 but
+    // AUTHENTICATED as legacy, so an empty MAC passed here and the caller went on to
+    // decrypt an unauthenticated secret.
+    //
+    // The fix is to ASK the single source of truth rather than re-derive it. Two
+    // predicates each verified independently against something are not thereby the
+    // same predicate; the only way to know is to diff the SETS, which is what the
+    // seats did and what re-deriving will always eventually defeat.
 
     if (mac.empty()) {
-        // v7: an empty MAC is a corrupt/stripped record — refuse to decrypt the
-        // secret unauthenticated. pre-v7: this is the genuine legacy record that
-        // never carried a MAC — allow the (unauthenticated) legacy decrypt so the
-        // wallet loads and can be migrated to v7.
-        return !isV7;
+        // Only a GENUINE legacy record may carry no MAC: it is the one that never
+        // had one, and it must still load so it can be migrated to v7. A v7 record
+        // with an empty MAC is corrupt or stripped, and a version-0 (freshly
+        // created, v7-keyed) record has no business lacking one either.
+        return LegacyRecordKeying();
     }
 
     // MAC present — verify it BEFORE the caller decrypts, with the keying that
@@ -416,9 +433,13 @@ bool CWallet::GetKeyUnlocked(const CDilithiumAddress& address, CKey& keyOut) con
         return false;  // Key not found
     }
 
-    // Wallet is encrypted - check if unlocked
-    if (!fWalletUnlocked) {
-        return false;  // Wallet is locked, cannot decrypt
+    // Wallet is encrypted - check if unlocked AND the unlock hasn't timed out.
+    // WAL-3 FIX: this used to check the raw fWalletUnlocked bool, so
+    // dumpprivkey (which calls GetKey -> GetKeyUnlocked) kept exporting secrets
+    // forever after a `walletpassphrase <timeout>` expiry -- the same time-aware
+    // predicate the spend path (SignTransaction) already consults.
+    if (!_IsUnlockValidNoLock()) {
+        return false;  // Wallet is locked or unlock has timed out, cannot decrypt
     }
 
     const CEncryptedKey& encKey = itCrypted->second;
@@ -810,10 +831,14 @@ void CWallet::ProcessBlockTransactionsUnlocked(const CBlock& block, int height, 
                 if (!scriptPKH.empty() && walletPubKeyHashes.count(scriptPKH) > 0) {
                     // This output belongs to our wallet
                     // Find the corresponding address
+                    CDilithiumAddress usedHdAddress;
+                    bool haveUsedHdAddress = false;
                     for (const auto& addr : vchAddresses) {
                         std::vector<uint8_t> addrPKH = GetPubKeyHashFromAddress(addr);
                         if (addrPKH == scriptPKH) {
                             AddTxOutUnlocked(tx.GetHash(), i, out.nValue, addr, height, tx.IsCoinBase());
+                            usedHdAddress = addr;
+                            haveUsedHdAddress = true;
 
                             // Notify user when mining reward is credited
                             if (tx.IsCoinBase()) {
@@ -864,6 +889,11 @@ void CWallet::ProcessBlockTransactionsUnlocked(const CBlock& block, int height, 
                             }
                             break;
                         }
+                    }
+                    // Look-ahead top-up AFTER the loop above (it pushes to vchAddresses, which
+                    // that loop iterates), and before the next output / transaction is matched.
+                    if (haveUsedHdAddress) {
+                        MarkHDAddressUsedAndTopUpUnlocked(usedHdAddress, walletPubKeyHashes);
                     }
                 }
             }
@@ -4296,15 +4326,18 @@ CAmount CWallet::GetAvailableBalance(CUTXOSet& utxo_set, unsigned int current_he
 
     CAmount balance = 0;
 
-    // Coinbase maturity requirement
-    const unsigned int COINBASE_MATURITY = Dilithion::g_chainParams
-        ? static_cast<unsigned int>(Dilithion::g_chainParams->coinbaseMaturity) : 100;
+    // Coinbase maturity is per coin (CoinbaseMaturityForCoin, below)
 
     for (const auto& pair : mapWalletTx) {
         const CWalletTx& wtx = pair.second;
 
         // Skip spent outputs
         if (wtx.fSpent) {
+            continue;
+        }
+
+        // Skip a coin whose id is in the reserved range (tier G11): it cannot be spent.
+        if (IsUndoRangeOutpoint(COutPoint(wtx.txid, wtx.vout))) {
             continue;
         }
 
@@ -4317,7 +4350,8 @@ CAmount CWallet::GetAvailableBalance(CUTXOSet& utxo_set, unsigned int current_he
 
         // Check coinbase maturity
         if (entry.fCoinBase) {
-            if (current_height < entry.nHeight + COINBASE_MATURITY) {
+            if (current_height < entry.nHeight +
+                CoinbaseMaturityForCoin(Dilithion::g_chainParams, entry.nHeight)) {
                 continue;  // Immature coinbase
             }
         }
@@ -4339,9 +4373,7 @@ CAmount CWallet::GetImmatureBalance(CUTXOSet& utxo_set, unsigned int current_hei
 
     CAmount immatureBalance = 0;
 
-    // Coinbase maturity requirement
-    const unsigned int COINBASE_MATURITY = Dilithion::g_chainParams
-        ? static_cast<unsigned int>(Dilithion::g_chainParams->coinbaseMaturity) : 100;
+    // Coinbase maturity is per coin (CoinbaseMaturityForCoin, below)
 
     for (const auto& pair : mapWalletTx) {
         const CWalletTx& wtx = pair.second;
@@ -4360,7 +4392,8 @@ CAmount CWallet::GetImmatureBalance(CUTXOSet& utxo_set, unsigned int current_hei
 
         // Only count immature coinbase outputs
         if (entry.fCoinBase) {
-            if (current_height < entry.nHeight + COINBASE_MATURITY) {
+            if (current_height < entry.nHeight +
+                CoinbaseMaturityForCoin(Dilithion::g_chainParams, entry.nHeight)) {
                 // Add to immature balance (with overflow protection)
                 if (immatureBalance > std::numeric_limits<CAmount>::max() - wtx.nValue) {
                     continue;  // Overflow would occur
@@ -4377,14 +4410,17 @@ std::vector<CWalletTx> CWallet::ListUnspentOutputs(CUTXOSet& utxo_set, unsigned 
     std::lock_guard<std::mutex> lock(cs_wallet);
 
     std::vector<CWalletTx> unspent;
-    const unsigned int COINBASE_MATURITY = Dilithion::g_chainParams
-        ? static_cast<unsigned int>(Dilithion::g_chainParams->coinbaseMaturity) : 100;
 
     for (const auto& pair : mapWalletTx) {
         const CWalletTx& wtx = pair.second;
 
         // Skip spent outputs
         if (wtx.fSpent) {
+            continue;
+        }
+
+        // Skip a coin whose id is in the reserved range (tier G11): it cannot be spent.
+        if (IsUndoRangeOutpoint(COutPoint(wtx.txid, wtx.vout))) {
             continue;
         }
 
@@ -4409,7 +4445,8 @@ std::vector<CWalletTx> CWallet::ListUnspentOutputs(CUTXOSet& utxo_set, unsigned 
 
         // Check coinbase maturity
         if (entry.fCoinBase) {
-            if (current_height < entry.nHeight + COINBASE_MATURITY) {
+            if (current_height < entry.nHeight +
+                CoinbaseMaturityForCoin(Dilithion::g_chainParams, entry.nHeight)) {
                 continue;  // Immature coinbase
             }
         }
@@ -4472,6 +4509,23 @@ bool CWallet::GetSentTransaction(const uint256& txid, CSentTx& out) const {
     }
     out = it->second;
     return true;
+}
+
+bool CWallet::GetWalletTxHeight(const uint256& txid, uint32_t& heightOut) const {
+    std::lock_guard<std::mutex> lock(cs_wallet);
+    auto sit = mapSentTx.find(txid);
+    if (sit != mapSentTx.end() && sit->second.nHeight > 0) {
+        heightOut = sit->second.nHeight;
+        return true;
+    }
+    // mapWalletTx is ordered by (txid, vout): the first entry at or after
+    // (txid, 0) is an output of this txid if any exists.
+    auto it = mapWalletTx.lower_bound(COutPoint(txid, 0));
+    if (it != mapWalletTx.end() && it->first.hash == txid && it->second.nHeight > 0) {
+        heightOut = it->second.nHeight;
+        return true;
+    }
+    return false;
 }
 
 bool CWallet::GetWalletOutput(const uint256& txid, uint32_t vout,
@@ -4719,7 +4773,11 @@ bool CWallet::CreateTransaction(const CDilithiumAddress& recipient_address,
 
         selected_coins.clear();
         total_selected = 0;
-        if (!SelectCoins(total_needed, selected_coins, total_selected, utxo_set, current_height, error)) {
+        // Re-select with the same from_address restriction as the first pick; dropping it
+        // here would let the retry spend coins from addresses the caller excluded.
+        if (!SelectCoins(total_needed, selected_coins, total_selected, utxo_set, current_height, error, from_address)) {
+            // The amount shown is amount + the recomputed network fee, not the amount alone.
+            error += " [the amount needed includes the network fee of " + std::to_string(fee) + " ions]";
             return false;
         }
     }
@@ -5119,6 +5177,10 @@ bool CWallet::SignTransaction(CTransaction& tx, CUTXOSet& utxo_set, std::string&
         }
     }  // Lock released here - Phase 1 complete
 
+    // Phases 2 and 3 as one step, so a transaction whose id falls in the reserved
+    // range (tier G11) can be signed again from phase 1's data. The signed message
+    // excludes the scriptSigs, so phase 1's data stays valid for every signing.
+    auto signAndApply = [&](CTransaction& tx) -> bool {
     // =========================================================================
     // PHASE 2: Sign all inputs WITHOUT holding lock (slow, 10-50ms per input)
     // Other wallet operations can proceed during this phase
@@ -5169,8 +5231,18 @@ bool CWallet::SignTransaction(CTransaction& tx, CUTXOSet& utxo_set, std::string&
         }
     }
 
-    // All signatures verified successfully
     return true;
+    };
+
+    if (!signAndApply(tx)) return false;
+
+    // The id of the signed transaction must be outside the reserved range: it is
+    // computed from the bytes just signed (ComputeHash, never the memo).
+    return ResignWhileIdReserved(
+        tx,
+        [](const CTransaction& t) { return IsUndoRangeTxid(t.ComputeHash()); },
+        signAndApply,
+        error);
 }
 
 bool CWallet::SendTransaction(const CTransactionRef& tx,
@@ -5484,12 +5556,24 @@ CDilithiumAddress CWallet::DeriveAddress(const std::string& path_str) {
 bool CWallet::ExportMnemonic(std::string& mnemonic_out) const {
     std::lock_guard<std::mutex> lock(cs_wallet);
 
+    // Both early refusals below return before DecryptMnemonic runs, so they used to
+    // leave the caller's previous contents in mnemonic_out. Cleanse and clear here,
+    // once, so every exit (including one added later) leaves the buffer empty --
+    // the same rule DecryptMnemonic applies one level down.
+    if (!mnemonic_out.empty()) {
+        memory_cleanse(&mnemonic_out[0], mnemonic_out.size());
+    }
+    mnemonic_out.clear();
+
     if (!fIsHDWallet) {
         return false;
     }
 
-    // Check if wallet is locked
-    if (masterKey.IsValid() && !fWalletUnlocked) {
+    // Check if wallet is locked or the unlock has timed out.
+    // WAL-3 FIX: was the raw fWalletUnlocked bool, so exportmnemonic kept
+    // succeeding forever after a `walletpassphrase <timeout>` expiry. Use the
+    // same time-aware predicate the spend path already consults.
+    if (!_IsUnlockValidNoLock()) {
         return false;
     }
 
@@ -5526,6 +5610,48 @@ bool CWallet::GetAddressPath(const CDilithiumAddress& address, CHDKeyPath& path_
 
     path_out = it->second;
     return true;
+}
+
+void CWallet::MarkHDAddressUsedAndTopUpUnlocked(const CDilithiumAddress& used,
+                                                std::set<std::vector<uint8_t>>& walletPubKeyHashes) {
+    if (!fIsHDWallet) return;
+    auto it = mapAddressToPath.find(used);
+    if (it == mapAddressToPath.end()) return;
+    const CHDKeyPath usedPath = it->second;  // copy: DeriveAndCacheHDAddress inserts into the map
+    if (usedPath.indices.size() != 5) return;
+    const uint32_t chain = usedPath.indices[3] & ~static_cast<uint32_t>(HD_HARDENED_BIT);
+    const uint32_t account = usedPath.indices[2] & ~static_cast<uint32_t>(HD_HARDENED_BIT);
+    const uint32_t index = usedPath.indices[4] & ~static_cast<uint32_t>(HD_HARDENED_BIT);
+    if (chain > 1 || account != nHDAccountIndex) return;
+
+    // The chain's next index moves past a used address (Core: next_index = index + 1).
+    uint32_t& nextIndex = (chain == 0) ? nHDExternalChainIndex : nHDInternalChainIndex;
+    if (index >= nextIndex) nextIndex = index + 1;
+
+    // Top up: HD_GAP_LIMIT addresses beyond the used one must exist. Deriving needs the
+    // master seed, so a locked wallet cannot do it. Record the skip only when a derivation
+    // was actually needed (some address in the look-ahead window is not yet cached).
+    if (IsCryptedUnlocked() && !fWalletUnlocked) {
+        for (uint32_t j = index + 1; j <= index + HD_GAP_LIMIT; ++j) {
+            const CHDKeyPath path = (chain == 0) ? CHDKeyPath::ReceiveAddress(nHDAccountIndex, j)
+                                                 : CHDKeyPath::ChangeAddress(nHDAccountIndex, j);
+            if (mapPathToAddress.find(path) == mapPathToAddress.end()) {
+                m_hdTopUpSkippedLocked = true;
+                break;
+            }
+        }
+        return;
+    }
+    for (uint32_t j = index + 1; j <= index + HD_GAP_LIMIT; ++j) {
+        const CHDKeyPath path = (chain == 0) ? CHDKeyPath::ReceiveAddress(nHDAccountIndex, j)
+                                             : CHDKeyPath::ChangeAddress(nHDAccountIndex, j);
+        if (mapPathToAddress.find(path) != mapPathToAddress.end()) continue;
+        if (!DeriveAndCacheHDAddress(path)) break;
+        auto added = mapPathToAddress.find(path);
+        if (added == mapPathToAddress.end()) break;
+        const std::vector<uint8_t> pkh = GetPubKeyHashFromAddress(added->second);
+        if (!pkh.empty()) walletPubKeyHashes.insert(pkh);
+    }
 }
 
 size_t CWallet::ScanHDChains(CUTXOSet& utxo_set) {
@@ -6722,6 +6848,26 @@ bool CWallet::EncryptMnemonic(const std::string& mnemonic) {
 }
 
 bool CWallet::DecryptMnemonic(std::string& mnemonic) const {
+    // THE REFUSAL PATH MUST NOT LEAVE A STALE VALUE IN THE CALLER'S BUFFER (round-2
+    // seat finding). Every false return below left `mnemonic` untouched, so a caller
+    // reusing a non-empty string kept whatever was already in it and could read a
+    // refusal as a success. It never wrote GARBAGE there -- but "we did not write"
+    // and "the buffer is safe to read" are different claims.
+    //
+    // Cleared HERE, once, rather than at each of the eight false returns: every exit
+    // is then safe by construction, including the one someone adds later without
+    // reading this. Same reasoning as the RAII rollback guard in the migration --
+    // a property enforced at one structural point beats eight correct call sites.
+    //
+    // The success paths assign to `mnemonic` immediately before returning true, so
+    // clearing up front costs them nothing.
+    //
+    // clear() alone leaves the caller's previous bytes in the string's allocation, so
+    // overwrite them first (memory_cleanse is not optimised away), then clear.
+    if (!mnemonic.empty()) {
+        memory_cleanse(&mnemonic[0], mnemonic.size());
+    }
+    mnemonic.clear();
     // Assumes caller holds cs_wallet lock
 
     if (vchEncryptedMnemonic.empty()) {
@@ -6760,25 +6906,43 @@ bool CWallet::DecryptMnemonic(std::string& mnemonic) const {
             // Use the LIVE seed (via DecryptHDMasterKey) — in the deferred state the seed
             // is encrypted at rest, so hdMasterKey.seed is scrubbed; the obfuscation key
             // must be derived from the decrypted cache / ciphertext.
-            CHDExtendedKey live;
-            if (!DecryptHDMasterKey(live)) {
-                return false;
-            }
-            std::vector<uint8_t> obfKey(WALLET_CRYPTO_KEY_SIZE);
-            std::vector<uint8_t> hdSeed(live.seed, live.seed + 32);
-            DeriveEncryptionKey(hdSeed, "mnemonic", obfKey);
-            memory_cleanse(hdSeed.data(), hdSeed.size());
-            live.Wipe();
+            //
+            // CRITERION 1 (WALLET-EXPORTMNEMONIC-ARM-SELECTED-BY-A-FLAG): this arm is
+            // an ATTEMPT, not a commitment. Every way it can fail now FALLS THROUGH to
+            // the master-key arm below instead of returning false.
+            //
+            // It previously returned false on all three: the seed being unavailable,
+            // the decrypt failing, and the result not being BIP39. That stranded a real
+            // cohort -- the flag is armed on `mnMacLen == 0 && masterKey.IsValid()`,
+            // i.e. EVERY legacy v3-v6 encrypted HD wallet, not only passphrase ones, so
+            // a wallet whose mnemonic sits under the MASTER key and which also uses a
+            // BIP39 passphrase could never export its phrase at all, though the arm
+            // below would have recovered it.
+            //
+            // Behaviour is unchanged for every wallet this arm already serves: it is
+            // still tried FIRST, and a result that passes Validate still returns here
+            // without the master-key arm running.
+            bool obfArmProducedAPhrase = false;
+            std::string candidate;
 
-            CCrypter obfCrypter;
-            bool ok = obfCrypter.SetKey(obfKey, vchMnemonicIV) &&
-                      obfCrypter.Decrypt(vchEncryptedMnemonic, decrypted);
-            memory_cleanse(obfKey.data(), obfKey.size());
-            if (!ok) {
-                return false;
+            CHDExtendedKey live;
+            if (DecryptHDMasterKey(live)) {
+                std::vector<uint8_t> obfKey(WALLET_CRYPTO_KEY_SIZE);
+                std::vector<uint8_t> hdSeed(live.seed, live.seed + 32);
+                DeriveEncryptionKey(hdSeed, "mnemonic", obfKey);
+                memory_cleanse(hdSeed.data(), hdSeed.size());
+                live.Wipe();
+
+                CCrypter obfCrypter;
+                const bool ok = obfCrypter.SetKey(obfKey, vchMnemonicIV) &&
+                                obfCrypter.Decrypt(vchEncryptedMnemonic, decrypted);
+                memory_cleanse(obfKey.data(), obfKey.size());
+                if (ok) {
+                    candidate.assign(decrypted.begin(), decrypted.end());
+                    memory_cleanse(decrypted.data(), decrypted.size());
+                    obfArmProducedAPhrase = true;
+                }
             }
-            std::string candidate(decrypted.begin(), decrypted.end());
-            memory_cleanse(decrypted.data(), decrypted.size());
             // LP-7 (F1 round 4, red-team HIGH-1 / extreview BLOCKER): the deferred
             // obfuscation-key branch has NO per-record MAC (empty by construction in
             // this window), so a tampered/corrupt vchEncryptedMnemonic that happens to
@@ -6793,13 +6957,21 @@ bool CWallet::DecryptMnemonic(std::string& mnemonic) const {
             // empty-passphrase identity check would WRONGLY refuse legit passphrase-wallet
             // exports (the exact cohort round-3 fixed). Validate catches tamper/corruption
             // without needing the passphrase.
-            if (!CMnemonic::Validate(candidate)) {
-                memory_cleanse(candidate.data(), candidate.size());
-                return false;
+            if (obfArmProducedAPhrase) {
+                if (CMnemonic::Validate(candidate)) {
+                    mnemonic = candidate;
+                    memory_cleanse(&candidate[0], candidate.size());
+                    memory_cleanse(vMasterKeyVec.data(), vMasterKeyVec.size());
+                    return true;
+                }
+                // Decrypted, but not a phrase. Under criterion 1 that is no longer the
+                // end of the attempt -- fall through and let the master-key arm try,
+                // where the SAME syntactic gate applies (criterion 2, below).
+                if (!candidate.empty()) {
+                    memory_cleanse(&candidate[0], candidate.size());
+                }
             }
-            mnemonic = candidate;
-            memory_cleanse(candidate.data(), candidate.size());
-            return true;
+            // FALL THROUGH to the master-key arm.
         }
 
         // LP-7 (HIGH-2): authenticate-before-decrypt via the ONE centralized gate.
@@ -6814,6 +6986,49 @@ bool CWallet::DecryptMnemonic(std::string& mnemonic) const {
         if (!crypter.Decrypt(vchEncryptedMnemonic, decrypted)) {
             memory_cleanse(vMasterKeyVec.data(), vMasterKeyVec.size());
             return false;
+        }
+
+        // CRITERION 2, AND IT IS LOAD-BEARING RATHER THAN DEFENSIVE DECORATION.
+        //
+        // VerifyRecordMAC ALLOWS an empty MAC on a genuine legacy record (it must, or
+        // a v6 wallet could never load to be migrated), so on such a wallet this
+        // decrypt is UNAUTHENTICATED. Without a syntactic gate, criterion 1's new
+        // fall-through would hand back whatever a wrong-key decrypt happened to unpad
+        // to -- AES-CBC + PKCS#7 accepts a wrong key whenever the trailing bytes form
+        // valid padding, measured at 0.3825% -- and that would reopen the HIGH-1
+        // guarantee that export refuses a tampered phrase. Test 2e-7 constructs
+        // exactly that event and fails without this gate.
+        //
+        // THIS GATE TURNED OUT TO COVER MORE THAN I CLAIMED FOR IT. Round 2 found
+        // that VerifyRecordMAC's own version predicate disagreed with
+        // LegacyRecordKeying() at version 0, so a freshly-created wallet was keyed v7
+        // but authenticated as legacy and its empty MAC passed. That predicate is now
+        // fixed at the source (see VerifyRecordMAC), but note the ordering: this gate
+        // was already closing that hole, because it keys on the record being
+        // unauthenticated rather than on any version test at all. A guard that does
+        // not re-derive a predicate cannot drift with it.
+        //
+        // Gated on the record being UNAUTHENTICATED rather than on how we arrived
+        // here. An empty MAC is the condition that makes the bytes untrusted, and it is
+        // also true for a v6 wallet that reached this arm WITHOUT the deferred branch --
+        // a pre-existing case this therefore also covers. A record with a MAC has been
+        // verified by VerifyRecordMAC above and needs nothing further.
+        //
+        // Validate, NOT MnemonicReDerivesSeed("") -- a legitimate BIP39-passphrase
+        // wallet's real mnemonic does not re-derive the seed under an empty passphrase,
+        // and an identity check here would wrongly refuse exactly the cohort this whole
+        // change exists to serve.
+        if (vchMnemonicMAC.empty()) {
+            std::string unauthenticated(decrypted.begin(), decrypted.end());
+            const bool syntactic = CMnemonic::Validate(unauthenticated);
+            if (!unauthenticated.empty()) {
+                memory_cleanse(&unauthenticated[0], unauthenticated.size());
+            }
+            if (!syntactic) {
+                memory_cleanse(decrypted.data(), decrypted.size());
+                memory_cleanse(vMasterKeyVec.data(), vMasterKeyVec.size());
+                return false;
+            }
         }
 
         memory_cleanse(vMasterKeyVec.data(), vMasterKeyVec.size());

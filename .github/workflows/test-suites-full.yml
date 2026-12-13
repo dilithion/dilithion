@@ -35,6 +35,10 @@ on:
   pull_request:
     # Also run on PRs that touch the roster or this workflow, so a change to
     # the tiering is validated by the tier it changes.
+    # Only PRs into main/master trigger automatically. Lane PRs into integration
+    # branches get one COORD-dispatched full-tier run at PR-ready (Will's
+    # 3-a-day private CI cap; 18 automatic runs on 28 Nov).
+    branches: [ main, master ]
     paths:
       - 'scripts/run_test_suites.sh'
       - '.github/workflows/test-suites-full.yml'
@@ -54,6 +58,9 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
+permissions:
+  contents: read
+
 jobs:
   full-tier:
     name: Full-tier standalone suites (+ large pages)
@@ -62,7 +69,7 @@ jobs:
 
     steps:
     - name: Checkout code
-      uses: actions/checkout@v7
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         submodules: recursive
 
@@ -133,7 +140,7 @@ jobs:
 
     - name: Upload standalone suite logs
       if: always()
-      uses: actions/upload-artifact@v7
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: standalone-suite-logs-full
         path: test-suite-logs/

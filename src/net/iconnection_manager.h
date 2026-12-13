@@ -65,7 +65,7 @@ public:
     // into the IConnectionManager interface so port code can dispatch
     // outbound messages through a mockable surface (test routing connman
     // intercepts and re-delivers as inbound on the destination fixture).
-    // See `phase_6_interface_additions_ratification.md` §3.
+    // See the Phase 6 interface-additions ratification (internal), §3.
     //
     // Returns true on successful enqueue (does not block on socket I/O);
     // false if the destination peer is unknown or disconnected.

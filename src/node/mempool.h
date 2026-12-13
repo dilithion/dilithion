@@ -297,4 +297,18 @@ private:
     std::atomic<uint64_t> metric_rebroadcasts{0};
 };
 
+
+/**
+ * Pick the next batch of transactions to re-announce. Candidates are ordered by txid
+ * (ascending, uint256::operator<), the input order is not used. Returns up to max_count
+ * candidates whose txid is strictly greater than `cursor`, ascending; if fewer remain above
+ * the cursor it wraps and continues from the smallest txid, never returning one transaction
+ * twice in a batch and never more than the number of distinct candidates. `cursor` is set to
+ * the txid of the last transaction returned. Empty input (or max_count 0) returns empty and
+ * leaves `cursor` unchanged. A null cursor starts from the smallest txid.
+ * Pure: touches no pool state, takes no lock.
+ */
+std::vector<CTransactionRef> SelectRebroadcastBatch(const std::vector<CTransactionRef>& candidates,
+                                                    uint256& cursor, size_t max_count);
+
 #endif

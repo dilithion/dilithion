@@ -32,16 +32,36 @@
 #include <net/peers.h>   // CPeerManager
 #include <net/protocol.h> // PROTOCOL_VERSION constants
 #include <net/serialize.h> // CDataStream
+#include <vdf/vdf.h>
 
+#include <algorithm>
 #include <array>
+#include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
+
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <sys/select.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
 
 // Dilithium3 keypair — declared here because the test needs to fabricate
 // a real keypair for sign/verify round-trips (not available via the public
@@ -58,10 +78,17 @@ extern "C" {
 
 int g_tests_passed = 0;
 int g_tests_failed = 0;
+// --only=<case>: run exactly the named case (CI runs the result-field race case alone
+// under TSan). g_tests_selected counts the cases that were actually selected, so a
+// name that matches nothing is a failure, not a silent pass.
+std::string g_only_case;
+int g_tests_selected = 0;
 
 #define TEST(name) \
     void test_##name(); \
     void test_##name##_wrapper() { \
+        if (!g_only_case.empty() && g_only_case != #name) return; \
+        g_tests_selected++; \
         std::cout << BLUE_ << "[TEST] " << #name << RESET_ << std::endl; \
         try { \
             test_##name(); \
@@ -1003,6 +1030,7 @@ TEST(process_dnaires_unsigned_no_trailer_invokes_handler_no_penalty) {
     auto body = p15wire::BuildDnairesBody(mik, 64);
     CNetMessage msg("dnaires", body);
 
+    pm.AddPeerWithId(42);  // PML: ProcessMessage drops unknown peers (Core parity)
     bool ok = processor.ProcessMessage(/*peer_id=*/42, msg);
     ASSERT(ok, "process must succeed");
     ASSERT(p15wire::g_captured.invoked, "handler invoked");
@@ -1024,6 +1052,7 @@ TEST(process_dnaires_unknown_magic_silent_ignore_no_penalty) {
     CNetMessage msg("dnaires", body);
 
     // Forward-compat rule: unknown magic at trailer offset must NOT misbehave.
+    pm.AddPeerWithId(43);  // PML: ProcessMessage drops unknown peers (Core parity)
     bool ok = processor.ProcessMessage(/*peer_id=*/43, msg);
     ASSERT(ok, "unknown magic must succeed without penalty");
     ASSERT(p15wire::g_captured.invoked, "handler invoked even with unknown trailer");
@@ -1057,6 +1086,7 @@ TEST(process_dnaires_signed_roundtrip_populates_envelope) {
     body.insert(body.end(), trailer.begin(), trailer.end());
 
     CNetMessage msg("dnaires", body);
+    pm.AddPeerWithId(44);  // PML: ProcessMessage drops unknown peers (Core parity)
     bool ok = processor.ProcessMessage(/*peer_id=*/44, msg);
     ASSERT(ok, "signed dnaires must parse");
     ASSERT(p15wire::g_captured.invoked, "handler invoked");
@@ -1078,6 +1108,7 @@ TEST(process_dnaires_malformed_smp1_misbehaviour_no_handler_invocation) {
     body.insert(body.end(), {'S', 'M', 'P', '1', 0x01, 0x02, 0x03});  // only 3 of 8 ts bytes
     CNetMessage msg("dnaires", body);
 
+    pm.AddPeerWithId(45);  // PML: ProcessMessage drops unknown peers (Core parity)
     bool ok = processor.ProcessMessage(/*peer_id=*/45, msg);
     ASSERT(!ok, "malformed SMP1 must reject");
     ASSERT(!p15wire::g_captured.invoked,
@@ -1085,10 +1116,964 @@ TEST(process_dnaires_malformed_smp1_misbehaviour_no_handler_invocation) {
 }
 
 // ---------------------------------------------------------------------------
+// DigitalDNACollector lifecycle: stop latch + serialised start/stop
+// ---------------------------------------------------------------------------
+
+static digital_dna::DigitalDNACollector::Config QuickDnaConfig() {
+    digital_dna::DigitalDNACollector::Config cfg;
+    cfg.latency_samples = 1;
+    cfg.latency_timeout_ms = 50;
+    return cfg;
+}
+
+TEST(dna_collector_start_after_request_stop_is_refused) {
+    std::array<uint8_t, 20> addr{};
+    digital_dna::DigitalDNACollector c(addr, QuickDnaConfig());
+    c.request_stop();
+    ASSERT(!c.start_collection(), "start_collection() after request_stop() must be refused");
+    ASSERT(!c.is_collecting(), "a refused start must not leave the collector running");
+}
+
+TEST(dna_collector_stop_collection_then_restart_still_allowed) {
+    // stop_collection() is not a shutdown latch: only request_stop() latches.
+    std::array<uint8_t, 20> addr{};
+    digital_dna::DigitalDNACollector c(addr, QuickDnaConfig());
+    ASSERT(c.start_collection(), "first start must succeed");
+    c.stop_collection();
+    ASSERT(!c.is_collecting(), "stop_collection() must leave the collector stopped");
+    ASSERT(c.start_collection(), "restart after stop_collection() must succeed");
+    c.request_stop();
+    ASSERT(!c.is_collecting(), "request_stop() must clear the running flag");
+}
+
+TEST(dna_collector_concurrent_start_and_request_stop_never_leaves_running_worker) {
+    std::array<uint8_t, 20> addr{};
+    for (int iter = 0; iter < 200; ++iter) {
+        digital_dna::DigitalDNACollector c(addr, QuickDnaConfig());
+        std::atomic<bool> go{false};
+        std::thread starter([&] {
+            while (!go.load()) std::this_thread::yield();
+            c.start_collection();
+        });
+        std::thread stopper([&] {
+            while (!go.load()) std::this_thread::yield();
+            c.request_stop();
+        });
+        go = true;
+        starter.join();
+        stopper.join();
+        // Both calls have returned. Whatever the interleaving, the stop must
+        // stand: no running, uncancelled worker.
+        ASSERT(!c.is_collecting(), "a request_stop() that raced a start must not be erased");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-phase cancel latency: every phase of the collection worker must return
+// promptly once a stop is requested, and a cancelled phase stores no result.
+// DNA_CANCEL_TRIALS (default 6) sets the number of cancel points per phase;
+// each trial prints a PHASE_LATENCY line for the measurement table.
+// ---------------------------------------------------------------------------
+
+namespace {
+using SteadyClock = std::chrono::steady_clock;
+// Asserted bound, every phase. DNA_CANCEL_BOUND_MS can only RAISE it (a host whose
+// cores are saturated by other work delays every wake-up); the default is 250 ms.
+double BoundFromEnv()
+{
+    const char* e = std::getenv("DNA_CANCEL_BOUND_MS");
+    const double v = e ? std::atof(e) : 0.0;
+    return v > 250.0 ? v : 250.0;
+}
+const double kCancelBoundMs = BoundFromEnv();
+
+double MsSince(SteadyClock::time_point t0) {
+    return std::chrono::duration<double, std::milli>(SteadyClock::now() - t0).count();
+}
+int CancelTrials() {
+    const char* e = std::getenv("DNA_CANCEL_TRIALS");
+    int n = e ? std::atoi(e) : 6;
+    return n < 1 ? 1 : n;
+}
+void SleepMs(double ms) {
+    std::this_thread::sleep_for(std::chrono::microseconds(static_cast<long long>(ms * 1000.0)));
+}
+// Spins until pred() holds (or the timeout expires). The seams are atomics, so
+// this resolves in microseconds once the phase is entered.
+template <typename Pred>
+bool SpinUntil(Pred pred, double timeout_ms)
+{
+    auto t0 = SteadyClock::now();
+    while (!pred()) {
+        if (MsSince(t0) > timeout_ms)
+            return false;
+        std::this_thread::yield();
+    }
+    return true;
+}
+digital_dna::DigitalDNACollector::Config WorkerCancelConfig(bool memory) {
+    digital_dna::DigitalDNACollector::Config cfg;
+    cfg.latency_samples = 1;
+    cfg.latency_timeout_ms = 50;
+    cfg.timing_iterations = 2000;          // keeps the timing phase short
+    cfg.timing_checkpoint_interval = 100;
+    cfg.collect_memory = memory;
+    return cfg;
+}
+// Waits until latency and timing are done (progress reaches 0.5): the worker is
+// then in the memory phase (memory on) or the perspective phase (memory off).
+bool WaitPastTiming(const digital_dna::DigitalDNACollector& c) {
+    auto t0 = SteadyClock::now();
+    while (c.get_progress() < 0.499) {
+        if (MsSince(t0) > 60000.0) return false;
+        SleepMs(2);
+    }
+    return true;
+}
+} // namespace
+
+TEST(dna_cancel_memory_collector_returns_promptly_and_discards) {
+    // Baseline: an uncancelled collect() completes and returns a full curve.
+    digital_dna::MemoryFingerprintCollector base;
+    auto t_base = SteadyClock::now();
+    auto full = base.collect();
+    double total_ms = MsSince(t_base);
+    ASSERT(!full.access_curve.empty(), "an uncancelled memory collect() must return a curve");
+    const uint32_t n_probes = base.probes_entered();
+    ASSERT(n_probes == full.access_curve.size(),
+        "the phase seam must count every probe a full collect() enters");
+
+    // Each trial waits on the phase-entry seam until collect() has ENTERED probe
+    // `target`, and only then requests the cancel: the cancel provably lands inside
+    // the collection phase. A trial counts as mid-phase only when the seam showed
+    // the target probe entered at the moment of the request AND the result was
+    // discarded.
+    const uint32_t targets[] = {1, 4, 8, n_probes};
+    const int trials = std::max(CancelTrials(), 4);
+    double worst = 0.0;
+    int mid_phase = 0;
+    int mid_by_target[4] = {0, 0, 0, 0};
+    for (int i = 0; i < trials; ++i) {
+        const int ti = i % 4;
+        const uint32_t target = std::min(targets[ti], n_probes);
+        digital_dna::MemoryFingerprintCollector m;
+        digital_dna::MemoryFingerprint fp;
+        std::atomic<double> returned_at_ms{-1.0};
+        auto t0 = SteadyClock::now();
+        std::thread t([&] { fp = m.collect(); returned_at_ms = MsSince(t0); });
+        const bool entered = SpinUntil([&] { return m.probes_entered() >= target; }, 60000.0);
+        const uint32_t entered_at_cancel = m.probes_entered();
+        double cancel_at_ms = MsSince(t0);
+        m.request_cancel();
+        t.join();
+        ASSERT(entered, "collect() must enter the target probe");
+        double lat = std::max(0.0, returned_at_ms.load() - cancel_at_ms);
+        worst = std::max(worst, lat);
+        std::cout << "PHASE_LATENCY memory trial=" << i << " target_probe=" << target
+                  << " entered_at_cancel=" << entered_at_cancel << " latency_ms=" << lat
+                  << std::endl;
+        // A collect() that finished before the cancel landed returns the whole
+        // curve; a cancelled one returns none. Never a truncated curve.
+        ASSERT(fp.access_curve.empty() || fp.access_curve.size() == full.access_curve.size(),
+               "a cancelled memory collect() must return no curve (or the complete one)");
+        if (entered_at_cancel >= target && fp.access_curve.empty()) {
+            ++mid_phase;
+            ++mid_by_target[ti];
+        }
+    }
+    std::cout << "PHASE_LATENCY memory mid_phase_cancels=" << mid_phase << " of " << trials
+              << " (by target probe 1/4/8/last: " << mid_by_target[0] << "/" << mid_by_target[1]
+              << "/" << mid_by_target[2] << "/" << mid_by_target[3] << ")" << std::endl;
+    for (int ti = 0; ti < 4; ++ti)
+        ASSERT(
+            mid_by_target[ti] >= 1, "a memory cancel must land mid-phase at every targeted probe");
+    std::cout << "PHASE_LATENCY memory max_ms=" << worst << " bound_ms=" << kCancelBoundMs
+              << " uncancelled_total_ms=" << total_ms << std::endl;
+    ASSERT(worst < kCancelBoundMs, "memory cancel must return within the bound");
+}
+
+TEST(dna_cancel_memory_collector_cancel_before_start_is_honoured) {
+    digital_dna::MemoryFingerprintCollector m;
+    m.request_cancel();
+    auto t0 = SteadyClock::now();
+    auto fp = m.collect();
+    ASSERT(fp.access_curve.empty(), "a pre-cancelled collect() must return no curve");
+    ASSERT(MsSince(t0) < kCancelBoundMs, "a pre-cancelled collect() must return at once");
+}
+
+TEST(dna_cancel_timing_collector_returns_promptly_and_discards) {
+    // Cancel points are spread over the checkpoint phase and the VDF phase.
+    // DNA_TIMING_ITERS (default 200000) sets the size; the node default is 1000000.
+    const char* it_env = std::getenv("DNA_TIMING_ITERS");
+    const uint64_t iters = it_env ? std::strtoull(it_env, nullptr, 10) : 200000;
+    const digital_dna::TimingConfig tcfg{iters, 10000, 10000};
+    std::array<uint8_t, 32> challenge{};
+    challenge[0] = 7;
+    digital_dna::TimingSignatureCollector base(tcfg);
+    auto t_base = SteadyClock::now();
+    auto full = base.collect(challenge);
+    double total_ms = MsSince(t_base);
+    ASSERT(!full.vdf_proof.empty(), "an uncancelled timing collect() must produce a VDF proof");
+    {
+        // Same values as before the change: the pre-change collect() called plain
+        // vdf::compute(); its output and proof must equal the collector's.
+        vdf::VDFConfig vcfg;
+        vcfg.target_iterations = iters;
+        auto plain = vdf::compute(challenge, iters, vcfg, nullptr);
+        ASSERT(plain.output == full.vdf_output, "timing VDF output must match plain vdf::compute()");
+        ASSERT(plain.proof == full.vdf_proof, "timing VDF proof must match plain vdf::compute()");
+        std::cout << "TIMING_EQUALITY iterations=" << iters << " output_and_proof_match=1 proof_bytes="
+                  << plain.proof.size() << std::endl;
+    }
+
+    // Phase-entry seam: each trial waits until collect() has ENTERED the target
+    // phase (benchmark checkpoints, VDF squaring loop, VDF proof generation) and
+    // only then requests the cancel. A trial counts as mid-phase for a target only
+    // when the seam read the target both when the request was made and after the
+    // join (so the cancel was requested inside that phase and collect() never left
+    // it) AND the partial result was discarded.
+    using TSC = digital_dna::TimingSignatureCollector;
+    const int phases[] = {TSC::PHASE_CHECKPOINTS, TSC::PHASE_VDF_SQUARING, TSC::PHASE_VDF_PROOF};
+    const char* phase_names[] = {"checkpoints", "vdf-squaring", "vdf-proof"};
+    const int per_phase = std::max(2, CancelTrials() / 3);
+    double worst = 0.0;
+    int mid_by_phase[3] = {0, 0, 0};
+    int total_trials = 0;
+    for (int pi = 0; pi < 3; ++pi) {
+        for (int j = 0; j < per_phase; ++j) {
+            ++total_trials;
+            // The benchmark phase is short at the VDF test size, so the checkpoint
+            // target runs a 10x longer benchmark (cancelled before the VDF starts)
+            // to stay reachable on a loaded host.
+            const digital_dna::TimingConfig run_cfg{pi == 0 ? iters * 10 : iters, 10000, 10000};
+            TSC tc(run_cfg);
+            digital_dna::TimingSignature sig;
+            std::atomic<double> returned_at_ms{-1.0};
+            auto t0 = SteadyClock::now();
+            std::thread t([&] {
+                sig = tc.collect(challenge);
+                returned_at_ms = MsSince(t0);
+            });
+            const bool entered = SpinUntil([&] { return tc.phase() >= phases[pi]; }, 120000.0);
+            if (j > 0 && pi < 2)
+                SleepMs(5.0 * j);  // a later point inside the same phase
+            const int phase_at_cancel = tc.phase();
+            double cancel_at_ms = MsSince(t0);
+            tc.request_cancel();
+            t.join();
+            ASSERT(entered, "collect() must enter the target phase");
+            double lat = std::max(0.0, returned_at_ms.load() - cancel_at_ms);
+            worst = std::max(worst, lat);
+            std::cout << "PHASE_LATENCY timing trial=" << total_trials - 1
+                      << " phase=" << phase_names[pi] << " cancel_at_ms=" << cancel_at_ms
+                      << " latency_ms=" << lat << std::endl;
+            // The VDF may legitimately finish between the phase being read and the
+            // cancel landing (fast host). Then the result is the COMPLETE proof; a
+            // cancelled run must otherwise carry none. A partial proof is never acceptable.
+            if (!sig.vdf_proof.empty() && pi > 0) {
+                ASSERT(sig.vdf_proof == full.vdf_proof && sig.vdf_output == full.vdf_output,
+                    "a cancelled timing collect() must carry no VDF proof (or the complete one)");
+            }
+            if (sig.vdf_proof.empty()) {
+                // A cancelled collect() returns early: it must not report completion
+                // or go on to derive metrics from the partial run.
+                ASSERT(tc.get_progress() < 0.999,
+                    "a cancelled timing collect() must not report completion");
+                ASSERT(sig.checkpoint_intervals_us.empty(),
+                    "a cancelled timing collect() must not derive metrics");
+            }
+            if (phase_at_cancel == phases[pi] && tc.phase() == phases[pi] && sig.vdf_proof.empty())
+                ++mid_by_phase[pi];
+        }
+    }
+    std::cout << "PHASE_LATENCY timing mid_phase_cancels="
+              << (mid_by_phase[0] + mid_by_phase[1] + mid_by_phase[2]) << " of " << total_trials
+              << " (checkpoints/vdf-squaring/vdf-proof: " << mid_by_phase[0] << "/"
+              << mid_by_phase[1] << "/" << mid_by_phase[2] << ")" << std::endl;
+    for (int pi = 0; pi < 3; ++pi)
+        ASSERT(mid_by_phase[pi] >= 1,
+            "a timing cancel must land mid-phase in each of: checkpoints, VDF squaring, VDF proof");
+    std::cout << "PHASE_LATENCY timing max_ms=" << worst << " bound_ms=" << kCancelBoundMs
+              << " uncancelled_total_ms=" << total_ms << std::endl;
+    ASSERT(worst < kCancelBoundMs, "timing cancel must return within the bound");
+}
+
+TEST(dna_cancellable_vdf_matches_plain_vdf_and_verifies) {
+    std::array<uint8_t, 32> challenge{};
+    for (size_t i = 0; i < challenge.size(); ++i) challenge[i] = static_cast<uint8_t>(i * 7 + 1);
+    for (uint64_t iters : {1ull, 17ull, 4096ull, 20000ull, 60001ull}) {
+        vdf::VDFConfig vcfg;
+        vcfg.target_iterations = iters;
+        std::atomic<bool> no_cancel{false};
+        auto plain = vdf::compute(challenge, iters, vcfg, nullptr);
+        auto canc = vdf::compute_cancellable(challenge, iters, vcfg, &no_cancel);
+        ASSERT(!canc.proof.empty(), "an uncancelled cancellable VDF must produce a proof");
+        ASSERT(plain.output == canc.output, "cancellable VDF output must equal plain compute()");
+        ASSERT(plain.proof == canc.proof, "cancellable VDF proof must equal plain compute()");
+        ASSERT(vdf::verify(challenge, canc, vcfg), "cancellable VDF proof must verify");
+        auto nullflag = vdf::compute_cancellable(challenge, iters, vcfg, nullptr);
+        ASSERT(nullflag.proof == plain.proof, "a null cancel flag must behave as no cancel");
+    }
+    // A pre-set flag stops it before the first proof is produced.
+    vdf::VDFConfig vcfg;
+    vcfg.target_iterations = 60001;
+    std::atomic<bool> cancelled{true};
+    auto c = vdf::compute_cancellable(challenge, 60001, vcfg, &cancelled);
+    ASSERT(c.proof.empty(), "a cancelled VDF must return an empty proof");
+}
+
+namespace {
+// A loopback TCP listener that is never accept()ed: the kernel completes each
+// connect() into its backlog and nothing ever answers, so a latency probe against
+// it succeeds quickly and the sampling loop keeps running. This makes the latency
+// cancel test independent of outside routing (no external address is contacted).
+class SilentLoopbackListener {
+public:
+    explicit SilentLoopbackListener(int backlog = 128)
+    {
+#ifdef _WIN32
+        s_ = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);  // Winsock is up for the whole run (main)
+        const bool bad = (s_ == INVALID_SOCKET);
+#else
+        s_ = socket(AF_INET, SOCK_STREAM, 0);
+        const bool bad = (s_ < 0);
+#endif
+        if (bad)
+            return;
+        sockaddr_in a;
+        std::memset(&a, 0, sizeof(a));
+        a.sin_family = AF_INET;
+        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        a.sin_port = 0;  // ephemeral
+        if (bind(s_, reinterpret_cast<sockaddr*>(&a), sizeof(a)) != 0 || listen(s_, backlog) != 0)
+            return;
+#ifdef _WIN32
+        int len = static_cast<int>(sizeof(a));
+#else
+        socklen_t len = sizeof(a);
+#endif
+        if (getsockname(s_, reinterpret_cast<sockaddr*>(&a), &len) == 0)
+            port_ = ntohs(a.sin_port);
+    }
+    ~SilentLoopbackListener()
+    {
+#ifdef _WIN32
+        if (s_ != INVALID_SOCKET)
+            closesocket(s_);
+#else
+        if (s_ >= 0)
+            close(s_);
+#endif
+    }
+    SilentLoopbackListener(const SilentLoopbackListener&) = delete;
+    SilentLoopbackListener& operator=(const SilentLoopbackListener&) = delete;
+    uint16_t port() const { return port_; }
+
+private:
+#ifdef _WIN32
+    SOCKET s_ = INVALID_SOCKET;
+#else
+    int s_ = -1;
+#endif
+    uint16_t port_ = 0;
+};
+} // namespace
+
+TEST(dna_cancel_latency_collector_returns_promptly_and_discards) {
+    const int trials = CancelTrials();
+    double worst = 0.0;
+    for (int i = 0; i < trials; ++i) {
+        SilentLoopbackListener listener;
+        ASSERT(listener.port() != 0, "the loopback listener must bind");
+        digital_dna::LatencyFingerprintCollector lc;
+        lc.set_samples_per_seed(1000);
+        lc.set_timeout_ms(5000);
+        digital_dna::SeedNode seed{"cancel-test", "127.0.0.1", listener.port()};
+        digital_dna::LatencyStats stats;
+        std::atomic<double> returned_at_ms{-1.0};
+        auto t0 = SteadyClock::now();
+        std::thread t([&] { stats = lc.measure_seed(seed); returned_at_ms = MsSince(t0); });
+        SleepMs(30.0 + 40.0 * i);
+        double cancel_at_ms = MsSince(t0);
+        lc.request_cancel();
+        t.join();
+        double lat = std::max(0.0, returned_at_ms.load() - cancel_at_ms);
+        worst = std::max(worst, lat);
+        std::cout << "PHASE_LATENCY latency trial=" << i << " cancel_at_ms=" << cancel_at_ms
+                  << " latency_ms=" << lat << std::endl;
+        // Mid-phase: the loop had taken at least one sample before the cancel landed
+        // (the first probe completes at once and the loop then sleeps 50 ms per
+        // sample), and it stopped far short of its 1000 samples.
+        ASSERT(stats.samples + stats.failures >= 1, "the cancel must land after the sampling loop started");
+        ASSERT(stats.samples + stats.failures < 1000, "a cancelled measure_seed() must not run all its samples");
+    }
+    std::cout << "PHASE_LATENCY latency max_ms=" << worst << " bound_ms=" << kCancelBoundMs << std::endl;
+    ASSERT(worst < kCancelBoundMs, "latency cancel must return within the bound");
+}
+
+namespace {
+// Non-blocking loopback client sockets kept open, to fill a listener's accept backlog
+// so that the NEXT connect stays pending (the kernel completes none of it). Closed on
+// destruction, so every failure path releases them.
+class BacklogFillers {
+public:
+    BacklogFillers() = default;
+    ~BacklogFillers()
+    {
+        for (auto s : socks_) {
+#ifdef _WIN32
+            closesocket(s);
+#else
+            close(s);
+#endif
+        }
+    }
+    BacklogFillers(const BacklogFillers&) = delete;
+    BacklogFillers& operator=(const BacklogFillers&) = delete;
+    size_t count() const { return socks_.size(); }
+
+    // Opens one more non-blocking connect to 127.0.0.1:port and keeps it. Returns
+    // true when it stayed PENDING (not writable, no error) for wait_ms.
+    bool add_and_check_pending(uint16_t port, int wait_ms)
+    {
+#ifdef _WIN32
+        SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (s == INVALID_SOCKET)
+            return false;
+        u_long nb = 1;
+        ioctlsocket(s, FIONBIO, &nb);
+#else
+        int s = socket(AF_INET, SOCK_STREAM, 0);
+        if (s < 0)
+            return false;
+        fcntl(s, F_SETFL, fcntl(s, F_GETFL, 0) | O_NONBLOCK);
+#endif
+        socks_.push_back(s);
+#ifndef _WIN32
+        if (s >= FD_SETSIZE)
+            return false;  // select() cannot hold it; kept in socks_, so still closed
+#endif
+        sockaddr_in a;
+        std::memset(&a, 0, sizeof(a));
+        a.sin_family = AF_INET;
+        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        a.sin_port = htons(port);
+        connect(s, reinterpret_cast<sockaddr*>(&a), sizeof(a));  // completes, pends or fails; probed below
+        fd_set wr, ex;
+        FD_ZERO(&wr);
+        FD_ZERO(&ex);
+        FD_SET(s, &wr);
+        FD_SET(s, &ex);
+        timeval tv;
+        tv.tv_sec = wait_ms / 1000;
+        tv.tv_usec = (wait_ms % 1000) * 1000;
+        const int n = select(static_cast<int>(s) + 1, nullptr, &wr, &ex, &tv);
+        return n == 0;  // neither writable nor errored within wait_ms
+    }
+
+private:
+#ifdef _WIN32
+    std::vector<SOCKET> socks_;
+#else
+    std::vector<int> socks_;
+#endif
+};
+} // namespace
+
+// The existing latency cancel test probes a listener whose connects complete at once, so
+// its cancel lands BETWEEN probes. This one parks the collector INSIDE a pending connect
+// (backlog full, the SYN goes unanswered) and cancels there: only the cancel check in the
+// connect-wait slice loop can return it promptly (the probe's own timeout is 5 s).
+TEST(dna_cancel_latency_collector_cancels_inside_connect_wait) {
+    // An attempt LANDS when the cancel arrives while the first probe is in its connect
+    // wait: that probe returns -1 and is the one failure, and nothing completed. A
+    // collector thread that only started after the 300 ms cancel breaks out before
+    // probing (samples 0, failures 0); that attempt proves nothing, so it is retried
+    // rather than counted as a pass.
+    const int kAttempts = 3;
+    int landed = 0;
+    for (int attempt = 0; attempt < kAttempts && landed == 0; ++attempt) {
+        SilentLoopbackListener listener(0);
+        ASSERT(listener.port() != 0, "the loopback listener must bind");
+        BacklogFillers fillers;
+        bool pending = false;
+        for (int i = 0; i < 32 && !pending; ++i)
+            pending = fillers.add_and_check_pending(listener.port(), 200);
+        ASSERT(pending,
+            "could not fill the loopback listener backlog: no connect stayed pending after 32 fillers");
+
+        digital_dna::LatencyFingerprintCollector lc;
+        lc.set_samples_per_seed(1000);
+        lc.set_timeout_ms(5000);
+        digital_dna::SeedNode seed{"cancel-test", "127.0.0.1", listener.port()};
+        digital_dna::LatencyStats stats;
+        std::atomic<double> returned_at_ms{-1.0};
+        auto t0 = SteadyClock::now();
+        std::thread t([&] { stats = lc.measure_seed(seed); returned_at_ms = MsSince(t0); });
+        SleepMs(300.0);
+        const double cancel_at_ms = MsSince(t0);
+        lc.request_cancel();
+        t.join();
+        const double lat = std::max(0.0, returned_at_ms.load() - cancel_at_ms);
+        std::cout << "PHASE_LATENCY latency-connect-wait attempt=" << attempt
+                  << " cancel_at_ms=" << cancel_at_ms << " latency_ms=" << lat
+                  << " fillers=" << fillers.count() << " samples=" << stats.samples
+                  << " failures=" << stats.failures << " bound_ms=" << kCancelBoundMs << std::endl;
+        ASSERT(lat < kCancelBoundMs, "a cancel inside the connect wait must return within the bound");
+        // A cancel that landed anywhere else (between probes, or after a probe
+        // finished) would show samples > 0, a second failure, or a longer wait. The
+        // result must be discarded: no measurement kept.
+        ASSERT(stats.samples == 0, "no probe may have completed: the cancel landed inside the first connect wait");
+        ASSERT(stats.failures <= 1, "at most the one cancelled probe may be counted");
+        ASSERT(stats.measurements.empty(), "a cancelled measure_seed() must discard its measurements");
+        if (stats.failures == 1)
+            ++landed;
+    }
+    ASSERT(landed == 1, "the cancel must land inside a pending connect (the one cancelled probe) in one of the attempts");
+}
+
+TEST(dna_cancel_worker_stop_during_memory_phase_returns_promptly_and_stores_nothing) {
+    std::array<uint8_t, 20> addr{};
+    // Reference: an uncancelled memory collect(), to tell a complete stored
+    // result from a truncated one.
+    digital_dna::MemoryFingerprintCollector ref_collector;
+    const size_t full_curve = ref_collector.collect().access_curve.size();
+    ASSERT(full_curve > 0, "reference memory collect() must return a curve");
+    // The stop is requested only after the worker's memory collector has ENTERED
+    // the target probe (phase-entry seam), so it provably lands inside the phase.
+    const uint32_t targets[] = {1, 6, 11, static_cast<uint32_t>(full_curve)};
+    const int trials = std::max(std::min(CancelTrials(), 8), 4);
+    double worst = 0.0;
+    int mid_phase = 0;
+    for (int i = 0; i < trials; ++i) {
+        const uint32_t target = targets[i % 4];
+        digital_dna::DigitalDNACollector c(addr, WorkerCancelConfig(/*memory=*/true));
+        ASSERT(c.start_collection(), "start must succeed");
+        ASSERT(SpinUntil([&] { return c.memory_probes_entered() >= target; }, 120000.0),
+            "worker must enter the target memory probe");
+        const uint32_t entered_at_stop = c.memory_probes_entered();
+        auto t0 = SteadyClock::now();
+        c.request_stop();
+        c.stop_collection();        // joins the worker
+        double lat = MsSince(t0);
+        worst = std::max(worst, lat);
+        std::cout << "PHASE_LATENCY worker-memory trial=" << i << " target_probe=" << target
+                  << " entered_at_stop=" << entered_at_stop << " latency_ms=" << lat << std::endl;
+        auto dna = c.get_dna();
+        // A stop that lands after a fast host already finished the phase may
+        // legitimately find a COMPLETE result stored; what must never be stored
+        // is an empty or truncated one from a cancelled probe.
+        ASSERT(!dna || !dna->memory ||
+                   (dna->memory->access_curve.size() == full_curve && dna->memory->dram_latency_ns > 0.0),
+               "a stopped memory phase must store no partial memory result");
+        if (entered_at_stop >= target && (!dna || !dna->memory))
+            ++mid_phase;
+        ASSERT(!c.is_collecting(), "worker must be stopped");
+    }
+    std::cout << "PHASE_LATENCY worker-memory mid_phase_cancels=" << mid_phase << " of " << trials << std::endl;
+    ASSERT(mid_phase >= 1, "at least one worker stop must land mid-memory-phase so the discard gate runs");
+    std::cout << "PHASE_LATENCY worker-memory max_ms=" << worst << " bound_ms=" << kCancelBoundMs << std::endl;
+    ASSERT(worst < kCancelBoundMs, "worker stop during the memory phase must join within the bound");
+}
+
+TEST(dna_cancel_worker_stop_during_timing_phase_returns_promptly_and_stores_nothing) {
+    std::array<uint8_t, 20> addr{};
+    using TSC = digital_dna::TimingSignatureCollector;
+    const int phases[] = {TSC::PHASE_CHECKPOINTS, TSC::PHASE_VDF_SQUARING, TSC::PHASE_VDF_PROOF};
+    const char* phase_names[] = {"checkpoints", "vdf-squaring", "vdf-proof"};
+    // The stop is requested only after the worker's timing collector has ENTERED
+    // the target phase (phase-entry seam). Mid-phase = the seam read the target
+    // at the stop request and again after the join, and nothing was stored.
+    double worst = 0.0;
+    int mid_by_phase[3] = {0, 0, 0};
+    int trial = 0;
+    for (int pi = 0; pi < 3; ++pi) {
+        for (int j = 0; j < 2; ++j, ++trial) {
+            auto cfg = WorkerCancelConfig(/*memory=*/false);
+            cfg.timing_iterations =
+                pi == 0 ? 2000000 : 200000;  // long benchmark for the checkpoint target
+            cfg.timing_checkpoint_interval = 10000;
+            digital_dna::DigitalDNACollector c(addr, cfg);
+            ASSERT(c.start_collection(), "start must succeed");
+            ASSERT(SpinUntil([&] { return c.timing_phase() >= phases[pi]; }, 120000.0),
+                "worker must enter the target timing phase");
+            if (j > 0 && pi < 2)
+                SleepMs(20.0 * j);
+            const int phase_at_stop = c.timing_phase();
+            auto t0 = SteadyClock::now();
+            c.request_stop();
+            c.stop_collection();
+            double lat = MsSince(t0);
+            worst = std::max(worst, lat);
+            std::cout << "PHASE_LATENCY worker-timing trial=" << trial
+                      << " phase=" << phase_names[pi] << " latency_ms=" << lat << std::endl;
+            auto dna = c.get_dna();
+            // A stop that lands after a descheduled test thread let the worker finish
+            // the timing phase may legitimately find a COMPLETE result stored (every
+            // checkpoint and a proof); what must never be stored is a partial one from a
+            // cancelled collect (both cancel returns leave the proof empty).
+            const size_t full_checkpoints = static_cast<size_t>(
+                (cfg.timing_iterations + cfg.timing_checkpoint_interval - 1) / cfg.timing_checkpoint_interval);
+            ASSERT(!dna || (!dna->timing.vdf_proof.empty() && dna->timing.checkpoints.size() == full_checkpoints),
+                   "a stopped timing phase must store no partial timing result");
+            ASSERT(!c.is_collecting(), "worker must be stopped");
+            if (!dna && phase_at_stop == phases[pi] && c.timing_phase() == phases[pi])
+                ++mid_by_phase[pi];
+        }
+    }
+    std::cout << "PHASE_LATENCY worker-timing mid_phase_cancels="
+              << (mid_by_phase[0] + mid_by_phase[1] + mid_by_phase[2]) << " of " << trial
+              << " (checkpoints/vdf-squaring/vdf-proof: " << mid_by_phase[0] << "/"
+              << mid_by_phase[1] << "/" << mid_by_phase[2] << ")" << std::endl;
+    for (int pi = 0; pi < 3; ++pi)
+        ASSERT(mid_by_phase[pi] >= 1,
+            "a worker stop must land mid-phase in each of: checkpoints, VDF squaring, VDF proof");
+    std::cout << "PHASE_LATENCY worker-timing max_ms=" << worst << " bound_ms=" << kCancelBoundMs << std::endl;
+    ASSERT(worst < kCancelBoundMs, "worker stop during the timing phase must join within the bound");
+}
+
+TEST(dna_cancel_worker_stop_during_perspective_phase_returns_promptly) {
+    std::array<uint8_t, 20> addr{};
+    const int trials = std::min(CancelTrials(), 8);
+    double worst = 0.0;
+    for (int i = 0; i < trials; ++i) {
+        digital_dna::DigitalDNACollector c(addr, WorkerCancelConfig(/*memory=*/false));
+        ASSERT(c.start_collection(), "start must succeed");
+        ASSERT(WaitPastTiming(c), "worker must reach the perspective phase");
+        SleepMs(20.0 + 37.0 * i);
+        auto t0 = SteadyClock::now();
+        c.request_stop();
+        c.stop_collection();
+        double lat = MsSince(t0);
+        worst = std::max(worst, lat);
+        std::cout << "PHASE_LATENCY worker-perspective trial=" << i << " latency_ms=" << lat << std::endl;
+        ASSERT(!c.is_collecting(), "worker must be stopped");
+    }
+    std::cout << "PHASE_LATENCY worker-perspective max_ms=" << worst << " bound_ms=" << kCancelBoundMs << std::endl;
+    ASSERT(worst < kCancelBoundMs, "worker stop during the perspective phase must join within the bound");
+}
+
+// ---------------------------------------------------------------------------
+// Result-field locking: readers run while the worker publishes its results.
+// get_dna()/get_progress()/get_address_if_ready() are called by RPC and node
+// threads mid-collection. Two reader threads hammer them through a full
+// collection and across a restart. Run 1 is held until the worker has published
+// its memory result (the worker assigns memory_result_ only after the memory
+// collect() returns), so the readers provably overlap that publish and
+// memory_seen counts the snapshots that carried it. Run 2 restarts the worker
+// and stops it shortly after the timing phase, so readers also overlap the
+// latency/timing/thermal reassignment of a restart; it does not wait for a
+// second memory publish. The plain build proves the readers see consistent
+// snapshots; a TSan build reports a race on any unguarded *_result_ field.
+// ---------------------------------------------------------------------------
+
+TEST(dna_collector_result_readers_vs_worker_and_restart_are_race_free) {
+    std::array<uint8_t, 20> addr{};
+    digital_dna::DigitalDNACollector c(addr, WorkerCancelConfig(/*memory=*/true));
+
+    std::atomic<bool> readers_go{true};
+    std::atomic<uint64_t> reads{0};
+    std::atomic<uint64_t> snapshots{0};
+    std::atomic<uint64_t> memory_seen{0};
+    std::atomic<uint64_t> inconsistent{0};
+    // Reference memory collect(), to know the full probe count of a memory phase.
+    digital_dna::MemoryFingerprintCollector ref_collector;
+    const size_t full_curve = ref_collector.collect().access_curve.size();
+    ASSERT(full_curve > 0, "reference memory collect() must return a curve");
+    auto reader = [&] {
+        while (readers_go.load()) {
+            const double p = c.get_progress();
+            if (p < 0.0 || p > 1.0) ++inconsistent;
+            const auto addr_ready = c.get_address_if_ready();
+            const auto dna = c.get_dna();
+            if (dna) {
+                ++snapshots;
+                if (dna->memory) ++memory_seen;
+                // A published DNA always carries timing's derived thermal profile
+                // (published together with timing) and a latency result.
+                if (!dna->thermal || dna->latency.seed_stats.empty()) ++inconsistent;
+            }
+            // get_address_if_ready() may legitimately lead or trail get_dna() by one
+            // publish between the two calls, but never contradict the address.
+            if (addr_ready && *addr_ready != addr) ++inconsistent;
+            ++reads;
+            std::this_thread::yield();
+        }
+    };
+    std::thread r1(reader);
+    std::thread r2(reader);
+
+    bool ok = true;
+    // Run 1: hold until the worker has entered every memory probe and then published
+    // memory_result_ (bounded), so the readers run across the memory publish.
+    ok = ok && c.start_collection();
+    ok = ok && WaitPastTiming(c);
+    const uint32_t full_probes = static_cast<uint32_t>(full_curve);
+    ok = ok && SpinUntil([&] { return c.memory_probes_entered() >= full_probes; }, 120000.0);
+    ok = ok && SpinUntil([&] { auto d = c.get_dna(); return d && d->memory; }, 120000.0);
+    SleepMs(200.0);
+    // Run 2: restart (joins the first worker, then restarts the collection).
+    ok = ok && c.start_collection();
+    ok = ok && WaitPastTiming(c);
+    SleepMs(1500.0);
+    c.request_stop();
+    c.stop_collection();
+
+    readers_go = false;
+    r1.join();
+    r2.join();
+
+    ASSERT(ok, "both runs must start, and run 1 must publish its memory result");
+    ASSERT(!c.is_collecting(), "worker must be stopped");
+    std::cout << "RESULT_READERS reads=" << reads.load() << " snapshots=" << snapshots.load()
+              << " memory_seen=" << memory_seen.load()
+              << " inconsistent=" << inconsistent.load() << std::endl;
+    ASSERT(reads.load() > 0, "readers must have run");
+    ASSERT(snapshots.load() > 0, "readers must have observed a published DNA");
+    ASSERT(memory_seen.load() > 0, "readers must have overlapped the memory publish");
+    ASSERT(inconsistent.load() == 0, "readers must only see consistent result snapshots");
+}
+
+// ---------------------------------------------------------------------------
+// Source-scan arms (cannot be shown by a runtime test on x86).
+// ---------------------------------------------------------------------------
+
+namespace {
+// Reads a repo file, trying the repo root and the usual out-of-tree offsets.
+// Fails the test (never silently passes) if the file cannot be found.
+std::string ReadRepoFile(const std::string& rel)
+{
+    for (const char* prefix : {"", "../", "../../"}) {
+        std::ifstream in(std::string(prefix) + rel, std::ios::binary);
+        if (in) {
+            std::ostringstream ss;
+            ss << in.rdbuf();
+            return ss.str();
+        }
+    }
+    throw std::runtime_error("source-scan: cannot open " + rel);
+}
+std::vector<std::string> CodeLines(const std::string& text)
+{
+    std::vector<std::string> out;
+    std::istringstream in(text);
+    std::string line;
+    while (std::getline(in, line)) {
+        auto c = line.find("//");
+        if (c != std::string::npos)
+            line.resize(c);
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t'))
+            line.pop_back();
+        size_t b = line.find_first_not_of(" \t");
+        out.push_back(b == std::string::npos ? std::string() : line.substr(b));
+    }
+    return out;
+}
+// Comment-stripped code with every run of spaces, tabs and line breaks collapsed to
+// one space, so a declaration split or padded differently reads the same.
+std::string FlatCode(const std::string& text)
+{
+    std::string flat;
+    for (const std::string& line : CodeLines(text)) {
+        for (char ch : line) {
+            if (ch == ' ' || ch == '\t') {
+                if (!flat.empty() && flat.back() != ' ')
+                    flat += ' ';
+            } else {
+                flat += ch;
+            }
+        }
+        if (!flat.empty() && flat.back() != ' ')
+            flat += ' ';
+    }
+    return flat;
+}
+// True when FlatCode text holds `type name` as a declaration: a whole-identifier
+// `name` whose preceding token is exactly `type` ("double progress_ = 0.0;",
+// "volatile double progress_;"). "std::atomic<double> progress_" has the preceding
+// token "std::atomic<double>", and "progress_rate_similarity" is another identifier.
+bool HasPlainDecl(const std::string& flat, const std::string& type, const std::string& name)
+{
+    auto is_ident = [](char ch) { return std::isalnum(static_cast<unsigned char>(ch)) || ch == '_'; };
+    size_t p = 0;
+    while ((p = flat.find(name, p)) != std::string::npos) {
+        const size_t e = p + name.size();
+        const bool whole = (p == 0 || !is_ident(flat[p - 1])) && (e >= flat.size() || !is_ident(flat[e]));
+        if (whole) {
+            size_t te = p;
+            while (te > 0 && flat[te - 1] == ' ')
+                --te;
+            size_t tb = te;
+            while (tb > 0 && flat[tb - 1] != ' ')
+                --tb;
+            if (te - tb == type.size() && flat.compare(tb, te - tb, type) == 0)
+                return true;
+        }
+        p = e;
+    }
+    return false;
+}
+}  // namespace
+
+TEST(dna_cancel_flags_use_default_seq_cst_ordering_source_scan)
+{
+    // The worker's discard gate (`if (!collecting_) return;`) relies on "saw the
+    // cancel => sees collecting_ == false", which needs sequentially consistent
+    // operations on every cancel flag and on collecting_. A relaxed operation
+    // would still pass every runtime test on x86, so scan the source instead: no
+    // explicit memory order on any line that touches a DNA cancel flag, the
+    // collecting_ / stop_latched_ flags, or the prover's cancel pointer.
+    const char* files[] = {
+        "src/digital_dna/memory_fingerprint.h",
+        "src/digital_dna/memory_fingerprint.cpp",
+        "src/digital_dna/latency_fingerprint.h",
+        "src/digital_dna/latency_fingerprint.cpp",
+        "src/digital_dna/timing_signature.h",
+        "src/digital_dna/timing_signature.cpp",
+        "src/digital_dna/digital_dna.h",
+        "src/digital_dna/digital_dna.cpp",
+        "src/vdf/chiavdf_cancel.cpp",
+        "src/vdf/vdf.cpp",
+    };
+    int flag_ops_seen = 0;
+    for (const char* f : files) {
+        for (const std::string& line : CodeLines(ReadRepoFile(f))) {
+            const bool touches_flag = line.find("cancel_") != std::string::npos ||
+                line.find("cancelled(") != std::string::npos ||
+                line.find("cancel->") != std::string::npos ||
+                line.find("collecting_") != std::string::npos ||
+                line.find("stop_latched_") != std::string::npos;
+            if (!touches_flag)
+                continue;
+            if (line.find(".load(") != std::string::npos ||
+                line.find(".store(") != std::string::npos ||
+                line.find("->load(") != std::string::npos)
+                ++flag_ops_seen;
+            ASSERT(line.find("memory_order") == std::string::npos,
+                "a DNA cancel/collecting flag must use the default (seq_cst) ordering");
+        }
+    }
+    ASSERT(flag_ops_seen >= 8,
+        "source-scan must actually see the cancel flag operations (non-vacuous)");
+
+    // The timing collector's progress_ and collecting_ are written by collect()
+    // and read by get_progress()/is_collecting() from other threads: they must be
+    // std::atomic (a plain field there is a data race).
+    {
+        // The detector itself, on the forms a real edit takes (extra spaces, a tab, a
+        // line break, a qualifier, = or brace initialiser) and on the near misses it
+        // must not match. A detector that matched nothing would pass every header.
+        ASSERT(HasPlainDecl(FlatCode("double progress_ = 0.0;"), "double", "progress_") &&
+               HasPlainDecl(FlatCode("    double   progress_{0.0};"), "double", "progress_") &&
+               HasPlainDecl(FlatCode("double\tprogress_;"), "double", "progress_") &&
+               HasPlainDecl(FlatCode("double\n    progress_;"), "double", "progress_") &&
+               HasPlainDecl(FlatCode("volatile double progress_;"), "double", "progress_") &&
+               HasPlainDecl(FlatCode("mutable bool  collecting_ = false;"), "bool", "collecting_"),
+            "source-scan detector must flag a plain declaration in every spacing");
+        ASSERT(!HasPlainDecl(FlatCode("std::atomic<double> progress_{0.0};"), "double", "progress_") &&
+               !HasPlainDecl(FlatCode("static double progress_rate_similarity(int);"), "double", "progress_") &&
+               !HasPlainDecl(FlatCode("double get_progress() const { return progress_.load(); }"), "double", "progress_") &&
+               !HasPlainDecl(FlatCode("// double progress_ = 0.0;"), "double", "progress_") &&
+               !HasPlainDecl(FlatCode("std::atomic<bool> collecting_{false};"), "bool", "collecting_"),
+            "source-scan detector must not flag an atomic, a longer identifier, a use or a comment");
+
+        const std::string hdr = FlatCode(ReadRepoFile("src/digital_dna/timing_signature.h"));
+        ASSERT(hdr.find("std::atomic<double> progress_") != std::string::npos,
+            "TimingSignatureCollector::progress_ must be std::atomic<double>");
+        ASSERT(hdr.find("std::atomic<bool> collecting_") != std::string::npos,
+            "TimingSignatureCollector::collecting_ must be std::atomic<bool>");
+        ASSERT(!HasPlainDecl(hdr, "double", "progress_"), "no plain double progress_ field in timing_signature.h");
+        ASSERT(!HasPlainDecl(hdr, "bool", "collecting_"), "no plain bool collecting_ field in timing_signature.h");
+        const std::string dh = FlatCode(ReadRepoFile("src/digital_dna/digital_dna.h"));
+        ASSERT(dh.find("std::atomic<bool> collecting_") != std::string::npos,
+            "DigitalDNACollector::collecting_ must be std::atomic<bool>");
+        ASSERT(!HasPlainDecl(dh, "bool", "collecting_"), "no plain bool collecting_ field in digital_dna.h");
+    }
+}
+
+TEST(dna_prover_parameter_block_matches_vendored_prove_slow_source_scan)
+{
+    // ProveSlowCancellable() must keep the vendored ProveSlow()'s parameter setup
+    // verbatim, including its clamp of k and l to >= 1 (no extra clamp, none removed).
+    auto block = [](const std::string& text) {
+        std::vector<std::string> lines = CodeLines(text), out;
+        size_t i = 0;
+        while (i < lines.size() &&
+            lines[i].find("ApproximateParameters(num_iterations, l, k);") == std::string::npos)
+            ++i;
+        if (i >= lines.size())
+            throw std::runtime_error("parameter block start not found");
+        for (; i < lines.size(); ++i) {
+            out.push_back(lines[i]);
+            if (lines[i].find("int const kl = k * l;") != std::string::npos)
+                return out;
+        }
+        throw std::runtime_error("parameter block end not found");
+    };
+    auto vendored = block(ReadRepoFile("depends/chiavdf/src/prover_slow.h"));
+    auto ours = block(ReadRepoFile("src/vdf/chiavdf_cancel.cpp"));
+    ASSERT(vendored.size() >= 4, "vendored parameter block must contain the clamp lines");
+    ASSERT(vendored == ours,
+        "the cancellable prover's k/l setup must equal the vendored ProveSlow()'s");
+}
+
+TEST(drop_log_throttle_bound_is_hard_and_throttles_per_peer)
+{
+    using digital_dna::DropLogThrottle;
+    DropLogThrottle t;
+    const uint64_t T0 = 1000000;
+    ASSERT(t.should_log(1, T0), "first drop from a peer is logged");
+    ASSERT(!t.should_log(1, T0 + 59), "a second drop within 60 s is not logged");
+    ASSERT(t.should_log(1, T0 + 60), "a drop 60 s later is logged again");
+
+    // Fill the map with peers all inside their 60 s window: the bound must hold.
+    DropLogThrottle full;
+    for (int i = 0; i < (int)DropLogThrottle::MAX_ENTRIES; ++i)
+        ASSERT(full.should_log(i, T0), "entries below the bound are tracked");
+    ASSERT_EQ(full.size(), DropLogThrottle::MAX_ENTRIES, "map is at the bound");
+    ASSERT(!full.should_log(100000, T0 + 1), "a new peer is not tracked while the map is full");
+    ASSERT_EQ(full.size(), DropLogThrottle::MAX_ENTRIES, "the map did not grow past the bound");
+
+    // Once the entries expire, the purge makes room and a new peer is tracked again.
+    ASSERT(full.should_log(100000, T0 + 61), "after expiry the purge frees room");
+    ASSERT(full.size() <= DropLogThrottle::MAX_ENTRIES, "still within the bound");
+}
+
+// ---------------------------------------------------------------------------
 // main
 // ---------------------------------------------------------------------------
 
-int main() {
+#ifdef _WIN32
+namespace {
+// Winsock for the whole run, as the node process starts it at startup: the latency
+// collector does no WSAStartup of its own (latency_fingerprint.cpp:28-31), so no
+// test's result may depend on whether an earlier test happened to start it.
+struct WinsockScope {
+    bool ok = false;
+    WinsockScope() { WSADATA w; ok = (WSAStartup(MAKEWORD(2, 2), &w) == 0); }
+    ~WinsockScope() { if (ok) WSACleanup(); }
+    WinsockScope(const WinsockScope&) = delete;
+    WinsockScope& operator=(const WinsockScope&) = delete;
+};
+} // namespace
+#endif
+
+int main(int argc, char** argv) {
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (a.rfind("--only=", 0) == 0) g_only_case = a.substr(7);
+        else {
+            std::cout << RED_ << "unknown argument: " << a << RESET_ << std::endl;
+            return 2;
+        }
+    }
+#ifdef _WIN32
+    WinsockScope winsock;
+    if (!winsock.ok) {
+        std::cout << RED_ << "WSAStartup failed" << RESET_ << std::endl;
+        return 1;
+    }
+#endif
     std::cout << "\n" << YELLOW_ << "=== DNA Propagation Phase 1 + 1.1 + 1.5 Tests ===" << RESET_ << "\n" << std::endl;
 
     test_append_sample_unregistered_registers_wrapper();
@@ -1109,6 +2094,23 @@ int main() {
     test_merge_fill_multiple_missing_dims_wrapper();
     test_merge_fill_then_append_sample_succeeds_with_dim_loss_guard_wrapper();
     test_merge_fill_perspective_dim_is_fillable_wrapper();
+
+    test_dna_collector_start_after_request_stop_is_refused_wrapper();
+    test_dna_collector_stop_collection_then_restart_still_allowed_wrapper();
+    test_dna_collector_concurrent_start_and_request_stop_never_leaves_running_worker_wrapper();
+    test_dna_cancel_memory_collector_returns_promptly_and_discards_wrapper();
+    test_dna_cancel_memory_collector_cancel_before_start_is_honoured_wrapper();
+    test_dna_cancel_timing_collector_returns_promptly_and_discards_wrapper();
+    test_dna_cancellable_vdf_matches_plain_vdf_and_verifies_wrapper();
+    test_dna_cancel_latency_collector_returns_promptly_and_discards_wrapper();
+    test_dna_cancel_latency_collector_cancels_inside_connect_wait_wrapper();
+    test_dna_cancel_worker_stop_during_memory_phase_returns_promptly_and_stores_nothing_wrapper();
+    test_dna_cancel_worker_stop_during_timing_phase_returns_promptly_and_stores_nothing_wrapper();
+    test_dna_cancel_worker_stop_during_perspective_phase_returns_promptly_wrapper();
+    test_dna_collector_result_readers_vs_worker_and_restart_are_race_free_wrapper();
+    test_dna_cancel_flags_use_default_seq_cst_ordering_source_scan_wrapper();
+    test_dna_prover_parameter_block_matches_vendored_prove_slow_source_scan_wrapper();
+    test_drop_log_throttle_bound_is_hard_and_throttles_per_peer_wrapper();
 
     // Phase 1.2 discovery source tests
     test_discovery_source_dil_empty_cooldown_tracker_returns_registry_miks_wrapper();
@@ -1160,6 +2162,15 @@ int main() {
     if (g_tests_failed > 0) {
         std::cout << RED_ << "Failed: " << g_tests_failed << RESET_ << std::endl;
         return 1;
+    }
+    if (!g_only_case.empty()) {
+        // A name that selects nothing must fail, never pass silently.
+        if (g_tests_selected == 0) {
+            std::cout << RED_ << "--only=" << g_only_case << " selected no test case" << RESET_ << std::endl;
+            return 1;
+        }
+        std::cout << "DNA_PROPAGATION_SELECTED_PASSED: " << g_tests_selected
+                  << " case(s) selected and passed" << std::endl;
     }
     return 0;
 }

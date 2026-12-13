@@ -260,6 +260,9 @@ Hard failure (operator action REQUIRED):
 }
 ```
 
+Each key also carries `wiped_this_start`, `wipe_reason`, `last_wipe_reason`,
+`last_wipe_time`, `sync_stopped_reason` and `sync_stopped_time` (see the field
+table in `docs/TX-INDEX.md`, `getindexinfo`).
 Both keys appear only when the corresponding index is enabled at runtime.
 A node started without any index flag returns `{}`.
 

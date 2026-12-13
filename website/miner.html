@@ -3,10 +3,12 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <!-- C-18 (2026-08-20): same-origin session token, minted per page load and
+         substituted server-side (see CRPCServer's GET /miner handler). MUST stay
+         the FIRST occurrence of this sentinel in the document — the server
+         replaces only the first, exactly as the wallet page does. -->
+    <meta name="dilithion-rpc-token" content="__DILITHION_RPC_SESSION_TOKEN__">
     <title>Dilithion Miner</title>
-    <link rel="preconnect" href="https://fonts.googleapis.com">
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
     <style>
         :root {
             --primary: #6366f1;
@@ -1529,12 +1531,38 @@ let miningStoppedPending = false; // debounce template rebuilds
 let userClickedStop = false;
 
 // ─── RPC Helper ──────────────────────────────────────────────
+// C-18 (2026-08-20): this page used to hardcode btoa('rpc:rpc'). The wallet page
+// was migrated to a server-minted session token; the miner page was missed, so
+// every RPC here 401'd the moment an operator set a real rpcpassword — and after
+// the C-15 demotion, a node still on the published default answers the wallet and
+// mining-control calls with 403 instead. Either way the dashboard was dead, and
+// nothing detected it because the checks tested the node, not this consumer.
+//
+// The token resolves server-side to the node's real configured credentials, so
+// this page works on a properly secured node without ever embedding a secret.
+function getMinerSessionToken() {
+    const m = document.querySelector('meta[name="dilithion-rpc-token"]');
+    if (!m) return '';
+    const v = (m.getAttribute('content') || '').trim();
+    // The literal sentinel means the page was NOT served by a node (opened from
+    // disk, or served by a build without substitution) — no token available.
+    if (!v || v === '__DILITHION_RPC_SESSION_TOKEN__') return '';
+    return v;
+}
+
+function minerAuthHeader() {
+    const t = getMinerSessionToken();
+    // Fall back to the historical published default so behaviour on an
+    // unauthenticated / default-credential node is unchanged, never worse.
+    return 'Basic ' + (t ? btoa('__token__:' + t) : btoa('rpc:rpc'));
+}
+
 async function rpcCall(method, params = []) {
     const response = await fetch(RPC_URL, {
         method: 'POST',
         headers: {
             'Content-Type': 'application/json',
-            'Authorization': 'Basic ' + btoa('rpc:rpc'),
+            'Authorization': minerAuthHeader(),
             'X-Dilithion-RPC': '1'
         },
         body: JSON.stringify({

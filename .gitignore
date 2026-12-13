@@ -115,6 +115,8 @@ depends/riscv64-*
 depends/randomx/build/
 depends/randomx/build-linux/
 depends/randomx/build-windows/
+# Windows dependency builds live out of the submodule trees (Makefile WIN_DEPS_BUILD_ROOT)
+deps-build/
 depends/randomx/build-macos/
 depends/randomx/build-unknown/
 
@@ -496,6 +498,9 @@ src/digital_dna/fingerprint_run*.json
 /check-wallet-balance
 /dilithion-miner
 /dilithion-node
+# v4.6.0 lane E fold: test-only node builds (make shutdown_unwind_order_test)
+/dilithion-node-unwindtest
+/dilv-node-unwindtest
 /dilv-node
 /check-wallet-balance.exe
 /dilithion-miner.exe

@@ -22,6 +22,7 @@
 #include <leveldb/options.h>
 
 #include <iostream>
+#include <memory>
 #include <string>
 #include <cstring>
 #include <cstdint>
@@ -57,7 +58,7 @@ int main(int argc, char* argv[])
     uint8_t digest[32];
     std::memset(digest, 0, sizeof(digest));
 
-    leveldb::Iterator* it = db->NewIterator(leveldb::ReadOptions());
+    std::unique_ptr<leveldb::Iterator> it(db->NewIterator(leveldb::ReadOptions()));
     uint64_t entry_count = 0;
     for (it->SeekToFirst(); it->Valid(); it->Next()) {
         const auto key = it->key();
@@ -89,11 +90,11 @@ int main(int argc, char* argv[])
 
     if (!it->status().ok()) {
         std::cerr << "Iterator error: " << it->status().ToString() << std::endl;
-        delete it;
+        it.reset();   // the iterator must be gone before the database is
         delete db;
         return 3;
     }
-    delete it;
+    it.reset();       // the iterator must be gone before the database is
     delete db;
 
     // Output 64-char hex hash to stdout for easy script consumption.

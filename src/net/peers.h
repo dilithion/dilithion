@@ -13,7 +13,6 @@
 #include <net/bandwidth_throttle.h>   // F21: per-peer throttle cleanup on disconnect
 #include <net/connection_quality.h>  // Network: Connection quality metrics
 #include <net/socket.h>   // Phase 2: Socket in CPeer
-#include <net/node_state.h>  // Phase 3: For QueuedBlock
 #include <net/node.h>     // Phase 1: CNode for event-driven networking
 #include <primitives/block.h>  // Phase 3: For uint256
 #include <util/time.h>
@@ -48,7 +47,7 @@ public:
     NetProtocol::CAddress addr;      // Peer address
     // SSOT FIX #1: CPeer::state is DEPRECATED - CNode::state is the single source of truth
     // This field is kept for backward compatibility but should not be used for state checks
-    // Use CPeerManager::GetNode(peer_id)->state instead
+    // Take a named handle first: auto node = GetNode(peer_id); if (node) node->state
     State state;                     // DEPRECATED: Use CNode::state instead
     int64_t connect_time;            // When connection was established
     int64_t last_recv;               // Last message received time
@@ -96,18 +95,14 @@ public:
     }
 
     // === Phase 3: Block Sync State ===
-    // DEPRECATED: CBlockTracker is now the single source of truth for block tracking.
-    // These fields are kept for backward compatibility with orphan block handling only.
-    // All new code should use CBlockTracker via g_node_context.block_tracker.
-    std::list<QueuedBlock> vBlocksInFlight;  // DEPRECATED: Use CBlockTracker
-    int nBlocksInFlight = 0;                  // DEPRECATED: Use CBlockTracker::GetPeerInFlightCount()
+    // In-flight block state lives ONLY in CBlockTracker (heights) and
+    // NodeContext::cmpct_in_flight (compact blocks); the per-peer download
+    // clock (Core m_downloading_since) lives in those structures too.
     const CBlockIndex* pindexBestKnownBlock = nullptr;
     const CBlockIndex* pindexLastCommonBlock = nullptr;
     bool fSyncStarted = false;
     bool fPreferredDownload = false;
 
-    std::chrono::steady_clock::time_point m_stalling_since;
-    std::chrono::steady_clock::time_point m_downloading_since;
     std::chrono::steady_clock::time_point m_last_block_announcement;
     int nStallingCount = 0;
 
@@ -118,14 +113,6 @@ public:
 
     static constexpr int STALL_THRESHOLD = 500;  // Increased from 100 for slow IBD connections
     static constexpr auto STALL_FORGIVENESS_TIMEOUT = std::chrono::minutes(5);
-
-    std::chrono::seconds GetBlockTimeout(bool isManual = false) const {
-        // Manual peers (--connect/--addnode) get 3x base timeout to avoid
-        // disconnecting relay peers that are busy serving multiple IBD miners
-        int base = isManual ? 30 : 10;
-        int timeout_seconds = base << std::min(nStallingCount, 5);
-        return std::chrono::seconds(timeout_seconds);
-    }
 
     bool IsSuitableForDownload() const {
         auto now = std::chrono::steady_clock::now();
@@ -138,8 +125,6 @@ public:
         : id(0), state(STATE_DISCONNECTED), connect_time(0),
           last_recv(0), last_send(0), version(0), start_height(0),
           best_known_height(0), relay(true), ban_time(0),
-          m_stalling_since(std::chrono::steady_clock::now()),
-          m_downloading_since(std::chrono::steady_clock::now()),
           m_last_block_announcement(std::chrono::steady_clock::now()),
           lastSuccessTime(std::chrono::steady_clock::now()),
           lastStallTime(std::chrono::steady_clock::now()) {}
@@ -149,8 +134,6 @@ public:
           connect_time(GetTime()), last_recv(0), last_send(0),
           version(0), start_height(0), best_known_height(0), relay(true),
           ban_time(0),
-          m_stalling_since(std::chrono::steady_clock::now()),
-          m_downloading_since(std::chrono::steady_clock::now()),
           m_last_block_announcement(std::chrono::steady_clock::now()),
           lastSuccessTime(std::chrono::steady_clock::now()),
           lastStallTime(std::chrono::steady_clock::now()) {}
@@ -158,7 +141,7 @@ public:
     // SSOT FIX #1: These methods now query CNode::state through CPeerManager
     // CPeer::state is deprecated - CNode::state is the single source of truth
     // Note: These methods require CPeerManager context to access CNode
-    // For direct access, use CPeerManager::GetNode(peer_id)->IsConnected() instead
+    // For direct access: auto node = GetNode(peer_id); if (node) node->IsConnected()
     bool IsConnected() const {
         // DEPRECATED: Query CNode::state instead
         // This method kept for backward compatibility but may return stale data
@@ -244,7 +227,7 @@ private:
     // Default: CPeerScorer (operator can opt out via DILITHION_USE_NEW_PEER_SCORER=0,
     // in which case m_scorer stays null and Misbehaving becomes a tracking-
     // disabled no-op — manual ban via RPC still works, peer-protocol-level
-    // disconnects still fire). See port_phase_2_implementation_plan.md §10.
+    // disconnects still fire). See the port's Phase 2 implementation plan, §10.
     std::unique_ptr<::dilithion::net::IPeerScorer> m_scorer;
     
     // Network: Enhanced peer discovery
@@ -290,7 +273,7 @@ public:
 
     // Peer management (legacy CPeer - will be deprecated)
     std::shared_ptr<CPeer> AddPeer(const NetProtocol::CAddress& addr);
-    std::shared_ptr<CPeer> AddPeerWithId(int peer_id);  // BUG #124: Add peer with specific ID for inbound connections
+    std::shared_ptr<CPeer> AddPeerWithId(int peer_id);  // test-only creator; production creates via RegisterNode (PML F-2)
     void RemovePeer(int peer_id);
     std::shared_ptr<CPeer> GetPeer(int peer_id);
     std::vector<std::shared_ptr<CPeer>> GetAllPeers();
@@ -342,13 +325,19 @@ public:
 
     // Phase 1: CNode management (event-driven networking)
     // CNode objects are owned by CConnman. These methods manage references only.
-    CNode* AddNode(const NetProtocol::CAddress& addr, bool inbound = false);
     // Returns false if IP is banned (caller should NOT add to m_nodes in this case)
     bool RegisterNode(int node_id, CNode* node, const NetProtocol::CAddress& addr, bool inbound);
     void RemoveNode(int node_id);
-    CNode* GetNode(int node_id);
-    std::vector<CNode*> GetAllNodes();
-    std::vector<CNode*> GetConnectedNodes();
+    // Shutdown only: forget every node reference, so GetNode() returns an empty handle for
+    // every id afterwards. Takes cs_nodes only; leaves peers, the scorer, bans and anything
+    // saved to disk alone. Call it after the connection manager's threads are joined (so no
+    // RegisterNode can follow) and immediately before CConnman::StopNodes(), which frees
+    // the nodes. The owner of both objects makes the call, not StopNodes: CConnman holds
+    // this manager by a non-owning pointer. Call sites: NodeContext::Shutdown,
+    // dilithion-node.cpp and dilv-node.cpp.
+    void DetachAllNodes();
+    // Returns a pin (CNodeRef) taken under cs_nodes; empty when the node is gone.
+    CNodeRef GetNode(int node_id);
 
     // Connection management
     bool CanAcceptConnection() const;
@@ -454,12 +443,6 @@ public:
      */
     void PeriodicMaintenance();
 
-    // === Phase 3.2: Block tracking (Bitcoin Core CNode pattern) ===
-    // DEPRECATED: CBlockTracker is now the single source of truth for block tracking.
-    // This map is kept for backward compatibility with orphan block handling only.
-    // All new code should use CBlockTracker via g_node_context.block_tracker.
-    std::map<uint256, std::pair<int, std::list<QueuedBlock>::iterator>> mapBlocksInFlight;  // DEPRECATED
-
     // Block flight limits
     // IBD FIX #12: Increased from 64 to 128 for faster single-peer IBD
     // With only 1 active peer and 64 blocks in-flight, sync rate is ~6 blocks/10s
@@ -467,46 +450,10 @@ public:
     static constexpr int MAX_BLOCKS_IN_FLIGHT_PER_PEER = 128;
     static constexpr int MAX_BLOCKS_IN_FLIGHT_TOTAL = 256;
 
-    // Block tracking methods
-    bool MarkBlockAsInFlight(int peer_id, const uint256& hash, const CBlockIndex* pindex);
-    int MarkBlockAsReceived(const uint256& hash);
-    void MarkBlockAsReceived(int peer_id, const uint256& hash);  // BUG #148 FIX: Always decrement peer's nBlocksInFlight
-    int RemoveBlockFromFlight(const uint256& hash);
-    bool IsBlockInFlight(const uint256& hash) const;
-    int GetBlockPeer(const uint256& hash) const;
-    std::vector<std::pair<uint256, int>> GetBlocksInFlight() const;
+    // Block tracking methods (per-peer stats only; the in-flight set is CBlockTracker's)
     int GetBlocksInFlightForPeer(int peer_id) const;
-    std::vector<uint256> GetAndClearPeerBlocks(int peer_id);
-    std::vector<int> CheckForStallingPeers();
+    void MarkBlockAsReceived(int peer_id, const uint256& hash);
     void UpdatePeerStats(int peer_id, bool success, std::chrono::milliseconds responseTime);
-
-    /**
-     * @brief BUG #166 FIX: Completely clear a peer's in-flight state
-     *
-     * When a peer becomes unsuitable, we need to clear ALL tracking state:
-     * - vBlocksInFlight (prevents CheckForStallingPeers from incrementing stall count)
-     * - mapBlocksInFlight entries for this peer
-     * - nBlocksInFlight counter
-     * - Reset stall count to allow peer to become suitable again
-     *
-     * This is different from RemoveBlockFromFlight which only works if hash is found.
-     * This method clears by peer_id, handling any desync between tracking structures.
-     */
-    void ClearPeerInFlightState(int peer_id);
-
-    // SINGLE SOURCE OF TRUTH: New methods for centralized block tracking
-    /**
-     * @brief Get total blocks in-flight across all peers
-     * Used by CBlockDownloadWindow instead of maintaining duplicate tracking
-     */
-    int GetTotalBlocksInFlight() const { return static_cast<int>(mapBlocksInFlight.size()); }
-
-    /**
-     * @brief Get blocks that have timed out (in-flight longer than timeout)
-     * @param timeout_seconds Timeout threshold in seconds (default 120)
-     * @return Vector of (hash, peer_id) pairs for timed out blocks
-     */
-    std::vector<std::pair<uint256, int>> GetTimedOutBlocks(int timeout_seconds = 120) const;
 
     // Peer suitability for download
     std::vector<int> GetValidPeersForDownload() const;

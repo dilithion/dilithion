@@ -384,6 +384,16 @@ Response (txindex enabled, cold-start window — first row not yet written):
 }
 ```
 
+Every enabled index also reports these fields (the examples above elide
+them):
+
+| field | meaning |
+|---|---|
+| `corrupted` | the index can no longer vouch for its records; the RPC fast path skips it and the next start wipes and rebuilds it |
+| `wiped_this_start` / `wipe_reason` | THIS process wiped the index at startup, and why (reset on every start) |
+| `last_wipe_reason` / `last_wipe_time` | DURABLE record of the most recent wipe (unix seconds; `""` / `0` when none recorded). Written in the wipe's own leveldb batch, so a rebuild interrupted by a crash or restart still shows on the next start. Kept until a later wipe supersedes it; nothing clears it yet. |
+| `sync_stopped_reason` / `sync_stopped_time` | DURABLE record of a sync that stopped short of the tip WITHOUT declaring the index corrupt: a bail on inconsistent chain links, a block body the chain database could not return, a failed index write, or a sync thread that could not be (re)spawned (unix seconds; `""` / `0` when none). The index stays consistent up to `best_block_height` and `synced:false`; it does not retry on its own (each cause is deterministic until an operator fixes it) -- a restart resumes from the best block. Cleared when a later sync reaches the tip, and by a wipe. |
+
 `best_block_height = -1` is the sentinel value emitted between
 `-txindex=1 -reindex` startup and the moment SyncLoop writes its first
 record. Consumers should treat `-1` as "no progress yet" rather than a
@@ -426,7 +436,7 @@ operators without tailing logs. The handler is read-only and lock-free
   destruct, C7 wipe atomicity, stale-LOCK error path, stop-mid-walk
   promptness, concurrent reader/writer stress, and the SEC-MD-1/2/3
   invariant gates.
-* `src/test/tx_index_integration_tests.cpp` -- 7 integration cases
+* `src/test/tx_index_integration_tests.cpp` -- 14 integration cases
   exercising the full RPC layer end-to-end: byte-for-byte JSON parity
   between fast-path and tip-walk (TC1), paranoia mismatch fall-through
   (TC2), reorg-no-negative-confirmations (TC3, SEC-MD-1), reindex
