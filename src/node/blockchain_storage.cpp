@@ -151,10 +151,23 @@ bool CBlockchainDB::Open(const std::string& path, bool create_if_missing) {
     try {
         std::error_code ec;
         auto space = std::filesystem::space(validated_path, ec);
-        if (ec || space.available < (5ULL * 1024 * 1024 * 1024)) {  // 5 GB minimum (reduced from 10GB for testnet)
-            ErrorMessage error = CErrorFormatter::DatabaseError("check disk space", 
-                "Insufficient disk space: " + std::to_string(space.available / 1024 / 1024) + 
-                " MB available (need 5 GB)");
+        // Dilithion::kReopenFloorBytes, NOT a bare literal. The migration
+        // pre-flight refuses to wipe when free space is below this floor,
+        // precisely because THIS check would then fail and leave the node
+        // unbootable with its chain already deleted. Its comment claimed the
+        // two "cannot drift apart silently" while this side was still a
+        // literal — so they could, and raising one without the other would
+        // reinstate the wipe-then-brick the pre-flight exists to prevent.
+        if (ec || space.available < Dilithion::kReopenFloorBytes) {
+            // Floor rendered FROM the constant, not hardcoded. "need 5 GB"
+            // beside a `< kReopenFloorBytes` compare is the same drift the
+            // constant was extracted to remove: raise the constant and the
+            // message quietly lies about the requirement.
+            ErrorMessage error = CErrorFormatter::DatabaseError("check disk space",
+                "Insufficient disk space: " + std::to_string(space.available / 1024 / 1024) +
+                " MB available (need " +
+                std::to_string(Dilithion::kReopenFloorBytes / (1024ULL * 1024 * 1024)) +
+                " GB)");
             std::cerr << CErrorFormatter::FormatForUser(error) << std::endl;
             return false;
         }
@@ -336,7 +349,14 @@ bool CBlockchainDB::WriteBlock(const uint256& hash, const CBlock& block) {
      return status.ok();
  }
 
+std::atomic<uint64_t> CBlockchainDB::s_blockReads{0};
+
 bool CBlockchainDB::ReadBlock(const uint256& hash, CBlock& block) {
+    // NETH-1 R2k: entry-level ATTEMPT counter (every call, including a read of a missing key or a
+    // failure); "db_read_block" below ends only on a completed read.
+    BENCHMARK_START("db_read_block_attempt");
+    (void)BENCHMARK_END("db_read_block_attempt");
+    s_blockReads.fetch_add(1, std::memory_order_relaxed);
     BENCHMARK_START("db_read_block");
     if (!IsOpen()) {
         BENCHMARK_END("db_read_block");
@@ -391,10 +411,20 @@ bool CBlockchainDB::ReadBlock(const uint256& hash, CBlock& block) {
     std::memcpy(&data_length, ptr + offset, sizeof(data_length));
     offset += sizeof(data_length);
 
-    // DB-012 FIX: Validate data_length is reasonable (max 4 MB block size)
+    // DB-012 FIX: Validate data_length is reasonable.
     // BUG-003 M-1: use the unified Consensus::MAX_BLOCK_SIZE constant rather than
     // a local literal so the read-path cap tracks the single source of truth.
-    if (data_length > Consensus::MAX_BLOCK_SIZE) {
+    // BLOCK-STORAGE-READ-CAP: the data section is the header (80 bytes, or 144
+    // with the VDF extension: CBlockHeader::GetHeaderSize) + a 4-byte vtx
+    // length + vtx, and WriteBlock caps vtx, not the section, at
+    // MAX_BLOCK_SIZE. Capping the section at MAX_BLOCK_SIZE refused every
+    // block whose vtx was in the top 84 (legacy) or 148 (VDF) bytes of the
+    // consensus range: written, never readable. This coarse bound allows the
+    // largest header; the exact cap, the writer's, is applied to vtx once the
+    // header is parsed (below).
+    static constexpr uint64_t kMaxBlockDataSection =
+        static_cast<uint64_t>(Consensus::MAX_BLOCK_SIZE) + 144 + sizeof(uint32_t);
+    if (data_length > kMaxBlockDataSection) {
         ErrorMessage error = CErrorFormatter::DatabaseError("read block", 
             "Data length exceeds maximum (4 MB)");
         std::cerr << CErrorFormatter::FormatForUser(error) << std::endl;
@@ -521,8 +551,23 @@ bool CBlockchainDB::ReadBlock(const uint256& hash, CBlock& block) {
         }
     }
 
+    // CON-19: `block` is a caller-supplied out-parameter that may be reused;
+    // every header field above was just rewritten, so any memo it carried
+    // belongs to a different block.
+    block.InvalidateCache();
+
     // Deserialize transaction data
     uint32_t vtx_size = read_uint32();
+    // BLOCK-STORAGE-READ-CAP: the writer's cap, exactly (WriteBlock refuses
+    // vtx.size() > Consensus::MAX_BLOCK_SIZE), so every value WriteBlock
+    // stores reads back and nothing larger does.
+    if (vtx_size > Consensus::MAX_BLOCK_SIZE) {
+        ErrorMessage error = CErrorFormatter::DatabaseError("read block",
+            "Transaction data exceeds maximum (4 MB)");
+        std::cerr << CErrorFormatter::FormatForUser(error) << std::endl;
+        (void)BENCHMARK_END("db_read_block");
+        return false;
+    }
     if (data_offset + vtx_size > data.size()) {
         ErrorMessage error = CErrorFormatter::DatabaseError("read block", 
             "vtx size exceeds data");
@@ -541,16 +586,10 @@ bool CBlockchainDB::ReadBlock(const uint256& hash, CBlock& block) {
      return true;
  }
 
-bool CBlockchainDB::WriteBlockIndex(const uint256& hash, const CBlockIndex& index) {
-    if (!IsOpen()) return false;
-
-    std::lock_guard<std::mutex> lock(cs_db);
-
-    std::string key = "i" + hash.GetHex();
-
+void CBlockchainDB::SerializeBlockIndexValue(const CBlockIndex& index, std::string& value) {
     // Serialize index - binary format with versioning and integrity checks
     // Format: [VERSION][DATA_LENGTH][DATA][CHECKSUM]
-    std::string value;
+    value.clear();
     value.reserve(256);  // Reserve space for efficiency
 
     // Version 1 format marker (for future compatibility)
@@ -613,6 +652,17 @@ bool CBlockchainDB::WriteBlockIndex(const uint256& hash, const CBlockIndex& inde
     uint32_t checksum;
     memcpy(&checksum, checksum_hash, sizeof(checksum));  // Use first 4 bytes of SHA3-256
     value.append(reinterpret_cast<const char*>(&checksum), sizeof(checksum));
+}
+
+bool CBlockchainDB::WriteBlockIndex(const uint256& hash, const CBlockIndex& index) {
+    if (!IsOpen()) return false;
+
+    std::lock_guard<std::mutex> lock(cs_db);
+
+    std::string key = "i" + hash.GetHex();
+
+    std::string value;
+    SerializeBlockIndexValue(index, value);
 
     // CRITICAL: Use sync=true to ensure block index is flushed to disk
     // Without this, Ctrl+C can lose the index even though blocks are saved
@@ -636,6 +686,53 @@ bool CBlockchainDB::WriteBlockIndex(const uint256& hash, const CBlockIndex& inde
         }
     }
     
+    return status.ok();
+}
+
+// One atomic, synced leveldb WriteBatch of several block-index records.
+// Key and value bytes are IDENTICAL to WriteBlockIndex (shared
+// SerializeBlockIndexValue), so ReadBlockIndex reads both. All-or-nothing: a
+// failed batch never persists a PARTIAL set of records. An empty vector is a
+// no-op success. Caveat: leveldb can return non-OK after the log append, so a
+// non-OK batch may still be recovered WHOLE at restart. The
+// caller (MarkBlockAsValid) keeps memory no laxer than disk in either case.
+bool CBlockchainDB::WriteBlockIndexBatch(const std::vector<std::pair<uint256, const CBlockIndex*>>& records) {
+    if (!IsOpen()) return false;
+    if (records.empty()) return true;
+
+    std::lock_guard<std::mutex> lock(cs_db);
+
+    leveldb::WriteBatch batch;
+    std::string value;
+    for (const auto& rec : records) {
+        if (rec.second == nullptr) {
+            LogPrintf(ALL, ERROR, "WriteBlockIndexBatch failed: null CBlockIndex for record %s", rec.first.GetHex().c_str());
+            std::cerr << "[ERROR] WriteBlockIndexBatch failed: null record" << std::endl;
+            return false;
+        }
+        SerializeBlockIndexValue(*rec.second, value);
+        batch.Put("i" + rec.first.GetHex(), value);
+    }
+
+    leveldb::WriteOptions options;
+    options.sync = true;
+
+    leveldb::Status status = db->Write(options, &batch);
+
+    if (!status.ok()) {
+        DBErrorType error_type = ClassifyDBError(status);
+        std::string error_msg = GetDBErrorMessage(status, error_type);
+
+        LogPrintf(ALL, ERROR, "WriteBlockIndexBatch failed: %s", error_msg.c_str());
+        std::cerr << "[ERROR] WriteBlockIndexBatch failed" << std::endl;
+        if (g_verbose.load(std::memory_order_relaxed))
+            std::cout << "[DB-DEBUG] " << error_msg << std::endl;
+
+        if (options.sync && error_type == DBErrorType::IO_ERROR) {
+            LogPrintf(ALL, ERROR, "Fsync verification failed - index batch may not be persisted");
+        }
+    }
+
     return status.ok();
 }
 
@@ -793,6 +890,10 @@ bool CBlockchainDB::ReadBlockIndex(const uint256& hash, CBlockIndex& index) {
         index.header.vdfProofHash.SetHex(vdfProofHex);
         data_offset += 64;
     }
+
+    // CON-19: `index` is a caller-supplied out-parameter that may be reused;
+    // its header fields were just rewritten, so drop any memo it carried.
+    index.header.InvalidateCache();
 
     return true;
 }
@@ -981,8 +1082,9 @@ bool CBlockchainDB::GetAllBlockHashes(std::vector<uint256>& block_hashes) const 
 
     std::lock_guard<std::mutex> lock(cs_db);
 
-    // Iterate over all keys starting with "b" (block prefix)
-    leveldb::Iterator* it = db->NewIterator(leveldb::ReadOptions());
+    // Iterate over all keys starting with "b" (block prefix). Owned, so the
+    // iterator is released if the loop throws (push_back / ToString can).
+    std::unique_ptr<leveldb::Iterator> it(db->NewIterator(leveldb::ReadOptions()));
     for (it->Seek("b"); it->Valid() && it->key().ToString()[0] == 'b'; it->Next()) {
         std::string key = it->key().ToString();
         // Block keys are exactly 65 chars: "b" + 64-char hex hash
@@ -1005,9 +1107,7 @@ bool CBlockchainDB::GetAllBlockHashes(std::vector<uint256>& block_hashes) const 
         }
     }
 
-    bool success = it->status().ok();
-    delete it;
-    return success;
+    return it->status().ok();
 }
 
 bool CBlockchainDB::RebuildBlockIndex() {

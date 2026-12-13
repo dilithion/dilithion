@@ -547,7 +547,7 @@ int main()
 
     // ---- F4: THE FREE-TIME LEAF CHECK MUST BE ABLE TO FAIL ------------------
     //
-    // Panel (gpt6, grok) MEDIUM: the free-time in-degree assertion was a
+    // Review (MEDIUM): the free-time in-degree assertion was a
     // TAUTOLOGY. LeafIndexOnErase erased the victim's row at UNLINK, so at free
     // time `it == end()` always held and the check could not fail for any input.
     // The row is now kept until the free. This arm pins the property the fix
@@ -571,7 +571,7 @@ int main()
 
     // ---- F7: THE OFFLINE SCOPE IS AN HONOUR SYSTEM, SO SAY SO AND CHECK IT ---
     //
-    // ⚠️ EXTERNAL PANEL, ROUND 2 (gpt6 HIGH, grok MEDIUM). Nothing in the type
+    // ⚠️ REVIEW, ROUND 2. Nothing in the type
     // system stops a thread from quiescing while holding a resolved pointer, or
     // from retaining one PAST the scope's exit — and a pointer retained past the
     // exit is freed under, because the exit re-enters at the CURRENT epoch and the
@@ -654,7 +654,7 @@ int main()
 
     // ---- F10: THE TEST-ONLY IMMEDIATE FREE MUST NOT LEAVE A DANGLING ROW -----
     //
-    // Panel round 2 (gpt6 MEDIUM). LeafIndexOnErase keeps the victim's in-degree
+    // Review round 2. LeafIndexOnErase keeps the victim's in-degree
     // row so the drain's free-time assertion is real; the immediate-free branch
     // frees WITHOUT going through the drain, so it left a row keyed to a destroyed
     // node — a dangling key in the side index, including for the brute-force
@@ -702,7 +702,7 @@ int main()
 
     // ---- F13: THE OFFLINE SCOPE IS NOT REENTRANT, AND NESTING IS REFUSED -----
     //
-    // grok, round 3: t_epoch_offline is a bool, so an inner scope's destructor
+    // Review, round 3: t_epoch_offline is a bool, so an inner scope's destructor
     // re-enters the thread while the outer scope still believes it is parked —
     // and HandleClient's scope can lexically enclose socket_write's. A counter
     // would make nesting "work" and hide the design error. The only legal nest is
@@ -863,7 +863,7 @@ int main()
 
     // ---- F26: RETIRING IS A CLAIM, SO IT CHECKS THE HOLD COUNT TOO -----------
     //
-    // Round-5 panel. ~EpochSlotRetirer publishes "this thread holds nothing, ever
+    // Round-5 review. ~EpochSlotRetirer publishes "this thread holds nothing, ever
     // again" — the strongest of the three claims — and was the only boundary that
     // asserted nothing. A thread_local holder CONSTRUCTED BEFORE the retirer is
     // DESTROYED AFTER it, so a declared hold can still be live at that point. Under
@@ -1015,7 +1015,7 @@ int main()
 
     // ---- F33: THE RE-RECORD MUST *COUNT*, AND A CLAMP WAS HIDING IT ---------
     //
-    // ⚠️ ROUND-6 PANEL (kimi). The re-record branch in NoteIndexPointerResolved --
+    // ⚠️ ROUND-6 REVIEW. The re-record branch in NoteIndexPointerResolved --
     // the one that restores an accusation when a thread resolves after promising
     // it holds nothing -- sets `recorded` and pushes the id. Until the previous
     // commit it did NOT increment `live`, while BOTH withdrawal paths decrement

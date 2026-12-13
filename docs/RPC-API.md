@@ -144,9 +144,24 @@ Get blockchain information.
   "chain": "main",
   "blocks": 12345,
   "bestblockhash": "abc123...",
-  "chainwork": "0000..."
+  "chainwork": "0000...",
+  "activation_halted": false,
+  "activation_halt_reason": ""
 }
 ```
+
+- `activation_halted` — `true` once the node has **fail-stopped**: a local
+  fault (disk, I/O, local database — never a verdict on any block) made it
+  refuse to advance the chain. Nothing has been deleted. Cleared only by a
+  restart.
+- `activation_halt_reason` — why, e.g. `"repeated UTXO-layer failures at
+  height 12345"`; the same cause the `[CRITICAL] ACTIVATION HALTED` log line
+  carries. Empty when not halted. The `at height N` suffix is omitted when
+  the halting code path had no height to report. If the node's best block
+  has itself become unreadable, `getblockchaininfo` returns an error instead
+  of an object; that error text then carries `activation_halted=true: <reason>`
+  when the node is halted. If you see this, please report the reason text: it
+  is what lets us find the fault.
 
 ---
 

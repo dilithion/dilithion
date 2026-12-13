@@ -8,7 +8,7 @@
 // WHY BOTH HALVES. PR #129 round 4 replaced an evictor that rebuilt an
 // index-sized in-degree map per call, and rescanned the whole map per victim,
 // with a side index maintained incrementally at two sites. That is 2.31x -> O(log n)
-// on the attacker-reachable path (CON-27), and it buys the speed with TWO claims
+// on the peer-reachable path (CON-27), and it buys the speed with TWO claims
 // that are not obvious and are not checked by any behavioural test:
 //
 //   CLAIM 1 (maintenance completeness): m_inDegree and m_evictableLeaves,
@@ -367,7 +367,7 @@ int main()
             parentless_nonzero_height == 0);
     }
 
-    // ---- IsLeafPinnedDirect, PER CLAUSE (round-5 seats, item 4) --------------
+    // ---- IsLeafPinnedDirect, PER CLAUSE (round 5, item 4) --------------
     //
     // The randomized arm above brute-walks clause (a) only and never CALLS
     // IsLeafPinnedDirect, so mutants in clauses (b), (c) and (d) survived it.
@@ -410,7 +410,7 @@ int main()
         chk("clause (c): once fully validated it is NOT pinned by (c)",
             !cs.IsLeafPinnedDirect(l2, no_pending));
 
-        // (b) candidate-set membership — kimi round-6 LOW: this clause had no
+        // (b) candidate-set membership — round-6 review: this clause had no
         // arm, so the mutant deleting it survived. Reference answer built
         // independently: a leaf is pinned by (b) iff it is IN the candidate set.
         CBlockIndex* l3 = cs.GetBlockIndex(leaves[3]);   // (b) only

@@ -6,7 +6,7 @@
 // Bitcoin Core's addrman.cpp uses HashWriter (double-SHA256) plus GetCheapHash
 // to compute a uint64_t bucket-selection hash from (nKey || group || extra).
 // Dilithion brand is post-quantum; we use SHA-3 throughout (decision recorded
-// in port_phase_1_implementation_plan.md §3.2).
+// in the port's Phase 1 implementation plan, §3.2).
 //
 // Used at four call sites in addrman_v2.cpp:
 //   1. AddrInfo::GetTriedBucket  — hash(nKey || group || hash1)

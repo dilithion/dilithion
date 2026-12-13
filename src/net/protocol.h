@@ -5,6 +5,7 @@
 #define DILITHION_NET_PROTOCOL_H
 
 #include <primitives/block.h>
+#include <consensus/params.h>  // Consensus::MAX_BLOCK_SIZE (P2P-5 global message cap)
 #include <cstdint>
 #include <cstdio>
 #include <string>
@@ -36,7 +37,101 @@ static const uint16_t DILV_PORT    = 9444;
 
 /** Message size limits */
 static const unsigned int MAX_MESSAGE_SIZE = 32 * 1024 * 1024;  // 32 MB
+
+/**
+ * NETH-1 (P2P-5) honest-envelope constants. Every size cap below is derived
+ * from what the PRODUCTION serializers (net.cpp Create*Message) can emit, with
+ * the widest legal encoding for every CompactSize, so a cap is never narrower
+ * than the largest message an honest peer sends (a narrower cap disconnects the
+ * honest peer and scores it Misbehaving(20): a network-split bug).
+ */
+/** Widest CompactSize encoding (0xff marker + uint64). */
+static const unsigned int MAX_COMPACTSIZE_BYTES = 9;
+/** Block header on the wire: 80-byte core + 64-byte VDF extension (CreateBlockMessage). */
+static const unsigned int BLOCK_HEADER_WIRE_MAX = 144;
+/**
+ * cmpctblock framing beyond the header, for the WORST message the production
+ * serializer (CreateCmpctBlockMessage, net.cpp) can emit within the parser's own
+ * bounds (ProcessCmpctBlockMessage, net.cpp: prefilled count <= 10000, shortid
+ * count <= 100000). Wire order: header, nonce (8), CompactSize(prefilled count),
+ * per prefilled { CompactSize(uint16 index), tx }, CompactSize(shortid count),
+ * 6 bytes per shortid.
+ *  - nonce 8
+ *  - prefilled count <= 10000: CompactSize 3 bytes
+ *  - each prefilled index is a uint16_t: CompactSize <= 3 bytes, so the indexes
+ *    add at most 10000 * 3 beyond the tx bytes (which sit inside the vtx budget)
+ *  - shortid count <= 100000: CompactSize 5 bytes
+ *  - the shortids themselves (6 bytes each) displace txs of at least 60 bytes
+ *    (a tx has >= 1 input and >= 1 output: tx_validation.cpp:210,225), so they
+ *    never add bytes beyond the vtx budget.
+ * The production constructor prefills only the coinbase (blockencodings.cpp:227),
+ * which is far inside this bound; the bound also covers an all-prefilled message.
+ * It exceeds every other block-carrying message (block: header + 1 CompactSize
+ * of 5; blocktxn: hash 32 + CompactSize 5).
+ */
+static const unsigned int CMPCTBLOCK_MAX_PREFILLED = 10000;
+static const unsigned int CMPCTBLOCK_FRAMING_MAX =
+    8 + 3 + CMPCTBLOCK_MAX_PREFILLED * 3 + 5;
+
+/**
+ * NETH-1 (P2P-5): the global cap on any inbound protocol message payload,
+ * enforced at header parse, BEFORE the payload is accumulated. Buffering
+ * invariant (stated precisely): at the first examination of a newly arrived
+ * header, at most 24 + one recv chunk is buffered. The chunk is <= 4096 bytes
+ * (CConnman::ReceiveMsgBytes does one recv() into a 4096-byte buffer, appends
+ * it, then calls ExtractMessages once; connman.cpp, pinned by the source test
+ * p2p_size_cap_tests/r2c_receive_loop_appends_one_chunk_per_extract). The rest
+ * of an oversized message is never accumulated because the peer is
+ * disconnected and the buffer cleared. Port of
+ * Bitcoin Core net.h:63 MAX_PROTOCOL_MESSAGE_LENGTH, but derived from
+ * consensus instead of Core's literal 4,000,000: the block payload is the vtx
+ * byte blob (bounded to <= MAX_BLOCK_SIZE by the P2P parser, net.cpp
+ * MAX_BLOCK_VTX_BYTES) plus the largest framing of any block-carrying message.
+ * A max "block" is 144 + 5 + 4,194,304 = 4,194,453; the cap is
+ * MAX_BLOCK_SIZE + 144 + CMPCTBLOCK_FRAMING_MAX (the widest framing; the cap
+ * may be wider than the largest message, never narrower).
+ */
+static const unsigned int MAX_PROTOCOL_MESSAGE_LENGTH =
+    static_cast<unsigned int>(Consensus::MAX_BLOCK_SIZE) + BLOCK_HEADER_WIRE_MAX + CMPCTBLOCK_FRAMING_MAX;
+static_assert(MAX_PROTOCOL_MESSAGE_LENGTH <= MAX_MESSAGE_SIZE,
+              "the protocol message cap must not exceed the hard MAX_MESSAGE_SIZE ceiling");
+static_assert(MAX_PROTOCOL_MESSAGE_LENGTH >=
+                  static_cast<unsigned int>(Consensus::MAX_BLOCK_SIZE) + BLOCK_HEADER_WIRE_MAX + MAX_COMPACTSIZE_BYTES,
+              "the cap must admit a max-size block with the widest vtx-length CompactSize");
+
+/**
+ * NETH-1: per-command payload-size table (defined in net.cpp, consulted at
+ * header parse in CConnman::ExtractMessages and again by ProcessMessage).
+ * Returns true if `command` is unknown (unknown commands are governed by
+ * MAX_PROTOCOL_MESSAGE_LENGTH alone, then ignored after buffering, as in Core)
+ * or `payload_size` lies within the command's [min, max] row.
+ */
+bool IsPayloadSizeAllowedForCommand(const std::string& command, uint32_t payload_size);
+/// The `min_size` of the same per-command row IsPayloadSizeAllowedForCommand consults (false: no row). The frame hook in
+/// CConnman::ExtractMessages reads the block / blocktxn minimum from here so the two cannot drift.
+bool MinPayloadSizeForCommand(const std::string& command, uint32_t& min_size);
 static const unsigned int MAX_HEADERS_SIZE = 2000;
+// BIP 152 index domain (NETH-1 R2b). getblocktxn indexes and cmpctblock
+// shorttxids + prefilledtxn are uint16 positions: 0..0xFFFF, 65536 distinct.
+// Core's cmpctblock limit is 65,535 txs (blockencodings.h:121-128 throws above it);
+// Dilithion accepts 65,536 because every position 0..65535 is a legal uint16 index.
+// For getblocktxn the 65,536 count matches Core's differential decoder exactly.
+// One constant for the sender, both parsers and the getblocktxn size row.
+static const unsigned int BIP152_INDEX_DOMAIN = 65536;
+static const unsigned int GETBLOCKTXN_MAX_INDEXES = BIP152_INDEX_DOMAIN;
+// getblocktxn serving depth (NETH-1 R2e). Core net_processing.cpp:121 MAX_BLOCKTXN_DEPTH = 10:
+// a requested block at most this many blocks below the tip is answered with a blocktxn;
+// anything deeper is answered with the full block through the getdata path.
+static const int MAX_BLOCKTXN_DEPTH = 10;
+// getheaders/getblocks locator bound (NETH-1 R2e). ONE constant for the parser bound,
+// the getheaders/getblocks size row and the locator builder, so they cannot drift.
+// The exponential builder (CHeadersManager::GetLocatorImpl) stops at
+// MAX_LOCATOR_HASHES - 1 entries, leaving the one slot RequestHeaders uses when it
+// prepends hashStart, so the largest honest locator is exactly MAX_LOCATOR_HASHES.
+// Core's MAX_LOCATOR_SZ is 101; 33 is well inside it and no honest sender approaches it.
+static const unsigned int MAX_LOCATOR_HASHES = 33;
+static const unsigned int LOCATOR_BUILDER_MAX_HASHES = MAX_LOCATOR_HASHES - 1;
+
 static const unsigned int MAX_INV_SIZE = 50000;
 
 /** Network services */
@@ -339,6 +434,21 @@ inline const char* GetMessageCommand(MessageType type) {
 
 /** Get current network magic (mainnet by default) */
 extern uint32_t g_network_magic;
+
+/**
+ * NETH-1: the production "version" payload serializer (CNetMessageProcessor::
+ * SerializeVersionMessage forwards here). Exposed so the honest-envelope tests
+ * can build the largest legal version message with the PRODUCTION serializer.
+ */
+std::vector<uint8_t> SerializeVersionPayload(const CVersionMessage& msg);
+
+/** reject payload (BIP 61): var_str(command) || uint8(code) || var_str(reason).
+ *  The serializer used by SendRejectMessage; command is written at most
+ *  REJECT_COMMAND_MAX bytes and reason at most REJECT_REASON_MAX bytes. */
+static const size_t REJECT_COMMAND_MAX = 12;
+static const size_t REJECT_REASON_MAX = 200;
+std::vector<uint8_t> SerializeRejectPayload(const std::string& command, uint8_t code,
+                                            const std::string& reason);
 
 } // namespace NetProtocol
 

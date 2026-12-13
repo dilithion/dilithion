@@ -33,6 +33,7 @@
 #include <cstring>
 #include <fstream>
 #include <iostream>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -56,10 +57,11 @@ static SeedIdentityResult ResolveSeedIdentity(
     const std::vector<std::vector<uint8_t>>& seedPubkeys,
     const std::string& externalIp,
     const std::vector<uint8_t>& loadedPubkey,
-    bool asnLoaded) {
+    bool asnLoaded,
+    Attestation::SeedIntent intent = Attestation::SeedIntent::UNDECLARED) {
     return Attestation::ResolveSeedIdentity(
         seedIPs, seedPubkeys, externalIp, loadedPubkey, asnLoaded,
-        /*datacenterBanChain=*/false, /*datacenterListLoaded=*/true);
+        /*datacenterBanChain=*/false, /*datacenterListLoaded=*/true, intent);
 }
 
 // Dilithium3 verify (same extern the production .cpp uses) — lets us prove the
@@ -264,8 +266,19 @@ static void TestAutoMintGate() {
     SetPass(nullptr);
 
     CSeedAttestationKey k1;
-    CHECK(!k1.LoadOrGenerate(dir, /*allowGenerate=*/false),
-          "LoadOrGenerate(false) on missing key FAILS LOUD");
+    std::ostringstream capErr;
+    std::streambuf* oldErr = std::cerr.rdbuf(capErr.rdbuf());
+    const bool absentOk = k1.LoadOrGenerate(dir, /*allowGenerate=*/false);
+    std::cerr.rdbuf(oldErr);
+    CHECK(!absentOk, "LoadOrGenerate(false) on missing key returns false");
+    // RPCH L288 / AC-14: the absent-key path is INFO (the node boots as a relay),
+    // never FATAL.
+    CHECK(capErr.str().find("FATAL") == std::string::npos,
+          "absent-key path does not print FATAL");
+    // The loader is silent here: the caller prints the single INFO line (or the FATAL
+    // when --attestation-seed=1 was given), so a declared seed never sees "relay only".
+    CHECK(capErr.str().find("INFO") == std::string::npos,
+          "absent-key path: the loader prints no INFO (the caller prints the one line)");
     CHECK(!k1.IsValid(), "no key minted when flag absent");
 
     std::ifstream chk(KeyPath(dir), std::ios::binary);
@@ -755,7 +768,7 @@ static void TestPosixPerms() {
     CHECK((st2.st_mode & 0777) == (S_IRUSR | S_IWUSR), "v1 perms == 0600");
 }
 
-// LP-13 (symlink-hardening, nemotron extreview finding): the temp key file is
+// LP-13 (symlink-hardening): the temp key file is
 // opened O_NOFOLLOW, so a pre-planted "<key>.tmp" symlink cannot redirect the
 // consensus key write. Save must FAIL (fail-closed), leave the canonical key
 // byte-intact, and NOT write the key through the symlink to its target.
@@ -774,7 +787,7 @@ static void TestTempSymlinkRejected() {
     std::vector<uint8_t> origBytes = ReadFileBytes(KeyPath(dir));
     CHECK(!origBytes.empty(), "original key file non-empty");
 
-    // 2) Plant "<key>.tmp" as a symlink to a victim file the attacker wants written.
+    // 2) Plant "<key>.tmp" as a symlink to a victim file that must not be written.
     std::string tmpPath = KeyPath(dir) + ".tmp";
     std::string victimPath = dir + "/victim.bin";
     WriteFileBytes(victimPath, std::vector<uint8_t>{0xCC, 0xCC, 0xCC});
@@ -862,7 +875,12 @@ static void TestKeyIdentityComparison() {
     // Accept leg: the same key (and a save/load round-trip of it) matches the
     // consensus pubkey it would be registered under.
     CHECK(kReal.GetPubKey() == realPub, "same key: GetPubKey() == consensus pubkey (ACCEPT)");
-    CHECK(kReal.Save(dir), "save the correct key");
+    // Seed-key encryption is mandatory: with no passphrase, a plain Save() must be
+    // REFUSED. This pins the guard. The round-trip below then opts in to the v1
+    // plaintext path explicitly, which is all a pubkey-equality test needs.
+    CHECK(!kReal.Save(MakeTempDir()),
+          "no passphrase + no allowPlaintext: Save() is refused (encryption mandatory)");
+    CHECK(kReal.Save(dir, /*allowPlaintext=*/true), "save the correct key (explicit plaintext opt-in)");
     CSeedAttestationKey kReloaded;
     CHECK(kReloaded.Load(dir), "reload the correct key");
     CHECK(kReloaded.GetPubKey() == realPub,
@@ -922,17 +940,23 @@ static void TestSeedIdentityResolutionGlue() {
     // HIGH-1: must NOT abort even though a usable key is present.
     {
         SeedIdentityResult r = ResolveSeedIdentity(
-            seedIPs, seedPubkeys, "203.0.113.7", keys[0].GetPubKey(), /*asnLoaded=*/true);
+            seedIPs, seedPubkeys, "203.0.113.7", keys[0].GetPubKey(), /*asnLoaded=*/true,
+            Attestation::SeedIntent::DECLARED_NOT_SEED);
         CHECK(r.decision == SeedIdentityDecision::SKIP_NOT_A_SEED,
-              "non-seed externalip + key present -> SKIP_NOT_A_SEED (NOT abort, HIGH-1)");
+              "declared non-seed externalip + key present -> SKIP_NOT_A_SEED (NOT abort, HIGH-1)");
+        SeedIdentityResult u = ResolveSeedIdentity(
+            seedIPs, seedPubkeys, "203.0.113.7", keys[0].GetPubKey(), /*asnLoaded=*/true);
+        CHECK(u.decision == SeedIdentityDecision::FATAL_DECLARED_UNRESOLVED,
+              "RPCH L288: undeclared + key present + unresolved externalip -> FATAL_DECLARED_UNRESOLVED");
         CHECK(r.seedId == -1, "SKIP leaves seed_id unresolved");
     }
     // Empty externalip is also "not a seed" -> SKIP, not FATAL.
     {
         SeedIdentityResult r = ResolveSeedIdentity(
-            seedIPs, seedPubkeys, "", keys[0].GetPubKey(), /*asnLoaded=*/true);
+            seedIPs, seedPubkeys, "", keys[0].GetPubKey(), /*asnLoaded=*/true,
+            Attestation::SeedIntent::DECLARED_NOT_SEED);
         CHECK(r.decision == SeedIdentityDecision::SKIP_NOT_A_SEED,
-              "empty externalip on mainnet -> SKIP_NOT_A_SEED (HIGH-1)");
+              "empty externalip on mainnet + declared non-seed -> SKIP_NOT_A_SEED (HIGH-1)");
     }
 
     // --- HIGH-2: :port suffix and whitespace must still resolve. -------------
@@ -1043,7 +1067,8 @@ static void TestSeedIdentityResolutionGlue() {
         // ASN state must NOT turn a non-seed into a degraded seed: a non-matching
         // externalip is SKIP_NOT_A_SEED whether or not the ASN DB loaded.
         SeedIdentityResult r = ResolveSeedIdentity(
-            seedIPs, seedPubkeys, "203.0.113.7", keys[0].GetPubKey(), /*asnLoaded=*/false);
+            seedIPs, seedPubkeys, "203.0.113.7", keys[0].GetPubKey(), /*asnLoaded=*/false,
+            Attestation::SeedIntent::DECLARED_NOT_SEED);
         CHECK(r.decision == SeedIdentityDecision::SKIP_NOT_A_SEED,
               "non-seed externalip stays SKIP_NOT_A_SEED even with ASN DB down (no false degrade)");
     }
@@ -1127,7 +1152,7 @@ static void TestSeedIdentityResolutionGlue() {
         SeedIdentityResult r = Attestation::ResolveSeedIdentity(
             seedIPs, seedPubkeys, "203.0.113.7", keys[0].GetPubKey(),
             /*asnLoaded=*/true, /*datacenterBanChain=*/true,
-            /*datacenterListLoaded=*/false);
+            /*datacenterListLoaded=*/false, Attestation::SeedIntent::DECLARED_NOT_SEED);
         CHECK(r.decision == SeedIdentityDecision::SKIP_NOT_A_SEED,
               "non-seed stays SKIP_NOT_A_SEED even on ban chain + empty datacenter list");
     }
@@ -1259,7 +1284,7 @@ int main() {
     TestLoadRepairsPerms();                  // M-3
     TestFailClosedPerms();                   // M-4 (best-effort/informational)
     TestPosixPerms();
-    TestTempSymlinkRejected();               // O_NOFOLLOW symlink-hardening (nemotron extreview)
+    TestTempSymlinkRejected();               // O_NOFOLLOW symlink-hardening
 #endif
 
     std::cout << "=========================================" << std::endl;

@@ -6,19 +6,38 @@
 # Configuration
 # ============================================================================
 
-# Version detection from git tags
-# Tries to get version from git tag, falls back to "dev" if not available
+# Version stamp. Reaches the P2P user_agent and getnetworkinfo.{version,subversion}
+# via src/core/version.cpp; the deploy SOP's version check reads it back.
 # Add Windows Git to PATH for MSYS2 environments that may not have git
 export PATH := $(PATH):/c/Program Files/Git/cmd
-GIT_VERSION := $(shell git describe --tags --abbrev=0 2>/dev/null || echo "dev")
 GIT_COMMIT := $(shell git rev-parse --short HEAD 2>/dev/null || echo "unknown")
+# Plain `git describe` (NO --abbrev=0): only a build of the tagged commit itself
+# stamps "v4.6.0"; any other commit stamps "v4.5.2-555-g143558a2", and an
+# uncommitted tree appends "-dirty", so a binary can never self-report a release
+# it was not built from. --abbrev=0 stripped that suffix: v4.0.17 shipped
+# labelled v4.0.16 on 3/4 seeds (tag not fetched), and every commit past a tag
+# stamped the old tag as if it were a release build. --match 'v[0-9]*' ignores
+# the orphan "untagged-*" refs GitHub created (the nearest tags on origin/main).
+# Fallbacks: dev-<sha> when no v* tag is reachable (shallow clone); "dev" if git
+# is unavailable.
+GIT_VERSION := $(strip $(shell git describe --tags --match 'v[0-9]*' --dirty 2>/dev/null))
+ifeq ($(GIT_VERSION),)
+  ifeq ($(GIT_COMMIT),unknown)
+    GIT_VERSION := dev
+  else
+    GIT_VERSION := dev-$(GIT_COMMIT)
+  endif
+endif
 BUILD_DATE := $(shell date +%Y-%m-%d 2>/dev/null || echo "unknown")
 
 # Detect operating system
 UNAME_S := $(shell uname -s 2>/dev/null || echo Windows)
 
 # Compiler and flags
-CXX := g++
+# `?=` so CI can select clang for the sanitizer legs: `:=` silently overrode the job's CXX=clang++ and
+# every ASan/UBSan/TSan run to date was gcc-built; gcc's TSan cannot see `member = f()` writes
+# (bisected 2026-09-03, audit CI-11).
+CXX ?= g++
 # Use ?= to allow environment variables (e.g., --coverage) to completely override defaults
 # If not set by environment, use optimized defaults
 # Note: -pipe avoids temp file issues on Windows
@@ -92,16 +111,22 @@ INCLUDES := -I src \
 # Then append our library paths
 LDFLAGS ?=
 
+# Windows builds of the submodules go OUT of the submodule tree. A build directory inside depends/<sub> that the
+# submodule's own .gitignore does not list (`build-windows`; the ignored name is `build`) shows up as an untracked
+# file in that submodule, which makes `git describe --dirty` stamp the release "-dirty" (v4.6.0 Windows builds, 11 Dec 2026).
+# Out-of-tree, the build never writes into a submodule. `deps-build/` is ignored by this repo's .gitignore.
+WIN_DEPS_BUILD_ROOT := deps-build/windows
+
 # Platform-specific RandomX build directory
 ifeq ($(UNAME_S),Windows)
-    RANDOMX_BUILD_DIR := depends/randomx/build-windows
-    LIBZMQ_BUILD_DIR := depends/libzmq/build-windows/lib
+    RANDOMX_BUILD_DIR := $(WIN_DEPS_BUILD_ROOT)/randomx
+    LIBZMQ_BUILD_DIR := $(WIN_DEPS_BUILD_ROOT)/libzmq/lib
 else ifneq (,$(findstring MINGW,$(UNAME_S)))
-    RANDOMX_BUILD_DIR := depends/randomx/build-windows
-    LIBZMQ_BUILD_DIR := depends/libzmq/build-windows/lib
+    RANDOMX_BUILD_DIR := $(WIN_DEPS_BUILD_ROOT)/randomx
+    LIBZMQ_BUILD_DIR := $(WIN_DEPS_BUILD_ROOT)/libzmq/lib
 else ifneq (,$(findstring MSYS,$(UNAME_S)))
-    RANDOMX_BUILD_DIR := depends/randomx/build-windows
-    LIBZMQ_BUILD_DIR := depends/libzmq/build-windows/lib
+    RANDOMX_BUILD_DIR := $(WIN_DEPS_BUILD_ROOT)/randomx
+    LIBZMQ_BUILD_DIR := $(WIN_DEPS_BUILD_ROOT)/libzmq/lib
 else
     # Linux, macOS, and other Unix-like systems
     RANDOMX_BUILD_DIR := depends/randomx/build
@@ -136,6 +161,11 @@ else ifeq ($(UNAME_S),Windows)
     # Windows requires ws2_32 for sockets, bcrypt for secure RNG, and dbghelp for stack traces
     # iphlpapi is required by miniupnpc on Windows
     LIBS += -lws2_32 -lbcrypt -ldbghelp -liphlpapi
+    # winsock's default FD_SETSIZE is 64 - below the node's connection
+    # budget. Define FD_SETSIZE=1024 before <winsock2.h> in every TU (the
+    # select() loops need it). Only a
+    # command-line -D guarantees; util/fdset_guard.h static_asserts it.
+    CXXFLAGS += -DFD_SETSIZE=1024
     # Use MSYS2 MinGW64 includes - do NOT use MinGW-Builds paths (C:/ProgramData/mingw64)
     # as they lack C11 support (quick_exit, timespec_get)
     INCLUDES += -I depends/leveldb/include -I /mingw64/include -I C:/msys64/mingw64/include
@@ -143,11 +173,21 @@ else ifneq (,$(findstring MINGW,$(UNAME_S)))
     # MinGW/MSYS2 on Windows - use system OpenSSL 3.x from /mingw64
     # iphlpapi is required by miniupnpc on Windows
     LIBS += -lws2_32 -lbcrypt -ldbghelp -liphlpapi
+    # winsock's default FD_SETSIZE is 64 - below the node's connection
+    # budget. Define FD_SETSIZE=1024 before <winsock2.h> in every TU (the
+    # select() loops need it). Only a
+    # command-line -D guarantees; util/fdset_guard.h static_asserts it.
+    CXXFLAGS += -DFD_SETSIZE=1024
     INCLUDES += -I depends/leveldb/include -I /mingw64/include -I C:/msys64/mingw64/include
 else ifneq (,$(findstring MSYS,$(UNAME_S)))
     # MSYS on Windows - use system OpenSSL 3.x from /mingw64
     # iphlpapi is required by miniupnpc on Windows
     LIBS += -lws2_32 -lbcrypt -ldbghelp -liphlpapi
+    # winsock's default FD_SETSIZE is 64 - below the node's connection
+    # budget. Define FD_SETSIZE=1024 before <winsock2.h> in every TU (the
+    # select() loops need it). Only a
+    # command-line -D guarantees; util/fdset_guard.h static_asserts it.
+    CXXFLAGS += -DFD_SETSIZE=1024
     INCLUDES += -I depends/leveldb/include -I /mingw64/include -I C:/msys64/mingw64/include
 endif
 
@@ -207,11 +247,23 @@ ifdef TSAN
     OBJ_DIR := $(BUILD_DIR)/obj
 endif
 
+# The version string is compiled into version.o only, and -MMD does not track
+# -D flags, so a tag created after the first build used to leave a stale stamp
+# in the binary until `make clean`. Record the value in a stamp file that is
+# rewritten ONLY when it changes, and make version.o depend on it: the next
+# `make` after tagging (or dirtying the tree) rebuilds version.o and relinks,
+# and nothing else rebuilds spuriously. CI reads this file back to assert the
+# stamp equals the release tag.
+VERSION_STAMP := $(OBJ_DIR)/version.stamp
+$(shell mkdir -p $(OBJ_DIR) && { [ "$$(cat $(VERSION_STAMP) 2>/dev/null)" = "$(GIT_VERSION)" ] || echo "$(GIT_VERSION)" > $(VERSION_STAMP); })
+$(OBJ_DIR)/core/version.o: $(VERSION_STAMP)
+
 # Colors for output
 COLOR_RESET := \033[0m
 COLOR_GREEN := \033[32m
 COLOR_BLUE := \033[34m
 COLOR_YELLOW := \033[33m
+COLOR_RED := \033[31m
 
 # ============================================================================
 # Source Files
@@ -227,7 +279,9 @@ CONSENSUS_SOURCES := src/consensus/fees.cpp \
                      src/consensus/signature_batch_verifier.cpp \
                      src/consensus/sighash_preimage.cpp \
                      src/consensus/validation.cpp \
+                     src/consensus/connect_checks.cpp \
                      src/consensus/vdf_validation.cpp \
+                     src/consensus/vdf_window_rules.cpp \
                      src/consensus/port/chain_selector_impl.cpp
 
 CORE_SOURCES_UTIL := src/core/chainparams.cpp \
@@ -324,6 +378,7 @@ NODE_SOURCES := src/node/block_index.cpp \
                 src/node/genesis.cpp \
                 src/node/utxo_set.cpp \
                 src/node/ibd_coordinator.cpp \
+                src/node/startup_rejudge.cpp \
                 src/node/block_validation_queue.cpp \
                 src/node/validation_watchdog.cpp \
                 src/node/resource_monitor.cpp \
@@ -343,7 +398,8 @@ RPC_SOURCES := src/rpc/server.cpp \
                src/rpc/ssl_wrapper.cpp \
                src/rpc/websocket.cpp \
                src/rpc/rest_api.cpp \
-               src/rpc/host_validator.cpp
+               src/rpc/host_validator.cpp \
+               src/rpc/csrf_header.cpp
 
 API_SOURCES := src/api/http_server.cpp \
                src/api/http_path_gate.cpp \
@@ -392,7 +448,8 @@ UTIL_SOURCES := src/util/strencodings.cpp \
                 src/util/error_format.cpp \
                 src/util/bench.cpp \
                 src/util/pidfile.cpp \
-                src/util/chain_reset.cpp
+                src/util/chain_reset.cpp \
+                src/util/moneystr.cpp
 
 # Combine all core sources
 CORE_SOURCES := $(CONSENSUS_SOURCES) \
@@ -418,6 +475,33 @@ CORE_SOURCES := $(CONSENSUS_SOURCES) \
 
 # Object files
 CORE_OBJECTS := $(CORE_SOURCES:src/%.cpp=$(OBJ_DIR)/%.o)
+
+# ----------------------------------------------------------------------------
+# TEST-HOOKS recompile of consensus/chain.cpp (DILITHION_TEST_HOOKS).
+# CChainState carries four std::function override slots (ConnectTip /
+# DisconnectTip / WriteBestBlock / ReadBlock) for the Phase-5 equivalence
+# harnesses. A set ConnectTip override makes ConnectTip return the injected
+# verdict and skip EVERY consensus gate. Their setter DEFINITIONS and every
+# consult site are `#ifdef DILITHION_TEST_HOOKS` in chain.cpp; the production
+# $(OBJ_DIR)/consensus/chain.o (linked by dilithion-node / dilv-node / every
+# tool) is built WITHOUT the macro, so the shipped binaries contain no
+# Set*Override symbol at all (`make check-no-test-hooks` proves it). Only the
+# link lines below that need the hooks substitute chain_testhooks.o for
+# chain.o -- exactly one CChainState definition per binary. The class
+# definition in chain.h is identical either way (members + declarations are
+# unconditional), so there is no layout / ODR split between the test objects
+# and the shared CORE objects. Same pattern as DILITHION_ENABLE_FAULT_INJECTION
+# for chainstate_integrity_tests (external review).
+# ----------------------------------------------------------------------------
+TEST_HOOKS_CHAIN_OBJ := $(OBJ_DIR)/consensus/chain_testhooks.o
+# tx_validation.cpp's interleaving seam (SetTestTxInputsPause)
+# rides the same swap, same rules: defined only in this recompile.
+TEST_HOOKS_TXV_OBJ := $(OBJ_DIR)/consensus/tx_validation_testhooks.o
+# HOSTLOOP C5: node/startup_rejudge.cpp carries test seams (SetStartupRejudgeSeamsForTest) defined only in this recompile.
+TEST_HOOKS_STARTUP_REJUDGE_OBJ := $(OBJ_DIR)/node/startup_rejudge_testhooks.o
+TEST_HOOKS_CORE_OBJECTS := \
+	$(filter-out $(OBJ_DIR)/consensus/chain.o $(OBJ_DIR)/consensus/tx_validation.o $(OBJ_DIR)/node/startup_rejudge.o,$(CORE_OBJECTS)) \
+	$(TEST_HOOKS_CHAIN_OBJ) $(TEST_HOOKS_TXV_OBJ) $(TEST_HOOKS_STARTUP_REJUDGE_OBJ)
 
 # Main application sources
 DILITHION_NODE_SOURCE := src/node/dilithion-node.cpp
@@ -476,7 +560,7 @@ BOOST_RPC_WEBSOCKET_TEST_SOURCE := src/test/rpc_websocket_tests.cpp
 # Targets
 # ============================================================================
 
-.PHONY: all clean install help tests test depends check-tip-notify-drain check-headers-manager-pointer
+.PHONY: all clean install help tests test depends check-tip-notify-drain check-headers-manager-pointer check-admitheader-lock
 .DEFAULT_GOAL := all
 
 # P2P-14/15 structural guard. Asserts the tip-notification drain invariant that
@@ -498,8 +582,17 @@ BOOST_RPC_WEBSOCKET_TEST_SOURCE := src/test/rpc_websocket_tests.cpp
 check-headers-manager-pointer:
 	@bash scripts/check-headers-manager-no-chainstate-pointer.sh
 
+# ADMITHEADER LOCK GUARD. CHeadersManager::AdmitHeader requires its caller to
+# hold cs_headers, and has no runtime assertion (the try_lock idiom is undefined
+# behaviour on a std::mutex the caller owns). This static check is the
+# enforcement: every call site must sit inside an enclosing cs_headers lock
+# scope, and the call census must be exactly the known doors. It runs its own
+# self-test first (a failed self-test exits 2, never 0). Sub-second.
+check-admitheader-lock:
+	@python3 scripts/check_admitheader_lock.py
+
 check-tip-notify-drain:
-	@bash scripts/check-tip-notify-drain.sh
+	@CXX="$(CXX)" CENSUS_PP_INCLUDES="$(INCLUDES)" bash scripts/check-tip-notify-drain.sh
 
 # DEFERRED-RECLAMATION GUARDS. Same rule as the two above: a guard nobody runs is
 # a file. Both are sub-second and run BEFORE the suites, because if a thread_local
@@ -516,15 +609,138 @@ check-thread-local-guard:
 	@bash scripts/check_thread_local_guard.sh --self-test
 	@bash scripts/check_thread_local_guard.sh
 
+check-cnode-ref-negative-compile:
+	@CXX="$(CXX)" INCLUDES="$(INCLUDES)" bash scripts/check-cnode-ref-negative-compile.sh
+
+check-peer-detach-before-stop:
+	@bash scripts/check_peer_detach_before_stop.sh --self-test
+	@bash scripts/check_peer_detach_before_stop.sh
+
+check-cnode-raw-escape:
+	@bash scripts/check_cnode_raw_escape.sh --self-test
+	@bash scripts/check_cnode_raw_escape.sh
+
+# Light-wallet maturity rule, executed in the shipped browser sources (plain node, no packages).
+# MSYS2's login shell does not put the Windows node on PATH, so fall back to its usual
+# install path; a machine with no node at all fails here (never skipped).
+NODE ?= $(shell command -v node 2>/dev/null || ls "/c/Program Files/nodejs/node.exe" 2>/dev/null)
+check-wallet-maturity-js:
+	@test -n "$(NODE)" || { echo "node not found: the wallet maturity test cannot run"; exit 1; }
+	@"$(NODE)" website/tests/maturity/maturity.test.js
+
+# Light-wallet bridge deposit: one address spends, signs and receives the change (plain node, real signer).
+check-wallet-bridge-deposit-js:
+	@test -n "$(NODE)" || { echo "node not found: the wallet bridge deposit test cannot run"; exit 1; }
+	@"$(NODE)" website/tests/bridge/bridge-deposit.test.js
+
+# The compiled-in wallet/miner pages must match the website/ files they are generated from.
+check-embedded-wallet-headers:
+	@bash scripts/check_embedded_wallet_headers.sh --self-test
+	@bash scripts/check_embedded_wallet_headers.sh
+
+# RPC, x402 and API handlers read an amount only through AmountFromJson / IonsFromJson
+# (the rule is written at the top of the script).
+check-amount-parse-sites:
+	@bash scripts/check_amount_parse_sites.sh --self-test
+	@bash scripts/check_amount_parse_sites.sh
+
 check-participant-waits:
 	@bash scripts/check_participant_waits.sh --self-test
 	@bash scripts/check_participant_waits.sh
+
+# v4.6.0 activation discipline (D-DIL-2026-09-24-7, AC-12): every non-test call
+# of a tier-G predicate is policy or dominated by the activation predicate, and
+# the DilV window-cap code never reads it. Self-test first (fixtures that must
+# pass and fixtures that must fail), then the tree.
+check-activation-gates:
+	@python3 scripts/check_activation_gates.py --self-test
+	@python3 scripts/check_activation_gates.py
+
+# Page session tokens: one mint site, every page behind the gate (self-test, then the tree).
+check-token-mint-census:
+	@bash scripts/check_token_mint_census.sh --self-test
+
+# Release assembly (release-assemble.yml): the offline tests of scripts/ci/assemble_release.py and verify_release.sh,
+# against a stub gh. No network. A failing check here means the release's final job would not fail closed.
+check-assemble-release:
+	@python3 -W ignore::ResourceWarning scripts/ci/test_assemble_release.py
+
+# L5 R3-2: the ONE cs_headers/cs_main lock rule (chain.h MainLockGuard "LOCK ORDER")
+# must stay the only statement of it; retracted sentences and moved cites must not
+# resurface at the five sites that used to carry them. Comment-only, sub-second.
+check-lock-cites:
+	@bash scripts/check-lock-cites.sh
+
+# Every rule that links $(LIBS) (-lzmq) must carry "| libzmq" so a clean -j build
+# cannot reach the link before libzmq.a exists (v4.6.0 Windows release dry run).
+check-libzmq-link-prereq:
+	@bash scripts/check_libzmq_link_prereq.sh --self-test
+	@bash scripts/check_libzmq_link_prereq.sh
+
+# This Makefile must use nothing newer than GNU make 3.81, the make on the macOS
+# release runners: there a newer function expands to nothing instead of failing
+# (v4.6.0 release dry run 3 lost every macOS job to one $(file ...)).
+check-makefile-make381:
+	@bash scripts/check_makefile_make381.sh --self-test
+	@bash scripts/check_makefile_make381.sh
+
+# AC-10 tag-time runway gate for the v4.6.0 activation heights. MANUAL (needs
+# ssh to the seeds for read-only RPC); run before tagging. Not a prerequisite
+# of tests-fast/tests-full, which must not depend on the network. Exit 0 needs
+# a fresh time-type CSV census per chain (scripts/dilv_csv_census.py;
+# 2026-10-01, D-DIL-2026-09-24-7 Q3 at the tag):
+#   make check-activation-runway ACTIVATION_CENSUS="dil=DIL.json dilv=DILV.json"
+ACTIVATION_CENSUS ?=
+.PHONY: check-activation-runway
+check-activation-runway:
+	@python3 scripts/check_activation_runway.py --self-test
+	@python3 scripts/check_activation_runway.py $(foreach c,$(ACTIVATION_CENSUS),--census-json $(c))
 
 # Pins the CALLER of the socket timeouts, which no unit test can reach without a
 # live server. See the script header for why a mutation arm was tried and discarded.
 check-http-socket-timeouts:
 	@bash scripts/check_http_socket_timeouts.sh --self-test
 	@bash scripts/check_http_socket_timeouts.sh
+
+# A leveldb iterator is owned by a smart pointer, never a raw pointer released by
+# hand: a scan whose callback throws leaked the iterator, and closing the database
+# then tripped leveldb's own assertion on a build that keeps it. A unit test sees
+# that only where leveldb asserts, so this reads the source on every platform.
+check-leveldb-iterator-ownership:
+	@bash scripts/check_leveldb_iterator_ownership.sh --self-test
+	@bash scripts/check_leveldb_iterator_ownership.sh
+
+# Pins the node mains' scope-exit index teardown (external review):
+# a unit test of NodeIndexTeardownGuard proves the guard, not that each main
+# declares it where every early exit is covered. See the script header.
+check-index-teardown-guard:
+	@bash scripts/check_index_teardown_guard.sh --self-test
+	@bash scripts/check_index_teardown_guard.sh
+
+# v4.6.0 lane E: a REGRESSION TRIPWIRE on the node mains' SHUTDOWN ORDER, for
+# accidental reordering by honest edits -- one unconditional
+# QuiesceAndDetach(DETACH_ALL) dominating every free on the normal path, the
+# CNode free after every CNode* holder (both paths), a NodeQuiesceGuard after
+# every producer-read local for the early exits, no bare null of a pointer the
+# quiesce owns, a SignalHandler that only stores flags, and the node-main
+# shutdown policy adopted before the first guard. It is textual, NOT a proof
+# against adversarial code shapes (it does not reason about #if branches,
+# macros, lambdas or goto; see SCOPE in the script header). The load-bearing
+# checks are the unit arms (boost:shutdown_order_tests) and `make
+# shutdown_unwind_order_test`, which measures the unwind on the real binaries.
+check-shutdown-order:
+	@bash scripts/check_shutdown_order.sh --self-test
+	@bash scripts/check_shutdown_order.sh
+
+# FULL-BOOST-SUITE-CRASHES-ON-WINDOWS-DANGLING-G-CHAINPARAMS: test_dilithion's
+# global ChainParamsLeakGuard fails the run, naming the unit, when any suite or
+# case leaves Dilithion::g_chainParams changed. This proves the guard is LIVE:
+# its RED arm (two planted leaks, one per boundary kind) must exit non-zero and
+# name both, the case after the case-level plant must pass, and a unit that
+# leaks nothing must stay GREEN. A guard nobody has seen fail is not known to
+# work, so this runs on every tests-fast / tests-full.
+check-chainparams-leak-guard: test_dilithion
+	@bash scripts/check_chainparams_leak_guard.sh
 
 # P2P-14/15 TSan lock-inversion gate — MANUAL, Linux-only, ~4 min.
 #
@@ -545,6 +761,20 @@ check-http-socket-timeouts:
 .PHONY: check-p2p14-tsan
 check-p2p14-tsan:
 	@bash scripts/run_p2p14_lock_inversion_tsan.sh
+
+# Halt-reason PUBLICATION gate (activation-halt visibility;
+# 2026-09-18) -- MANUAL, Linux-only, same class as check-p2p14-tsan
+# and for the same reason: it needs TSAN=1 and setarch -R, so it cannot sit in
+# tests-fast/tests-full without breaking every Windows build. The driver
+# BUILDS the probe under TSAN=1 (so a signature change to HaltActivation /
+# GetActivationHalt cannot silently bit-rot the harness), asserts the TSan
+# runtime is linked, runs it, and exits non-zero on any data-race report, any
+# probe assertion, or the probe's own reachability guard.
+#
+#     make check-halt-publication-tsan
+.PHONY: check-halt-publication-tsan
+check-halt-publication-tsan:
+	@bash scripts/run_halt_reason_publication_tsan.sh
 
 
 # Default target: build main binaries and utilities
@@ -577,17 +807,17 @@ dilv-node: $(CORE_OBJECTS) $(OBJ_DIR)/node/dilv-node.o $(DILITHIUM_OBJECTS) $(CH
 	@$(CXX) $(CXXFLAGS) -o $@ $^ $(LDFLAGS) $(LIBS)
 	@echo "$(COLOR_GREEN)✓ dilv-node built successfully$(COLOR_RESET)"
 
-genesis_gen: $(CORE_OBJECTS) $(OBJ_DIR)/test/genesis_test.o $(DILITHIUM_OBJECTS) $(CHIAVDF_OBJECTS)
+genesis_gen: $(CORE_OBJECTS) $(OBJ_DIR)/test/genesis_test.o $(DILITHIUM_OBJECTS) $(CHIAVDF_OBJECTS) | libzmq
 	@echo "$(COLOR_BLUE)[LINK]$(COLOR_RESET) $@"
 	@$(CXX) $(CXXFLAGS) -o $@ $^ $(LDFLAGS) $(LIBS)
 	@echo "$(COLOR_GREEN)✓ genesis_gen built successfully$(COLOR_RESET)"
 
-inspect_db: $(CORE_OBJECTS) $(OBJ_DIR)/tools/inspect_db.o $(DILITHIUM_OBJECTS) $(CHIAVDF_OBJECTS)
+inspect_db: $(CORE_OBJECTS) $(OBJ_DIR)/tools/inspect_db.o $(DILITHIUM_OBJECTS) $(CHIAVDF_OBJECTS) | libzmq
 	@echo "$(COLOR_BLUE)[LINK]$(COLOR_RESET) $@"
 	@$(CXX) $(CXXFLAGS) -o $@ $^ $(LDFLAGS) $(LIBS)
 	@echo "$(COLOR_GREEN)✓ inspect_db built successfully$(COLOR_RESET)"
 
-vdf_history_check: $(CORE_OBJECTS) $(OBJ_DIR)/tools/vdf_history_check.o $(DILITHIUM_OBJECTS) $(CHIAVDF_OBJECTS)
+vdf_history_check: $(CORE_OBJECTS) $(OBJ_DIR)/tools/vdf_history_check.o $(DILITHIUM_OBJECTS) $(CHIAVDF_OBJECTS) | libzmq
 	@echo "$(COLOR_BLUE)[LINK]$(COLOR_RESET) $@"
 	@$(CXX) $(CXXFLAGS) -o $@ $^ $(LDFLAGS) $(LIBS)
 	@echo "$(COLOR_GREEN)✓ vdf_history_check built successfully$(COLOR_RESET)"
@@ -595,20 +825,48 @@ vdf_history_check: $(CORE_OBJECTS) $(OBJ_DIR)/tools/vdf_history_check.o $(DILITH
 # Phase 5 Day 5: leveldb state-hash tool for V2 byte-equivalence testing.
 # Computes SHA3-256 of sorted (key,value) entries; comparing two outputs
 # proves byte-level equivalence of two LevelDB databases.
-leveldb_state_hash: $(CORE_OBJECTS) $(OBJ_DIR)/tools/leveldb_state_hash.o $(DILITHIUM_OBJECTS) $(CHIAVDF_OBJECTS)
+leveldb_state_hash: $(CORE_OBJECTS) $(OBJ_DIR)/tools/leveldb_state_hash.o $(DILITHIUM_OBJECTS) $(CHIAVDF_OBJECTS) | libzmq
 	@echo "$(COLOR_BLUE)[LINK]$(COLOR_RESET) $@"
 	@$(CXX) $(CXXFLAGS) -o $@ $^ $(LDFLAGS) $(LIBS)
 	@echo "$(COLOR_GREEN)✓ leveldb_state_hash built successfully$(COLOR_RESET)"
 
-check-wallet-balance: $(CORE_OBJECTS) $(OBJ_DIR)/check-wallet-balance.o $(DILITHIUM_OBJECTS) $(CHIAVDF_OBJECTS)
+check-wallet-balance: $(CORE_OBJECTS) $(OBJ_DIR)/check-wallet-balance.o $(DILITHIUM_OBJECTS) $(CHIAVDF_OBJECTS) | libzmq
 	@echo "$(COLOR_BLUE)[LINK]$(COLOR_RESET) $@"
 	@$(CXX) $(CXXFLAGS) -o $@ $^ $(LDFLAGS) $(LIBS)
 	@echo "$(COLOR_GREEN)✓ check-wallet-balance built successfully$(COLOR_RESET)"
 
-dilv-genesis-vdf: $(CORE_OBJECTS) $(OBJ_DIR)/tools/dilv_genesis_vdf.o $(DILITHIUM_OBJECTS) $(CHIAVDF_OBJECTS)
+# Audit: replay the tx-validation belt predicates (TxRules::*,
+# CBlockValidator::CoinbaseHasPinnedDevOutputs, CheckCoinbase -- the shipped ones)
+# over every stored block of a datadir copy. Each predicate must read 0 on BOTH
+# chains before it is wired to reject. Sibling of check_tsgap_history (A-01).
+check_tx_rules_history: $(CORE_OBJECTS) $(OBJ_DIR)/tools/check_tx_rules_history.o $(DILITHIUM_OBJECTS) $(CHIAVDF_OBJECTS) | libzmq
+	@echo "$(COLOR_BLUE)[LINK]$(COLOR_RESET) $@"
+	@$(CXX) $(CXXFLAGS) -o $@ $^ $(LDFLAGS) $(LIBS)
+	@echo "$(COLOR_GREEN)check_tx_rules_history built successfully$(COLOR_RESET)"
+
+dilv-genesis-vdf: $(CORE_OBJECTS) $(OBJ_DIR)/tools/dilv_genesis_vdf.o $(DILITHIUM_OBJECTS) $(CHIAVDF_OBJECTS) | libzmq
 	@echo "$(COLOR_BLUE)[LINK]$(COLOR_RESET) $@"
 	@$(CXX) $(CXXFLAGS) -o $@ $^ $(LDFLAGS) $(LIBS)
 	@echo "$(COLOR_GREEN)✓ dilv-genesis-vdf built successfully$(COLOR_RESET)"
+
+# DilV window-cap history replay (D-DIL-2026-09-24-4, contract AC-1/AC-2): runs
+# the candidate's own EvaluateVDFWindowRules (linked from CORE_OBJECTS) and its
+# control variants over a datadir copy's block bytes, re-hashing every header
+# and checking every merkle root, or over the cross-seeded jsonl. Usage: see
+# the header of src/tools/dilv_windowcap_replay.cpp.
+dilv_windowcap_replay: $(CORE_OBJECTS) $(OBJ_DIR)/tools/dilv_windowcap_replay.o $(DILITHIUM_OBJECTS) $(CHIAVDF_OBJECTS) | libzmq
+	@echo "$(COLOR_BLUE)[LINK]$(COLOR_RESET) $@"
+	@$(CXX) $(CXXFLAGS) -o $@ $^ $(LDFLAGS) $(LIBS)
+	@echo "$(COLOR_GREEN)dilv_windowcap_replay built successfully$(COLOR_RESET)"
+
+# Audit: replay the Rule-3 minimum-timestamp-gap predicate
+# (CheckMinTimestampGap, the shipped one) over every stored block of a datadir
+# copy — the global-invariant check that must read 0 before the connect-site
+# reject ships. Sibling of tool/nbits-history-check's check_nbits_history.
+check_tsgap_history: $(CORE_OBJECTS) $(OBJ_DIR)/tools/check_tsgap_history.o $(DILITHIUM_OBJECTS) $(CHIAVDF_OBJECTS) | libzmq
+	@echo "$(COLOR_BLUE)[LINK]$(COLOR_RESET) $@"
+	@$(CXX) $(CXXFLAGS) -o $@ $^ $(LDFLAGS) $(LIBS)
+	@echo "$(COLOR_GREEN)check_tsgap_history built successfully$(COLOR_RESET)"
 
 # ============================================================================
 # Test Binaries
@@ -671,7 +929,7 @@ endif
 # `make dilithion-node` runs earlier in that job and drags libzmq in.
 $(TEST_SUITES_ALL): | libzmq
 
-.PHONY: tests tests-build tests-fast tests-full check-thread-local-guard check-participant-waits check-http-socket-timeouts
+.PHONY: tests tests-build tests-fast tests-full check-thread-local-guard check-participant-waits check-http-socket-timeouts check-leveldb-iterator-ownership check-index-teardown-guard check-shutdown-order check-chainparams-leak-guard check-activation-gates check-lock-cites check-libzmq-link-prereq check-makefile-make381 check-token-mint-census check-assemble-release check-cnode-ref-negative-compile check-peer-detach-before-stop check-cnode-raw-escape check-wallet-bridge-deposit-js check-wallet-maturity-js check-embedded-wallet-headers check-amount-parse-sites
 
 # A-010 review LOW (a8, 2026-09-08): scripts/census_test_mains.sh had ZERO
 # callers -- an orphaned script inside the change that registers orphaned
@@ -686,7 +944,12 @@ census-mains:
 	@bash scripts/census_test_mains.sh --summary
 
 
-tests-build: $(TEST_SUITES_ALL)
+# The roster also carries `boost:<suite>` rows — Boost suites that live inside
+# the aggregate test_dilithion binary and are run PER-SUITE by the script
+# (`./test_dilithion --run_test=<suite>`) because the whole-aggregate run hangs
+# on Windows. They are not make targets (excluded from --list), so the tests-*
+# targets depend on test_dilithion directly to guarantee the binary exists.
+tests-build: $(TEST_SUITES_ALL) test_dilithion
 	@echo "$(COLOR_GREEN)✓ All test suites built (NOT run — use 'make tests')$(COLOR_RESET)"
 
 tests: tests-build
@@ -696,7 +959,7 @@ tests: tests-build
 # wired into the target CI actually runs because a guard with zero callers is
 # not a guard — it is a file. It runs FIRST: it is a sub-second grep, and if the
 # drain invariant is broken there is no point running the suites.
-tests-fast: check-tip-notify-drain check-headers-manager-pointer check-thread-local-guard check-participant-waits check-http-socket-timeouts $(TEST_SUITES_FAST)
+tests-fast: check-tip-notify-drain check-headers-manager-pointer check-admitheader-lock check-thread-local-guard check-participant-waits check-http-socket-timeouts check-leveldb-iterator-ownership check-index-teardown-guard check-shutdown-order check-chainparams-leak-guard check-activation-gates check-lock-cites check-libzmq-link-prereq check-makefile-make381 check-token-mint-census check-assemble-release check-cnode-ref-negative-compile check-peer-detach-before-stop check-cnode-raw-escape check-wallet-bridge-deposit-js check-wallet-maturity-js check-embedded-wallet-headers check-amount-parse-sites $(TEST_SUITES_FAST) test_dilithion
 	@bash scripts/check_roster_completeness.sh
 	@bash scripts/test_run_with_hang_capture.sh
 	@bash scripts/test_run_test_suites_timeout.sh
@@ -704,7 +967,7 @@ tests-fast: check-tip-notify-drain check-headers-manager-pointer check-thread-lo
 	@bash scripts/test_run_test_suites_args.sh
 	@bash scripts/run_test_suites.sh fast
 
-tests-full: check-tip-notify-drain check-headers-manager-pointer check-thread-local-guard check-participant-waits check-http-socket-timeouts $(TEST_SUITES_FULL)
+tests-full: check-tip-notify-drain check-headers-manager-pointer check-admitheader-lock check-thread-local-guard check-participant-waits check-http-socket-timeouts check-leveldb-iterator-ownership check-index-teardown-guard check-shutdown-order check-chainparams-leak-guard check-activation-gates check-lock-cites check-libzmq-link-prereq check-makefile-make381 check-token-mint-census check-assemble-release check-cnode-ref-negative-compile check-peer-detach-before-stop check-cnode-raw-escape check-wallet-bridge-deposit-js check-wallet-maturity-js check-embedded-wallet-headers check-amount-parse-sites $(TEST_SUITES_FULL) test_dilithion
 	@bash scripts/run_test_suites.sh full
 
 phase1_test: $(CORE_OBJECTS) $(OBJ_DIR)/test/phase1_simple_test.o $(DILITHIUM_OBJECTS) $(CHIAVDF_OBJECTS)
@@ -744,9 +1007,11 @@ rpc_auth_tests: $(CORE_OBJECTS) $(OBJ_DIR)/test/rpc_auth_tests.o $(DILITHIUM_OBJ
 	@$(CXX) $(CXXFLAGS) -o $@ $^ $(LDFLAGS) $(LIBS)
 
 # wallet-rpc-login-restore: Host-header allowlist + session-token unit tests.
-# Self-contained — links ONLY host_validator.o, so it builds and runs WITHOUT
-# the node's depends/ (libzmq/randomx/chiavdf). No CORE_OBJECTS dependency.
-rpc_host_header_tests: $(OBJ_DIR)/rpc/host_validator.o $(OBJ_DIR)/test/rpc_host_header_tests.o
+# Also covers the CSRF header-block-only check via
+# csrf_header.o. Self-contained — links ONLY host_validator.o + csrf_header.o,
+# so it builds and runs WITHOUT the node's depends/ (libzmq/randomx/chiavdf).
+# No CORE_OBJECTS dependency.
+rpc_host_header_tests: $(OBJ_DIR)/rpc/host_validator.o $(OBJ_DIR)/rpc/csrf_header.o $(OBJ_DIR)/test/rpc_host_header_tests.o
 	@echo "$(COLOR_BLUE)[LINK]$(COLOR_RESET) $@"
 	@$(CXX) $(CXXFLAGS) -o $@ $^
 
@@ -898,6 +1163,16 @@ peer_scorer_tests: $(CORE_OBJECTS) $(OBJ_DIR)/test/peer_scorer_tests.o $(DILITHI
 	@$(CXX) $(CXXFLAGS) -o $@ $^ $(LDFLAGS) $(LIBS)
 	@echo "$(COLOR_GREEN)✓ peer_scorer_tests built successfully$(COLOR_RESET)"
 
+peer_eviction_gate_tests: $(CORE_OBJECTS) $(OBJ_DIR)/test/peer_eviction_gate_tests.o $(DILITHIUM_OBJECTS) $(CHIAVDF_OBJECTS)
+	@echo "$(COLOR_BLUE)[LINK]$(COLOR_RESET) $@"
+	@$(CXX) $(CXXFLAGS) -o $@ $^ $(LDFLAGS) $(LIBS)
+	@echo "$(COLOR_GREEN)✓ peer_eviction_gate_tests built successfully$(COLOR_RESET)"
+
+peer_map_orphan_tests: $(CORE_OBJECTS) $(OBJ_DIR)/test/peer_map_orphan_tests.o $(DILITHIUM_OBJECTS) $(CHIAVDF_OBJECTS)
+	@echo "$(COLOR_BLUE)[LINK]$(COLOR_RESET) $@"
+	@$(CXX) $(CXXFLAGS) -o $@ $^ $(LDFLAGS) $(LIBS)
+	@echo "$(COLOR_GREEN)✓ peer_map_orphan_tests built successfully$(COLOR_RESET)"
+
 peer_scorer_banman_integration_tests: $(CORE_OBJECTS) $(OBJ_DIR)/test/peer_scorer_banman_integration_tests.o $(DILITHIUM_OBJECTS) $(CHIAVDF_OBJECTS)
 	@echo "$(COLOR_BLUE)[LINK]$(COLOR_RESET) $@"
 	@$(CXX) $(CXXFLAGS) -o $@ $^ $(LDFLAGS) $(LIBS)
@@ -908,6 +1183,23 @@ header_proof_checker_tests: $(CORE_OBJECTS) $(OBJ_DIR)/test/header_proof_checker
 	@$(CXX) $(CXXFLAGS) -o $@ $^ $(LDFLAGS) $(LIBS)
 	@echo "$(COLOR_GREEN)✓ header_proof_checker_tests built successfully$(COLOR_RESET)"
 
+# 2026-09-02 audit P2P-1 / CON-3: pins the header-layer nBits door check
+# (QuickValidateHeader now defers to IsValidPoWTarget). Mutation contract in the
+# file header; M1 is the exact defect shape and must go red.
+header_nbits_canonical_tests: $(CORE_OBJECTS) $(OBJ_DIR)/test/header_nbits_canonical_tests.o $(DILITHIUM_OBJECTS) $(CHIAVDF_OBJECTS)
+	@echo "$(COLOR_BLUE)[LINK]$(COLOR_RESET) $@"
+	@$(CXX) $(CXXFLAGS) -o $@ $^ $(LDFLAGS) $(LIBS)
+	@echo "$(COLOR_GREEN)✓ header_nbits_canonical_tests built successfully$(COLOR_RESET)"
+
+# Pins the proof arm of the LEGACY header
+# path (ProcessHeaders -> ValidateHeader). The arm is selected by chain AND
+# height; on DIL an nVersion>=4 header can no longer enter the header tree
+# without RandomX work. Mutation contract in the file header.
+legacy_validateheader_pow_tests: $(CORE_OBJECTS) $(OBJ_DIR)/test/legacy_validateheader_pow_tests.o $(DILITHIUM_OBJECTS) $(CHIAVDF_OBJECTS)
+	@echo "$(COLOR_BLUE)[LINK]$(COLOR_RESET) $@"
+	@$(CXX) $(CXXFLAGS) -o $@ $^ $(LDFLAGS) $(LIBS)
+	@echo "$(COLOR_GREEN)✓ legacy_validateheader_pow_tests built successfully$(COLOR_RESET)"
+
 # Phase 5 PR5.1: trivial-getter tests for ChainSelectorAdapter. Real
 # algorithm tests land in PR5.3 (chain_selector_tests will grow to ~14).
 chain_selector_tests: $(CORE_OBJECTS) $(OBJ_DIR)/test/chain_selector_tests.o $(DILITHIUM_OBJECTS) $(CHIAVDF_OBJECTS)
@@ -917,12 +1209,12 @@ chain_selector_tests: $(CORE_OBJECTS) $(OBJ_DIR)/test/chain_selector_tests.o $(D
 
 # Measures graveyard peak occupancy and drain cost at the ingress ceiling, so the
 # design note can carry observations instead of arithmetic.
-graveyard_occupancy_bench: $(CORE_OBJECTS) $(OBJ_DIR)/tools/graveyard_occupancy_bench.o $(DILITHIUM_OBJECTS) $(CHIAVDF_OBJECTS)
+graveyard_occupancy_bench: $(CORE_OBJECTS) $(OBJ_DIR)/tools/graveyard_occupancy_bench.o $(DILITHIUM_OBJECTS) $(CHIAVDF_OBJECTS) | libzmq
 	@echo "$(COLOR_BLUE)[LINK]$(COLOR_RESET) $@"
 	@$(CXX) $(CXXFLAGS) -o $@ $^ $(LDFLAGS) $(LIBS)
 	@echo "$(COLOR_GREEN)✓ graveyard_occupancy_bench built successfully$(COLOR_RESET)"
 
-evict_cost_bench: $(CORE_OBJECTS) $(OBJ_DIR)/tools/evict_cost_bench.o $(DILITHIUM_OBJECTS) $(CHIAVDF_OBJECTS)
+evict_cost_bench: $(CORE_OBJECTS) $(OBJ_DIR)/tools/evict_cost_bench.o $(DILITHIUM_OBJECTS) $(CHIAVDF_OBJECTS) | libzmq
 	@echo "$(COLOR_BLUE)[LINK]$(COLOR_RESET) $@"
 	@$(CXX) $(CXXFLAGS) -o $@ $^ $(LDFLAGS) $(LIBS)
 	@echo "$(COLOR_GREEN)â evict_cost_bench built successfully$(COLOR_RESET)"
@@ -934,12 +1226,12 @@ evict_cost_bench: $(CORE_OBJECTS) $(OBJ_DIR)/tools/evict_cost_bench.o $(DILITHIU
 # A PAIRED CONTROL WHOSE PASS IS A PROCESS ABORT: it opens an illegal nested
 # EpochOfflineScope and must die on the ConsensusInvariant. Run by
 # scripts/red_arms_pr198_r1_folds.sh as the positive control for the inverted F13 arm.
-epoch_nest_probe: $(CORE_OBJECTS) $(OBJ_DIR)/test/epoch_nest_probe.o $(DILITHIUM_OBJECTS) $(CHIAVDF_OBJECTS)
+epoch_nest_probe: $(CORE_OBJECTS) $(OBJ_DIR)/test/epoch_nest_probe.o $(DILITHIUM_OBJECTS) $(CHIAVDF_OBJECTS) | libzmq
 	@echo "$(COLOR_BLUE)[LINK]$(COLOR_RESET) $@"
 	@$(CXX) $(CXXFLAGS) -o $@ $^ $(LDFLAGS) $(LIBS)
 	@echo "$(COLOR_GREEN)✓ epoch_nest_probe built successfully$(COLOR_RESET)"
 
-blockindex_uaf_asan_arm: $(CORE_OBJECTS) $(OBJ_DIR)/test/blockindex_uaf_asan_arm.o $(DILITHIUM_OBJECTS) $(CHIAVDF_OBJECTS)
+blockindex_uaf_asan_arm: $(CORE_OBJECTS) $(OBJ_DIR)/test/blockindex_uaf_asan_arm.o $(DILITHIUM_OBJECTS) $(CHIAVDF_OBJECTS) | libzmq
 	@echo "$(COLOR_BLUE)[LINK]$(COLOR_RESET) $@"
 	@$(CXX) $(CXXFLAGS) -o $@ $^ $(LDFLAGS) $(LIBS)
 	@echo "$(COLOR_GREEN)✓ blockindex_uaf_asan_arm built successfully$(COLOR_RESET)"
@@ -1007,10 +1299,42 @@ fork_staging_legacy_path_tests: $(CORE_OBJECTS) $(OBJ_DIR)/test/fork_staging_leg
 # Phase 11 A1: port-path fork-staging dispatch tests. Locks the routing logic
 # in ChainSelectorAdapter::ProcessNewBlock that re-implements the legacy
 # block_processing.cpp staging behavior on the port path. 5 cases.
-port_fork_staging_tests: $(CORE_OBJECTS) $(OBJ_DIR)/test/port_fork_staging_tests.o $(DILITHIUM_OBJECTS) $(CHIAVDF_OBJECTS)
+port_fork_staging_tests: $(TEST_HOOKS_CORE_OBJECTS) $(OBJ_DIR)/test/port_fork_staging_tests.o $(DILITHIUM_OBJECTS) $(CHIAVDF_OBJECTS)
 	@echo "$(COLOR_BLUE)[LINK]$(COLOR_RESET) $@"
 	@$(CXX) $(CXXFLAGS) -o $@ $^ $(LDFLAGS) $(LIBS)
 	@echo "$(COLOR_GREEN)✓ port_fork_staging_tests built successfully$(COLOR_RESET)"
+
+# Coinbase-form regression harnesses.
+# Standalone exes run by scripts/dilcrash_v452_arms.sh, one process per arm,
+# so an abnormal termination cannot take the driver down; the driver, not the
+# exit code of any one binary, is the verdict. One harness per site (A: block
+# arrival, B: fork staging, C: block-connect callback) plus the decoder rule.
+# Four EXPLICIT rules, not a static-pattern rule: the roster checker
+# (scripts/check_roster_completeness.sh) recognises a test target only by an
+# explicit `name:` line, and each carries a kind-4 exemption there.
+.PHONY: dilcrash_v452_harnesses
+dilcrash_v452_harnesses: dilcrash_v452_tests dilcrash_v452_fork_tests \
+                         dilcrash_v452_connect_tests dilcrash_v452_choke_tests
+
+dilcrash_v452_tests: $(CORE_OBJECTS) $(OBJ_DIR)/test/dilcrash_v452_tests.o $(DILITHIUM_OBJECTS) $(CHIAVDF_OBJECTS) | libzmq
+	@echo "$(COLOR_BLUE)[LINK]$(COLOR_RESET) $@"
+	@$(CXX) $(CXXFLAGS) -o $@ $^ $(LDFLAGS) $(LIBS)
+	@echo "$(COLOR_GREEN)✓ $@ built successfully$(COLOR_RESET)"
+
+dilcrash_v452_fork_tests: $(CORE_OBJECTS) $(OBJ_DIR)/test/dilcrash_v452_fork_tests.o $(DILITHIUM_OBJECTS) $(CHIAVDF_OBJECTS) | libzmq
+	@echo "$(COLOR_BLUE)[LINK]$(COLOR_RESET) $@"
+	@$(CXX) $(CXXFLAGS) -o $@ $^ $(LDFLAGS) $(LIBS)
+	@echo "$(COLOR_GREEN)✓ $@ built successfully$(COLOR_RESET)"
+
+dilcrash_v452_connect_tests: $(CORE_OBJECTS) $(OBJ_DIR)/test/dilcrash_v452_connect_tests.o $(DILITHIUM_OBJECTS) $(CHIAVDF_OBJECTS) | libzmq
+	@echo "$(COLOR_BLUE)[LINK]$(COLOR_RESET) $@"
+	@$(CXX) $(CXXFLAGS) -o $@ $^ $(LDFLAGS) $(LIBS)
+	@echo "$(COLOR_GREEN)✓ $@ built successfully$(COLOR_RESET)"
+
+dilcrash_v452_choke_tests: $(CORE_OBJECTS) $(OBJ_DIR)/test/dilcrash_v452_choke_tests.o $(DILITHIUM_OBJECTS) $(CHIAVDF_OBJECTS) | libzmq
+	@echo "$(COLOR_BLUE)[LINK]$(COLOR_RESET) $@"
+	@$(CXX) $(CXXFLAGS) -o $@ $^ $(LDFLAGS) $(LIBS)
+	@echo "$(COLOR_GREEN)✓ $@ built successfully$(COLOR_RESET)"
 
 # Phase 10 PR10.1: per-RPC unit tests for Phase 9 telemetry surface.
 # 9 cases locking v0.1.2 schemas of getsyncstatus + getblockdownloadstats
@@ -1024,7 +1348,7 @@ phase_9_telemetry_rpc_tests: $(CORE_OBJECTS) $(OBJ_DIR)/test/phase_9_telemetry_r
 # v4.3.4 Option C cut Block 3: regression gate proving legacy block-arrival
 # reaches chain selector with DILITHION_USE_NEW_CHAIN_SELECTOR=1 and NO
 # port peer manager registration.
-legacy_block_arrival_chainsel_gate_tests: $(CORE_OBJECTS) $(OBJ_DIR)/test/legacy_block_arrival_chainsel_gate_tests.o $(DILITHIUM_OBJECTS) $(CHIAVDF_OBJECTS)
+legacy_block_arrival_chainsel_gate_tests: $(TEST_HOOKS_CORE_OBJECTS) $(OBJ_DIR)/test/legacy_block_arrival_chainsel_gate_tests.o $(DILITHIUM_OBJECTS) $(CHIAVDF_OBJECTS)
 	@echo "$(COLOR_BLUE)[LINK]$(COLOR_RESET) $@"
 	@$(CXX) $(CXXFLAGS) -o $@ $^ $(LDFLAGS) $(LIBS)
 	@echo "$(COLOR_GREEN)✓ legacy_block_arrival_chainsel_gate_tests built successfully$(COLOR_RESET)"
@@ -1054,16 +1378,52 @@ getchaintips_equivalence_tests: $(CORE_OBJECTS) $(OBJ_DIR)/test/getchaintips_equ
 # Phase 5 Day 4: Patch B equivalence harness. CONSENSUS-CRITICAL —
 # proves new chain-selection path produces same end-state as legacy
 # Case 2.5 + Patch B for all 5 scenarios. Gates PR5.4 (Patch B deletion).
-chain_case_2_5_equivalence_tests: $(CORE_OBJECTS) $(OBJ_DIR)/test/chain_case_2_5_equivalence_tests.o $(DILITHIUM_OBJECTS) $(CHIAVDF_OBJECTS)
+reorg_wal_abort_startup_tests: $(TEST_HOOKS_CORE_OBJECTS) $(OBJ_DIR)/test/reorg_wal_abort_startup_tests.o $(DILITHIUM_OBJECTS) $(CHIAVDF_OBJECTS)
+	@echo "$(COLOR_BLUE)[LINK]$(COLOR_RESET) $@"
+	@$(CXX) $(CXXFLAGS) -o $@ $^ $(LDFLAGS) $(LIBS)
+	@echo "$(COLOR_GREEN)✓ reorg_wal_abort_startup_tests built successfully$(COLOR_RESET)"
+
+chain_case_2_5_equivalence_tests: $(TEST_HOOKS_CORE_OBJECTS) $(OBJ_DIR)/test/chain_case_2_5_equivalence_tests.o $(DILITHIUM_OBJECTS) $(CHIAVDF_OBJECTS)
 	@echo "$(COLOR_BLUE)[LINK]$(COLOR_RESET) $@"
 	@$(CXX) $(CXXFLAGS) -o $@ $^ $(LDFLAGS) $(LIBS)
 	@echo "$(COLOR_GREEN)✓ chain_case_2_5_equivalence_tests built successfully$(COLOR_RESET)"
 
 # Phase 5 Day 4 V1: chain_work bit-equivalence smoke test.
-p2p14_lock_inversion_tsan_tests: $(CORE_OBJECTS) $(OBJ_DIR)/test/p2p14_lock_inversion_tsan_tests.o $(DILITHIUM_OBJECTS) $(CHIAVDF_OBJECTS)
+# L5 R3: links TEST_HOOKS_CORE_OBJECTS, not CORE_OBJECTS -- the harness calls
+# CChainState::SetTestConnectTipOverride, which dc84d6ba compiled out of the
+# production chain.o (this target did not link on this branch before). Only chain.o
+# and tx_validation.o are swapped; block_processing.o stays the production object
+# (no pause hooks), which is what the invalidate-if arm wants.
+p2p14_lock_inversion_tsan_tests: $(TEST_HOOKS_CORE_OBJECTS) $(OBJ_DIR)/test/p2p14_lock_inversion_tsan_tests.o $(DILITHIUM_OBJECTS) $(CHIAVDF_OBJECTS) | libzmq
 	@echo "$(COLOR_BLUE)[LINK]$(COLOR_RESET) $@"
 	@$(CXX) $(CXXFLAGS) -o $@ $^ $(LDFLAGS) $(LIBS)
 	@echo "$(COLOR_GREEN)+ p2p14_lock_inversion_tsan_tests built successfully$(COLOR_RESET)"
+
+# NETH-4 fold R3 (design 5.4): the fork stage lock <-> cs_main order, TSan harness.
+# Same link line as p2p14_lock_inversion_tsan_tests. MANUAL, Linux-only (TSAN=1, setarch -R):
+#     make TSAN=1 -j8 fork_stage_lock_order_tsan_tests
+#     make check-fork-stage-tsan
+fork_stage_lock_order_tsan_tests: $(TEST_HOOKS_CORE_OBJECTS) $(OBJ_DIR)/test/fork_stage_lock_order_tsan_tests.o $(DILITHIUM_OBJECTS) $(CHIAVDF_OBJECTS) | libzmq
+	@echo "$(COLOR_BLUE)[LINK]$(COLOR_RESET) $@"
+	@$(CXX) $(CXXFLAGS) -o $@ $^ $(LDFLAGS) $(LIBS)
+	@echo "$(COLOR_GREEN)+ fork_stage_lock_order_tsan_tests built successfully$(COLOR_RESET)"
+
+.PHONY: check-fork-stage-tsan
+check-fork-stage-tsan:
+	@bash scripts/run_fork_stage_lock_order_tsan.sh
+
+# ForkCandidate::GetExpectedHashAtHeight against UpdateExpectedHash, TSan harness. MANUAL, Linux-only
+# (TSAN=1, setarch -R), same class as check-fork-stage-tsan:
+#     make TSAN=1 -j8 fork_candidate_expected_hash_tsan_tests
+#     make check-fork-candidate-hash-tsan
+fork_candidate_expected_hash_tsan_tests: $(CORE_OBJECTS) $(OBJ_DIR)/test/fork_candidate_expected_hash_tsan_tests.o $(DILITHIUM_OBJECTS) $(CHIAVDF_OBJECTS) | libzmq
+	@echo "$(COLOR_BLUE)[LINK]$(COLOR_RESET) $@"
+	@$(CXX) $(CXXFLAGS) -o $@ $^ $(LDFLAGS) $(LIBS)
+	@echo "$(COLOR_GREEN)+ fork_candidate_expected_hash_tsan_tests built successfully$(COLOR_RESET)"
+
+.PHONY: check-fork-candidate-hash-tsan
+check-fork-candidate-hash-tsan:
+	@bash scripts/run_fork_candidate_expected_hash_tsan.sh
 
 chain_work_smoke_tests: $(CORE_OBJECTS) $(OBJ_DIR)/test/chain_work_smoke_tests.o $(DILITHIUM_OBJECTS) $(CHIAVDF_OBJECTS)
 	@echo "$(COLOR_BLUE)[LINK]$(COLOR_RESET) $@"
@@ -1108,6 +1468,77 @@ CHAINSTATE_INTEGRITY_CORE_OBJECTS := \
 	$(filter-out $(OBJ_DIR)/node/utxo_set.o,$(CORE_OBJECTS)) \
 	$(INTEGRITY_TEST_FAULT_OBJ)
 
+# DILITHION_TEST_HOOKS recompile of chain.cpp (see TEST_HOOKS_CORE_OBJECTS near
+# the top of this file). Same flags as the generic src/%.o rule PLUS the macro,
+# so the object is the production chain.o plus ONLY the guarded test-only
+# setters/consult sites. Distinct .o name so it never collides with the
+# generic rule's output.
+$(TEST_HOOKS_CHAIN_OBJ): src/consensus/chain.cpp | $(OBJ_DIR)/consensus
+	@echo "$(COLOR_BLUE)[CXX]$(COLOR_RESET)  $< (DILITHION_TEST_HOOKS enabled, test-only)"
+	@$(CXX) $(CXXFLAGS) $(CONSENSUS_CXXFLAGS) -DDILITHION_TEST_HOOKS $(INCLUDES) -c $< -o $@
+
+$(TEST_HOOKS_TXV_OBJ): src/consensus/tx_validation.cpp | $(OBJ_DIR)/consensus
+	@echo "$(COLOR_BLUE)[CXX]$(COLOR_RESET)  $< (DILITHION_TEST_HOOKS enabled, test-only)"
+	@$(CXX) $(CXXFLAGS) $(CONSENSUS_CXXFLAGS) -DDILITHION_TEST_HOOKS $(INCLUDES) -c $< -o $@
+
+$(TEST_HOOKS_STARTUP_REJUDGE_OBJ): src/node/startup_rejudge.cpp | $(OBJ_DIR)/node
+	@echo "$(COLOR_BLUE)[CXX]$(COLOR_RESET)  $< (DILITHION_TEST_HOOKS enabled, test-only)"
+	@$(CXX) $(CXXFLAGS) $(CONSENSUS_CXXFLAGS) -DDILITHION_TEST_HOOKS $(INCLUDES) -c $< -o $@
+
+# Prove the PRODUCTION binary carries none of the test-override setters.
+# `nm` on the unstripped link output; the grep set is every test-only setter
+# name (mangled names contain them verbatim; SetTestVDFRefetchInterval, SetTestSkipReplacementProofGate and SetTestConnectSkipObserver added
+# with the DilV window-rule repair, defined only under DILITHION_TEST_HOOKS). NON-VACUOUS: the positive control
+# requires CChainState::ConnectTip to be present, so a stripped, empty, or
+# mis-targeted binary FAILS instead of passing on "no symbols found".
+# Usage: make check-no-test-hooks [NODE_BIN=dilv-node]. Tag-build workflows
+# run it right after the consensus security suites, before packaging.
+# (.exe is probed FIRST: MSYS2's `[ -f dilithion-node ]` is true via exe-magic
+# but binutils nm wants the real filename.)
+NODE_BIN ?= dilithion-node
+NM ?= nm
+.PHONY: check-no-test-hooks
+check-no-test-hooks:
+	@bin=""; for c in "$(NODE_BIN).exe" "$(NODE_BIN)"; do [ -f "$$c" ] && { bin="$$c"; break; }; done; \
+	[ -n "$$bin" ] || { echo "$(COLOR_RED)check-no-test-hooks: $(NODE_BIN) not built$(COLOR_RESET)"; exit 1; }; \
+	syms=$$($(NM) "$$bin"); \
+	printf '%s\n' "$$syms" | grep -q 'CChainState.*ConnectTip' || { echo "$(COLOR_RED)check-no-test-hooks: positive control failed -- CChainState::ConnectTip not visible in $$bin (stripped? wrong binary?). Cannot prove absence.$(COLOR_RESET)"; exit 1; }; \
+	printf '%s\n' "$$syms" | grep -E 'SetTest(ConnectTip|DisconnectTip|WriteBestBlock|ReadBlock)Override|SetTestAllowConnectWithoutUTXOSet|SetTestStoredBytesPause|SetTestIdentity(Verdict|Action)Pause|SetTestTxInputsPause|SetTestVersionNonceEntropyFailure|SetTestVDFRefetchInterval|SetTestConnectSkipObserver|SetTestSkipReplacementProofGate|SetTestOverrideReportsFactUnavailable|SetTestProofGateUnavailable|SetTestBlockIndexWriteVeto|SetTestEnterDisconnectPhaseOverride|SetStartupRejudgeSeamsForTest|SetStopStepSeam|SetGetHeadersSendHookForTest|TestOnlyResetOwedStampClears|TestOnlyExpireOwedStampClearsTick' ; rc=$$?; \
+	case $$rc in \
+	  0) echo "$(COLOR_RED)check-no-test-hooks: FAIL -- $$bin contains a test-override setter (DILITHION_TEST_HOOKS / DILITHION_SHUTDOWN_STEP_SEAM leaked into production)$(COLOR_RESET)"; exit 1;; \
+	  1) ;; \
+	  *) echo "$(COLOR_RED)check-no-test-hooks: FAIL -- grep errored (rc=$$rc) scanning symbols of $$bin; cannot prove absence$(COLOR_RESET)"; exit 1;; \
+	esac; \
+	for lit in '[unwind-test]' 'DILITHION_TEST_UNWIND'; do \
+	  grep -a -q -F "$$lit" "$$bin"; rc=$$?; \
+	  case $$rc in \
+	    0) echo "$(COLOR_RED)check-no-test-hooks: FAIL -- $$bin contains the unwind-seam string '$$lit' (DILITHION_SHUTDOWN_UNWIND_SEAM leaked into production; the setter-symbol scan cannot see inline seam code)$(COLOR_RESET)"; exit 1;; \
+	    1) ;; \
+	    *) echo "$(COLOR_RED)check-no-test-hooks: FAIL -- grep errored (rc=$$rc) scanning $$bin for '$$lit'; cannot prove absence$(COLOR_RESET)"; exit 1;; \
+	  esac; \
+	done; \
+	grep -a -q -F 'PEER_DL_CLOCK_TEST_MODE_ENABLED' "$$bin"; rc=$$?; \
+	case $$rc in \
+	  0) echo "$(COLOR_RED)check-no-test-hooks: FAIL -- $$bin contains the download-clock test-mode marker (PeerDownloadClockTestMode::Enable() reached production)$(COLOR_RESET)"; exit 1;; \
+	  1) ;; \
+	  *) echo "$(COLOR_RED)check-no-test-hooks: FAIL -- grep errored (rc=$$rc) scanning $$bin for the download-clock test-mode marker; cannot prove absence$(COLOR_RESET)"; exit 1;; \
+	esac; \
+	ubin=""; for c in "$(NODE_BIN)-unwindtest.exe" "$(NODE_BIN)-unwindtest"; do [ -f "$$c" ] && { ubin="$$c"; break; }; done; \
+	if [ -n "$$ubin" ]; then \
+	  for lit in '[unwind-test]' 'DILITHION_TEST_UNWIND'; do \
+	    grep -a -q -F "$$lit" "$$ubin"; rc=$$?; \
+	    case $$rc in \
+	      0) ;; \
+	      1) echo "$(COLOR_RED)check-no-test-hooks: string-guard positive control failed -- '$$lit' not found in $$ubin, so the absence check above proves nothing$(COLOR_RESET)"; exit 1;; \
+	      *) echo "$(COLOR_RED)check-no-test-hooks: string-guard positive control FAIL -- grep errored (rc=$$rc) scanning $$ubin for '$$lit'$(COLOR_RESET)"; exit 1;; \
+	    esac; \
+	  done; \
+	  echo "check-no-test-hooks: unwind-seam string guard positive control OK ($$ubin carries both literals)"; \
+	else \
+	  echo "check-no-test-hooks: unwind-seam string guard positive control SKIPPED ($(NODE_BIN)-unwindtest not built here; it is enforced fail-closed by 'make shutdown_unwind_order_test' (script section 4), which CI runs)"; \
+	fi; \
+	echo "$(COLOR_GREEN)✓ check-no-test-hooks: $$bin has CChainState::ConnectTip and NO SetTest* / SetStopStepSeam symbol$(COLOR_RESET)"
+
 chainstate_integrity_tests: $(CHAINSTATE_INTEGRITY_CORE_OBJECTS) $(INTEGRITY_TEST_DRIVER_OBJ) $(DILITHIUM_OBJECTS) $(CHIAVDF_OBJECTS)
 	@echo "$(COLOR_BLUE)[LINK]$(COLOR_RESET) $@"
 	@$(CXX) $(CXXFLAGS) -o $@ $^ $(LDFLAGS) $(LIBS)
@@ -1116,7 +1547,7 @@ chainstate_integrity_tests: $(CHAINSTATE_INTEGRITY_CORE_OBJECTS) $(INTEGRITY_TES
 # v4.3.3 T1: synthetic regression harness for canary-3 reproduction +
 # F1-F6 invariants in port-path chain selection. See
 # src/test/port_chain_selector_invariants_tests.cpp for full context.
-port_chain_selector_invariants_tests: $(CORE_OBJECTS) $(OBJ_DIR)/test/port_chain_selector_invariants_tests.o $(DILITHIUM_OBJECTS) $(CHIAVDF_OBJECTS)
+port_chain_selector_invariants_tests: $(TEST_HOOKS_CORE_OBJECTS) $(OBJ_DIR)/test/port_chain_selector_invariants_tests.o $(DILITHIUM_OBJECTS) $(CHIAVDF_OBJECTS)
 	@echo "$(COLOR_BLUE)[LINK]$(COLOR_RESET) $@"
 	@$(CXX) $(CXXFLAGS) -o $@ $^ $(LDFLAGS) $(LIBS)
 	@echo "$(COLOR_GREEN)✓ port_chain_selector_invariants_tests built successfully$(COLOR_RESET)"
@@ -1166,10 +1597,32 @@ genesis_all_networks_tests: $(CORE_OBJECTS) $(OBJ_DIR)/test/genesis_all_networks
 # Phase 5 Day 5: regtest mode scaffold smoke test.
 # LP-10 A-9 (2026-09-08): TSan harness, concurrent-disconnect UAF. Build with
 # make TSAN=1 headerssync_disconnect_race_tsan  (Linux/WSL only; not MSYS2).
-headerssync_disconnect_race_tsan: $(CORE_OBJECTS) $(OBJ_DIR)/test/headerssync_disconnect_race_tsan.o $(DILITHIUM_OBJECTS) $(CHIAVDF_OBJECTS)
+headerssync_disconnect_race_tsan: $(CORE_OBJECTS) $(OBJ_DIR)/test/headerssync_disconnect_race_tsan.o $(DILITHIUM_OBJECTS) $(CHIAVDF_OBJECTS) | libzmq
 	@echo "$(COLOR_BLUE)[LINK]$(COLOR_RESET) $@"
 	@$(CXX) $(CXXFLAGS) -o $@ $^ $(LDFLAGS) $(LIBS)
 	@echo "$(COLOR_GREEN)✓ headerssync_disconnect_race_tsan built successfully$(COLOR_RESET)"
+
+# tx-index-pnext-race AC-4 (2026-09-18): TSan harness, the tx-index sync
+# thread against the real DisconnectTip pnext writer. Build with
+# make TSAN=1 tx_index_pnext_race_tsan  (Linux/WSL only; not MSYS2); run with
+# scripts/run_tx_index_pnext_race_tsan.sh (setarch -R, REACH guard, SUMMARY grep).
+# TSAN=1-only and NOT rostered (check_roster_completeness exempts it).
+tx_index_pnext_race_tsan: $(CORE_OBJECTS) $(OBJ_DIR)/test/tx_index_pnext_race_tsan.o $(DILITHIUM_OBJECTS) $(CHIAVDF_OBJECTS) | libzmq
+	@echo "$(COLOR_BLUE)[LINK]$(COLOR_RESET) $@"
+	@$(CXX) $(CXXFLAGS) -o $@ $^ $(LDFLAGS) $(LIBS)
+	@echo "$(COLOR_GREEN)+ tx_index_pnext_race_tsan built successfully$(COLOR_RESET)"
+
+# Activation-halt visibility (2026-09-18): TSan harness for
+# the halt-reason publication protocol (reason written BEFORE the latch is
+# release-stored; reader acquire-loads the latch). The observable is the
+# sanitizer report, so it is TSan-only and NOT rostered (see
+# scripts/check_roster_completeness.sh). Build with
+#   make TSAN=1 halt_reason_publication_tsan   (Linux/WSL only; not MSYS2)
+# then run under `setarch $(uname -m) -R`.
+halt_reason_publication_tsan: $(CORE_OBJECTS) $(OBJ_DIR)/test/halt_reason_publication_tsan.o $(DILITHIUM_OBJECTS) $(CHIAVDF_OBJECTS) | libzmq
+	@echo "$(COLOR_BLUE)[LINK]$(COLOR_RESET) $@"
+	@$(CXX) $(CXXFLAGS) -o $@ $^ $(LDFLAGS) $(LIBS)
+	@echo "$(COLOR_GREEN)✓ halt_reason_publication_tsan built successfully$(COLOR_RESET)"
 
 # LP-10 deliverable 0b (2026-09-08): gate arming + armed-value reaches the gate.
 headerssync_gate_arming_tests: $(CORE_OBJECTS) $(OBJ_DIR)/test/headerssync_gate_arming_tests.o $(DILITHIUM_OBJECTS) $(CHIAVDF_OBJECTS)
@@ -1217,7 +1670,7 @@ regtest_chainparams_smoke: $(CORE_OBJECTS) $(OBJ_DIR)/test/regtest_chainparams_s
 	@$(CXX) $(CXXFLAGS) -o $@ $^ $(LDFLAGS) $(LIBS)
 	@echo "$(COLOR_GREEN)✓ regtest_chainparams_smoke built successfully$(COLOR_RESET)"
 
-dna_serialization_test: $(CORE_OBJECTS) $(OBJ_DIR)/digital_dna/dna_serialization_test.o $(DILITHIUM_OBJECTS) $(CHIAVDF_OBJECTS)
+dna_serialization_test: $(CORE_OBJECTS) $(OBJ_DIR)/digital_dna/dna_serialization_test.o $(DILITHIUM_OBJECTS) $(CHIAVDF_OBJECTS) | libzmq
 	@echo "$(COLOR_BLUE)[LINK]$(COLOR_RESET) $@"
 	@$(CXX) $(CXXFLAGS) -o $@ $^ $(LDFLAGS) $(LIBS)
 	@echo "$(COLOR_GREEN)✓ dna_serialization_test built successfully$(COLOR_RESET)"
@@ -1227,7 +1680,7 @@ dna_p2p_test: $(CORE_OBJECTS) $(OBJ_DIR)/digital_dna/dna_p2p_test.o $(DILITHIUM_
 	@$(CXX) $(CXXFLAGS) -o $@ $^ $(LDFLAGS) $(LIBS)
 	@echo "$(COLOR_GREEN)✓ dna_p2p_test built successfully$(COLOR_RESET)"
 
-dna_detection_test: $(CORE_OBJECTS) $(OBJ_DIR)/digital_dna/dna_detection_test.o $(DILITHIUM_OBJECTS) $(CHIAVDF_OBJECTS)
+dna_detection_test: $(CORE_OBJECTS) $(OBJ_DIR)/digital_dna/dna_detection_test.o $(DILITHIUM_OBJECTS) $(CHIAVDF_OBJECTS) | libzmq
 	@echo "$(COLOR_BLUE)[LINK]$(COLOR_RESET) $@"
 	@$(CXX) $(CXXFLAGS) -o $@ $^ $(LDFLAGS) $(LIBS)
 	@echo "$(COLOR_GREEN)✓ dna_detection_test built successfully$(COLOR_RESET)"
@@ -1252,7 +1705,11 @@ vdf_test: $(CORE_OBJECTS) $(OBJ_DIR)/vdf/vdf_test.o $(DILITHIUM_OBJECTS) $(CHIAV
 	@$(CXX) $(CXXFLAGS) -o $@ $^ $(LDFLAGS) $(LIBS)
 	@echo "$(COLOR_GREEN)✓ vdf_test built successfully$(COLOR_RESET)"
 
-vdf_consensus_test: $(CORE_OBJECTS) $(OBJ_DIR)/vdf/vdf_consensus_test.o $(DILITHIUM_OBJECTS) $(CHIAVDF_OBJECTS)
+# TEST_HOOKS_CORE_OBJECTS (chain.o -> chain_testhooks.o): the LP-4 order arm
+# drives ConnectTip with no UTXO set via SetTestAllowConnectWithoutUTXOSet,
+# whose setter is defined only under DILITHION_TEST_HOOKS. No override slot is
+# set, so every other ConnectTip case runs the production code path unchanged.
+vdf_consensus_test: $(TEST_HOOKS_CORE_OBJECTS) $(OBJ_DIR)/vdf/vdf_consensus_test.o $(DILITHIUM_OBJECTS) $(CHIAVDF_OBJECTS)
 	@echo "$(COLOR_BLUE)[LINK]$(COLOR_RESET) $@"
 	@$(CXX) $(CXXFLAGS) -o $@ $^ $(LDFLAGS) $(LIBS)
 	@echo "$(COLOR_GREEN)✓ vdf_consensus_test built successfully$(COLOR_RESET)"
@@ -1281,7 +1738,7 @@ test_passphrase_validator: $(OBJ_DIR)/wallet/passphrase_validator.o $(OBJ_DIR)/r
 	@echo "$(COLOR_BLUE)[LINK]$(COLOR_RESET) $@"
 	@$(CXX) $(CXXFLAGS) -o $@ $^ $(LDFLAGS) $(LIBS)
 
-validate_crypto: validate_crypto.o $(OBJ_DIR)/crypto/hmac_sha3.o $(OBJ_DIR)/crypto/pbkdf2_sha3.o $(OBJ_DIR)/crypto/sha3.o $(DILITHIUM_OBJECTS)
+validate_crypto: validate_crypto.o $(OBJ_DIR)/crypto/hmac_sha3.o $(OBJ_DIR)/crypto/pbkdf2_sha3.o $(OBJ_DIR)/crypto/sha3.o $(DILITHIUM_OBJECTS) | libzmq
 	@echo "$(COLOR_BLUE)[LINK]$(COLOR_RESET) $@"
 	@$(CXX) $(CXXFLAGS) -o $@ $^ $(LDFLAGS) $(LIBS)
 
@@ -1300,12 +1757,47 @@ four_node_test:
 # Regression: an unreadable wallet.dat must never be overwritten by the
 # create-new-wallet path. Drives the real binaries, so both are built first.
 # BOTH node binaries own a wallet and both carried the bug — see the script
-# header for the v4.5.0 incident this pins.
+# header for the wallet-load case this pins.
 .PHONY: wallet_load_guard_test
 wallet_load_guard_test: dilithion-node dilv-node
 	@echo "$(COLOR_BLUE)[TEST]$(COLOR_RESET) unreadable-wallet preservation guard (scripts/wallet_load_guard_test.sh)"
 	@bash scripts/wallet_load_guard_test.sh
 	@echo "$(COLOR_GREEN)✓ wallet_load_guard_test passed$(COLOR_RESET)"
+
+# K-WF v14 Q5: a wallet made by a NEWER Dilithion (DILWLT08) stops the node with
+# one plain message and changes nothing. Script-driven, both real binaries.
+.PHONY: wallet_newer_format_test
+wallet_newer_format_test: dilithion-node dilv-node
+	@echo "$(COLOR_BLUE)[TEST]$(COLOR_RESET) newer-format wallet message (scripts/wallet_newer_format_test.sh)"
+	@bash scripts/wallet_newer_format_test.sh
+	@echo "$(COLOR_GREEN)✓ wallet_newer_format_test passed$(COLOR_RESET)"
+
+# v4.6.0 lane E fold (E1/E2): the UNWIND order on the real binaries. Each node
+# main is compiled a second time with DILITHION_SHUTDOWN_UNWIND_SEAM into a
+# *-unwindtest binary that can leave main's try-scope right after the RPC
+# server starts -- by an early return or an exception (env
+# DILITHION_TEST_UNWIND=return|throw) -- with every CNode* holder live. No real
+# input exits there and none throws, so the seam is the only way to drive both
+# exits on both binaries. The script pins the order in the node's own output
+# and proves the PRODUCTION binaries carry no seam. TEST BINARIES ONLY: never
+# packaged.
+$(OBJ_DIR)/node/%-node_unwindtest.o: src/node/%-node.cpp | $(OBJ_DIR)/node
+	@echo "$(COLOR_BLUE)[CXX]$(COLOR_RESET)  $< (unwind seam, test-only)"
+	@$(CXX) $(CXXFLAGS) $(CONSENSUS_CXXFLAGS) -DDILITHION_SHUTDOWN_UNWIND_SEAM $(INCLUDES) -c $< -o $@
+
+dilithion-node-unwindtest: $(CORE_OBJECTS) $(OBJ_DIR)/node/dilithion-node_unwindtest.o $(DILITHIUM_OBJECTS) $(CHIAVDF_OBJECTS) | libzmq
+	@echo "$(COLOR_BLUE)[LINK]$(COLOR_RESET) $@ (test-only)"
+	@$(CXX) $(CXXFLAGS) -o $@ $^ $(LDFLAGS) $(LIBS)
+
+dilv-node-unwindtest: $(CORE_OBJECTS) $(OBJ_DIR)/node/dilv-node_unwindtest.o $(DILITHIUM_OBJECTS) $(CHIAVDF_OBJECTS) | libzmq
+	@echo "$(COLOR_BLUE)[LINK]$(COLOR_RESET) $@ (test-only)"
+	@$(CXX) $(CXXFLAGS) -o $@ $^ $(LDFLAGS) $(LIBS)
+
+.PHONY: shutdown_unwind_order_test
+shutdown_unwind_order_test: dilithion-node dilv-node dilithion-node-unwindtest dilv-node-unwindtest
+	@echo "$(COLOR_BLUE)[TEST]$(COLOR_RESET) unwind shutdown order on both node binaries (scripts/shutdown_unwind_order_test.sh)"
+	@bash scripts/shutdown_unwind_order_test.sh
+	@echo "$(COLOR_GREEN)✓ shutdown_unwind_order_test passed$(COLOR_RESET)"
 
 # ============================================================================
 # Boost Unit Test Binaries
@@ -1325,6 +1817,15 @@ BOOST_TEST_OBJECTS := $(OBJ_DIR)/test/test_dilithion.o \
 	$(OBJ_DIR)/test/transaction_tests.o \
 	$(OBJ_DIR)/test/block_tests.o \
 	$(OBJ_DIR)/test/util_tests.o \
+	$(OBJ_DIR)/test/base58_tests.o \
+	$(OBJ_DIR)/test/dna_push_cadence_tests.o \
+	$(OBJ_DIR)/test/test_log_knob_tests.o \
+	$(OBJ_DIR)/test/rpc_client_ip_tests.o \
+	$(OBJ_DIR)/test/rpc_miner_page_tests.o \
+	$(OBJ_DIR)/test/rpc_limiter_unknown_method_tests.o \
+	$(OBJ_DIR)/test/rpc_limiter_shed_tests.o \
+	$(OBJ_DIR)/test/rpc_token_page_gate_tests.o \
+	$(OBJ_DIR)/test/net_hygiene_tests.o \
 	$(OBJ_DIR)/test/mnemonic_tests.o \
 	$(OBJ_DIR)/test/hd_derivation_tests.o \
 	$(OBJ_DIR)/test/wallet_hd_tests.o \
@@ -1334,7 +1835,16 @@ BOOST_TEST_OBJECTS := $(OBJ_DIR)/test/test_dilithion.o \
 	$(OBJ_DIR)/test/difficulty_tests.o \
 	$(OBJ_DIR)/test/validation_integration_tests.o \
 	$(OBJ_DIR)/test/consensus_validation_tests.o \
+	$(OBJ_DIR)/test/malleability_tests.o \
 	$(OBJ_DIR)/test/utxo_tests.o \
+	$(OBJ_DIR)/test/connect_checks_tests.o \
+	$(OBJ_DIR)/test/reserved_range_policy_tests.o \
+	$(OBJ_DIR)/test/coinbase_maturity_activation_tests.o \
+	$(OBJ_DIR)/test/rpc_default_credential_tests.o \
+	$(OBJ_DIR)/test/vdf_connect_tests.o \
+	$(OBJ_DIR)/test/connect_gate_wiring_tests.o \
+	$(OBJ_DIR)/test/vdf_window_rules_tests.o \
+	$(OBJ_DIR)/test/vdf_window_reorg_repair_tests.o \
 	$(OBJ_DIR)/test/tx_validation_tests.o \
 	$(OBJ_DIR)/test/phase4_5_consensus_fixes_tests.o \
 	$(OBJ_DIR)/test/sighash_preimage_tests.o \
@@ -1344,13 +1854,18 @@ BOOST_TEST_OBJECTS := $(OBJ_DIR)/test/test_dilithion.o \
 	$(OBJ_DIR)/test/fork_detection_tests.o \
 	$(OBJ_DIR)/test/tx_index_tests.o \
 	$(OBJ_DIR)/test/tx_index_integration_tests.o \
+	$(OBJ_DIR)/test/rest_api_tests.o \
 	$(OBJ_DIR)/test/tx_hash_cache_race_tests.o \
+	$(OBJ_DIR)/test/block_hash_cache_race_tests.o \
 	$(OBJ_DIR)/test/coinstatsindex_tests.o \
 	$(OBJ_DIR)/test/coinstatsindex_integration_tests.o \
 	$(OBJ_DIR)/test/mempool_persist_tests.o \
 	$(OBJ_DIR)/test/mempool_shutdown_wakeup_tests.o \
 	$(OBJ_DIR)/test/testmempoolaccept_tests.o \
 	$(OBJ_DIR)/test/rpc_small_cluster_tests.o \
+	$(OBJ_DIR)/test/rpc_envelope_tests.o \
+	$(OBJ_DIR)/test/rpc_amount_tests.o \
+	$(OBJ_DIR)/test/wallet_largesend_tests.o \
 	$(OBJ_DIR)/test/undo_data_tests.o \
 	$(OBJ_DIR)/test/fee_estimator_tests.o \
 	$(OBJ_DIR)/test/fee_persist_tests.o \
@@ -1360,12 +1875,222 @@ BOOST_TEST_OBJECTS := $(OBJ_DIR)/test/test_dilithion.o \
 	$(OBJ_DIR)/test/wf1_host_endian_differential_test.o \
 	$(OBJ_DIR)/test/miner_nonce_write_tests.o \
 	$(OBJ_DIR)/test/chain_tips_cache_invalidation_tests.o \
+	$(OBJ_DIR)/test/reorg_depth_cap_tests.o \
+	$(OBJ_DIR)/test/reorg_belt_rebuild_flag_tests.o \
+	$(OBJ_DIR)/test/process_new_block_fixture_tests.o \
+	$(OBJ_DIR)/test/block_release_hash_match_tests.o \
+	$(OBJ_DIR)/test/fork_cancel_work_gate_tests.o \
+	$(OBJ_DIR)/test/reject_notice_tests.o \
+	$(OBJ_DIR)/test/logging_size_tests.o \
+	$(OBJ_DIR)/test/chain_migration_tests.o \
+	$(OBJ_DIR)/test/digital_dna_rpc_tests.o \
+	$(OBJ_DIR)/test/fdset_guard_tests.o \
+	$(OBJ_DIR)/test/p2p_size_cap_tests.o \
+	$(OBJ_DIR)/test/tx_relay_bounds_tests.o \
 	$(OBJ_DIR)/test/block_index_getancestor_skip_tests.o \
+	$(OBJ_DIR)/test/getheaders_reply_tests.o \
+	$(OBJ_DIR)/test/scoped_chain_params_tests.o \
+	$(OBJ_DIR)/test/activation_gate_tests.o \
+	$(OBJ_DIR)/test/chainparams_regtest_selfconsistent_tests.o \
+	$(OBJ_DIR)/test/headers_manager_activation_work_tests.o \
+	$(OBJ_DIR)/test/headers_manager_backfill_tests.o \
+	$(OBJ_DIR)/test/ibd_fetch_base_tests.o \
+	$(OBJ_DIR)/test/hostloop_tests.o \
+	$(OBJ_DIR)/test/v452_connect_checks_oracle.o \
+	$(OBJ_DIR)/test/v453_connect_checks_oracle.o \
+	$(OBJ_DIR)/test/shutdown_order_tests.o \
+	$(OBJ_DIR)/test/inflight_timeout_tests.o \
+	$(OBJ_DIR)/test/peer_download_clock_tests.o \
+	$(OBJ_DIR)/test/d5_wire_tests.o \
+	$(OBJ_DIR)/test/send_buffer_backpressure_tests.o \
+	$(OBJ_DIR)/test/d5_evidence_tests.o \
+	$(OBJ_DIR)/test/p2p_gate_tests.o \
 	$(CRYPTO_PROPERTY_OBJECTS)
+
+# ----------------------------------------------------------------------------
+# Friend seam, TEST BUILDS ONLY (DILITHION_CONNMAN_FDSET_TEST_ACCESS).
+# connman.h declares `friend struct CConnmanFdSetTestAccess;` only under this
+# macro, so every production object (dilithion-node, dilv-node, tools, standalone
+# harnesses) sees a CConnman with NO friend — the cs_headers census premise
+# (scripts/check-tip-notify-drain.sh §5). fdset_guard_tests.cpp needs the friend
+# to exercise descriptor-range handling in the private select path.
+#
+# ODR: a class whose definition differs between TUs by a friend is ill-formed
+# NDR, so the macro is NOT flipped for the one test file. EVERY TU in
+# test_dilithion's link line that includes net/connman.h (checked 2026-09-13 with
+# g++ -MM over all 202 src TUs on the line, cross-checked by grep: 16 — 11 CORE,
+# 5 test; no header includes connman.h and no include is platform-conditional)
+# is recompiled with the macro into a distinct *_fdsettest.o and substituted, so
+# test_dilithion carries ONE CConnman definition. Same shape as
+# DILITHION_ENABLE_FAULT_INJECTION (utxo_set.o) and DILITHION_TEST_HOOKS (chain.o).
+# Completeness is enforced at link time from the .d files (FDSET_SEAM_ODR_CHECK):
+# a new includer of connman.h that is not listed here fails the link.
+# 2026-09-24: src/test/rpc_envelope_tests.cpp added (its disconnectnode arm
+# needs a CConnman) -- 17 includers: 11 CORE, 6 test.
+# 2026-09-24 (v4.6.0 lane E): src/test/shutdown_order_tests.cpp added (its
+# NodeContext::Shutdown arm needs a CConnman) -- 18 includers: 11 CORE, 7 test.
+# 2026-09-26 (v4.6.0 lane T): src/test/block_release_hash_match_tests.cpp added (its
+# synced-branch orphan arm needs a CConnman) -- 19 includers: 11 CORE, 8 test.
+# 2026-09-27 (v4.6.0 lane W): src/test/vdf_window_reorg_repair_tests.cpp added (its
+# ProcessNewBlock arms construct a NodeContext) -- 20 includers: 11 CORE, 9 test
+# (recounted from FDSET_TEST_ACCESS_SOURCES below at the lane W / RC merge).
+# 2026-10-09 (v4.6.0 NETH-4): src/test/fork_cancel_work_gate_tests.cpp added (its
+# ProcessNewBlock arms construct a NodeContext) -- 21 includers: 11 CORE, 10 test.
+# 2026-10-27 (v4.6.0 NETH-2): src/test/send_buffer_backpressure_tests.cpp added (it runs the
+# production socket and message-handler passes of a CConnman) -- 21 includers: 11 CORE, 10 test.
+# 2026-10-30 (combined-r2): 26 includers: 11 CORE, 15 test (recounted from
+# FDSET_TEST_ACCESS_SOURCES below after both lanes merged).
+# 2026-10-31 (v4.6.0 NETH-2 fold 6b): src/test/vdf_connect_tests.cpp added (its headers arms run
+# ProcessHeaders against a live CConnman) -- 26 sources listed: 11 CORE, 15 test.
+# 2026-11-01 (combined-r4): the NETH-2 fold 6b branch merged with the list above, which already
+# carries fork_cancel_work_gate_tests.cpp -- 27 sources listed, each once: 11 CORE, 16 test
+# (recounted from FDSET_TEST_ACCESS_SOURCES below after the merge).
+# 2026-11-01 (combined-r4): the TXRELAY branch merged. It adds src/test/tx_relay_bounds_tests.cpp (its
+# arms run the real inv handler and the disconnect fan-out against a live CConnman) -- 28 sources
+# listed, each once: 11 CORE, 17 test (recounted from FDSET_TEST_ACCESS_SOURCES below after the merge).
+# 2026-11-06 (v4.6.0 headers/fetch base): src/test/ibd_fetch_base_tests.cpp added (it registers peers in a live
+# CConnman and drives FetchBlocks) -- 29 sources listed, each once: 11 CORE, 18 test.
+# 2026-11-16 (v4.6.0 HOSTLOOP C1): src/test/hostloop_tests.cpp added (it registers peers in a live CConnman and
+# drives FetchBlocks) -- 30 sources listed, each once: 11 CORE, 19 test.
+# ----------------------------------------------------------------------------
+FDSET_TEST_ACCESS_DEFINE := -DDILITHION_CONNMAN_FDSET_TEST_ACCESS
+FDSET_TEST_ACCESS_SOURCES := \
+	src/core/node_context.cpp \
+	src/digital_dna/digital_dna_rpc.cpp \
+	src/net/net.cpp \
+	src/net/peers.cpp \
+	src/net/async_broadcaster.cpp \
+	src/net/headers_manager.cpp \
+	src/net/feeler.cpp \
+	src/net/connman.cpp \
+	src/node/block_processing.cpp \
+	src/node/ibd_coordinator.cpp \
+	src/rpc/server.cpp \
+	src/test/ibd_coordinator_tests.cpp \
+	src/test/ibd_functional_tests.cpp \
+	src/test/ibd_fetch_base_tests.cpp \
+	src/test/hostloop_tests.cpp \
+	src/test/reorg_belt_rebuild_flag_tests.cpp \
+	src/test/process_new_block_fixture_tests.cpp \
+	src/test/block_release_hash_match_tests.cpp \
+	src/test/fork_cancel_work_gate_tests.cpp \
+	src/test/fdset_guard_tests.cpp \
+	src/test/p2p_size_cap_tests.cpp \
+	src/test/tx_relay_bounds_tests.cpp \
+	src/test/rpc_envelope_tests.cpp \
+	src/test/shutdown_order_tests.cpp \
+	src/test/inflight_timeout_tests.cpp \
+	src/test/peer_download_clock_tests.cpp \
+	src/test/d5_wire_tests.cpp \
+	src/test/send_buffer_backpressure_tests.cpp \
+	src/test/vdf_connect_tests.cpp \
+	src/test/vdf_window_reorg_repair_tests.cpp
+FDSET_TEST_ACCESS_PLAIN_OBJS := $(FDSET_TEST_ACCESS_SOURCES:src/%.cpp=$(OBJ_DIR)/%.o)
+FDSET_TEST_ACCESS_OBJS := $(FDSET_TEST_ACCESS_SOURCES:src/%.cpp=$(OBJ_DIR)/%_fdsettest.o)
+# Same flags as the generic src/%.o rule (and the $(OBJ_DIR)/test/%.o -UNDEBUG
+# override still matches the test ones) PLUS the macro. Distinct names: never
+# collides with the production objects.
+$(OBJ_DIR)/%_fdsettest.o: src/%.cpp | $(OBJ_DIR)/core $(OBJ_DIR)/digital_dna $(OBJ_DIR)/net $(OBJ_DIR)/node $(OBJ_DIR)/rpc $(OBJ_DIR)/test
+	@echo "$(COLOR_BLUE)[CXX]$(COLOR_RESET)  $< (fdset friend seam, test-only)"
+	@$(CXX) $(CXXFLAGS) $(CONSENSUS_CXXFLAGS) $(FDSET_TEST_ACCESS_DEFINE) $(FDSET_OBJ_TEST_HOOKS) $(SHUTDOWN_STEP_SEAM_DEFINE) $(INCLUDES) -c $< -o $@
+
+# The stored-bytes protocol's pause seam (SetTestStoredBytesPause, contract
+# Amendment L1-D interleaving arms) is compiled ONLY into test_dilithion's
+# object of block_processing.cpp, with the same DILITHION_TEST_HOOKS macro as
+# chain_testhooks.o. The production block_processing.o has no definition, and
+# `make check-no-test-hooks` checks the node binary for the symbol.
+$(OBJ_DIR)/node/block_processing_fdsettest.o: FDSET_OBJ_TEST_HOOKS := -DDILITHION_TEST_HOOKS
+
+# SetTestVersionNonceEntropyFailure (net.cpp, HYG R2-3): same macro, test_dilithion's
+# net object only; the production net.o has no definition.
+$(OBJ_DIR)/net/net_fdsettest.o: FDSET_OBJ_TEST_HOOKS := -DDILITHION_TEST_HOOKS
+
+# The GETHEADERS send seam (CHeadersManager::SetGetHeadersSendHookForTest, POLLGAP): same macro, test_dilithion's
+# headers_manager object only; the production headers_manager.o has no definition.
+$(OBJ_DIR)/net/headers_manager_fdsettest.o: FDSET_OBJ_TEST_HOOKS := -DDILITHION_TEST_HOOKS
+# The test TU sees the seam declarations (net.h guards them under the macro).
+$(OBJ_DIR)/test/net_hygiene_tests.o: CXXFLAGS += -DDILITHION_TEST_HOOKS
+
+# v4.6.0 lane E fold: shutdown_order_tests drives NodeContext::StopProducers()
+# through a STEP SEAM (it records the step order and injects a failed stop,
+# E4/E5). test_dilithion's node_context object is the only one compiled with
+# it: the seam is a file-static in node_context.cpp (no class-layout change,
+# so no ODR split), its setter is declared everywhere but DEFINED only here,
+# and `make check-no-test-hooks` proves the node binaries carry no such symbol.
+$(OBJ_DIR)/core/node_context_fdsettest.o: SHUTDOWN_STEP_SEAM_DEFINE := -DDILITHION_SHUTDOWN_STEP_SEAM
+
+TEST_DILITHION_LINK_OBJECTS := \
+	$(filter-out $(FDSET_TEST_ACCESS_PLAIN_OBJS),$(BOOST_TEST_OBJECTS) $(TEST_HOOKS_CORE_OBJECTS)) \
+	$(FDSET_TEST_ACCESS_OBJS)
+
+# Link-time ODR completeness control: every first-party object in the link whose
+# dependency file names net/connman.h MUST be an *_fdsettest.o. A missing .d is
+# UNMEASURED and fails too. Third-party objects (depends/, chiavdf) are exempt:
+# they are compiled without -MMD and cannot include a src/ header.
+# Usage in a recipe: $(call FDSET_SEAM_ODR_CHECK,<objects>)
+# The loop itself is scripts/check_fdset_seam_odr.sh. It used to be a multi-line shell
+# define here; with the full object list that is ~8.8 KB on one command line, which
+# mingw32-make passes to sh truncated, so the Windows release builds died in the
+# test_dilithion recipe ("syntax error: unexpected end of file from `for' command").
+# The list goes to a file instead, written by one short `printf >>` recipe line per
+# 40 objects (FDSET_ODR_SLICE; the longest object path is 58 characters, so a line is
+# about 2.4 KB), and the script is told how many objects the link has, so a missing,
+# empty or short list fails. The ten slices hold 400 objects (236 today); past that
+# the script fails and names the fix. Not $(file ...): GNU make 3.81, the make on the
+# macOS release runners, has no such function and expands it to nothing, and the
+# script then never got a list (scripts/check_makefile_make381.sh guards this class).
+# Every line below is plain GNU make 3.81. One list file per target ($@) keeps
+# parallel runs apart.
+FDSET_ODR_LIST = $(OBJ_DIR)/.fdset-odr.$(subst /,_,$@).list
+FDSET_ODR_OBJS = $(filter $(OBJ_DIR)/%,$(filter-out $(OBJ_DIR)/chiavdf/%,$(1)))
+FDSET_ODR_SLICE = printf '%s\n' $(wordlist $(1),$(2),$(call FDSET_ODR_OBJS,$(3))) >> $(FDSET_ODR_LIST)
+define FDSET_SEAM_ODR_CHECK
+mkdir -p $(OBJ_DIR) && rm -f $(FDSET_ODR_LIST)
+$(call FDSET_ODR_SLICE,1,40,$(1))
+$(call FDSET_ODR_SLICE,41,80,$(1))
+$(call FDSET_ODR_SLICE,81,120,$(1))
+$(call FDSET_ODR_SLICE,121,160,$(1))
+$(call FDSET_ODR_SLICE,161,200,$(1))
+$(call FDSET_ODR_SLICE,201,240,$(1))
+$(call FDSET_ODR_SLICE,241,280,$(1))
+$(call FDSET_ODR_SLICE,281,320,$(1))
+$(call FDSET_ODR_SLICE,321,360,$(1))
+$(call FDSET_ODR_SLICE,361,400,$(1))
+bash scripts/check_fdset_seam_odr.sh $(FDSET_ODR_LIST) $(words $(call FDSET_ODR_OBJS,$(1))) "$(COLOR_RED)" "$(COLOR_RESET)"
+endef
+
+# CNode lifetime regression arms (CNODE-LIFETIME-WINDOW-IN-NORMAL-OPERATION).
+# TEST-ONLY, standalone, NOT rostered: the verdict is a sanitizer report, so it is
+# only meaningful when built with -fsanitize=address or TSAN=1 on Linux
+# (scripts/cnode_uaf_arms.sh is the driver). It reaches the private
+# CConnman::DisconnectNodes through the existing friend seam, so every
+# connman.h includer on its link line is the *_fdsettest.o recompile (same ODR
+# rule as test_dilithion, enforced by FDSET_SEAM_ODR_CHECK).
+CNODE_UAF_CORE_FDSET_SOURCES := $(filter-out src/test/%,$(FDSET_TEST_ACCESS_SOURCES))
+CNODE_UAF_LINK_OBJECTS := \
+	$(filter-out $(CNODE_UAF_CORE_FDSET_SOURCES:src/%.cpp=$(OBJ_DIR)/%.o),$(CORE_OBJECTS)) \
+	$(CNODE_UAF_CORE_FDSET_SOURCES:src/%.cpp=$(OBJ_DIR)/%_fdsettest.o) \
+	$(OBJ_DIR)/test/cnode_uaf_arms_fdsettest.o
+cnode_uaf_arms: $(CNODE_UAF_LINK_OBJECTS) $(DILITHIUM_OBJECTS) $(CHIAVDF_OBJECTS) | libzmq
+	@$(call FDSET_SEAM_ODR_CHECK,$(filter %.o,$^))
+	@echo "$(COLOR_BLUE)[LINK]$(COLOR_RESET) $@"
+	@$(CXX) $(CXXFLAGS) -o $@ $^ $(LDFLAGS) $(LIBS)
+	@echo "$(COLOR_GREEN)+ cnode_uaf_arms built successfully$(COLOR_RESET)"
+
+.PHONY: check-fdset-seam-odr
+check-fdset-seam-odr:
+	@$(call FDSET_SEAM_ODR_CHECK,$(TEST_DILITHION_LINK_OBJECTS))
+	@echo "$(COLOR_GREEN)✓ check-fdset-seam-odr: every connman.h includer in test_dilithion carries the seam macro$(COLOR_RESET)"
 
 # Link test objects + full library (CORE_OBJECTS) to avoid hand-picked object drift
 # PR-Z-1 red-team F7: order-only libzmq prerequisite (see dilithion-node).
-test_dilithion: $(BOOST_TEST_OBJECTS) $(CORE_OBJECTS) $(DILITHIUM_OBJECTS) $(CHIAVDF_OBJECTS) | libzmq
+# TEST_HOOKS_CORE_OBJECTS = CORE_OBJECTS with chain.o swapped for the
+# DILITHION_TEST_HOOKS recompile (connect_gate_wiring_tests exercises the
+# override slots to pin the bypass they represent; see chain.h).
+# TEST_DILITHION_LINK_OBJECTS additionally swaps every connman.h includer for its
+# *_fdsettest.o (friend seam, see FDSET_TEST_ACCESS_SOURCES above).
+test_dilithion: $(TEST_DILITHION_LINK_OBJECTS) $(DILITHIUM_OBJECTS) $(CHIAVDF_OBJECTS) | libzmq
+	@$(call FDSET_SEAM_ODR_CHECK,$(filter %.o,$^))
 	@echo "$(COLOR_BLUE)[LINK]$(COLOR_RESET) $@"
 	@$(CXX) $(CXXFLAGS) -o $@ $^ $(LDFLAGS) $(LIBS)
 	@echo "$(COLOR_GREEN)✓ Boost test suite built successfully$(COLOR_RESET)"
@@ -1374,7 +2099,7 @@ test_dilithion: $(BOOST_TEST_OBJECTS) $(CORE_OBJECTS) $(DILITHIUM_OBJECTS) $(CHI
 # Difficulty Determinism Test (Week 4 Track B - CRITICAL CONSENSUS TEST)
 # ============================================================================
 
-difficulty_determinism_test: $(OBJ_DIR)/test/difficulty_determinism_test.o $(OBJ_DIR)/consensus/pow.o $(OBJ_DIR)/core/chainparams.o $(OBJ_DIR)/primitives/block.o $(OBJ_DIR)/crypto/randomx_hash.o $(OBJ_DIR)/crypto/sha3.o $(DILITHIUM_OBJECTS)
+difficulty_determinism_test: $(CORE_OBJECTS) $(OBJ_DIR)/test/difficulty_determinism_test.o $(DILITHIUM_OBJECTS) $(CHIAVDF_OBJECTS)
 	@echo "$(COLOR_BLUE)[LINK]$(COLOR_RESET) $@"
 	@$(CXX) $(CXXFLAGS) -o $@ $^ $(LDFLAGS) $(LIBS)
 	@echo "$(COLOR_GREEN)✓ Difficulty determinism test built successfully$(COLOR_RESET)"
@@ -1405,7 +2130,7 @@ asert_test:
 # Links only the verifier object + Dilithium primitives (no full CORE_OBJECTS):
 # the race lives entirely in CSignatureBatchVerifier's per-batch state.
 # TSan does NOT detect this race (a logic race over std::atomic + a mutex; 0 TSan
-# reports on the pre-fix control, measured 2026-09-13). The harness itself is the
+# reports on the control). The harness itself is the
 # detector: the control below hangs, plain or TSan. No sanitizer build is needed.
 # ============================================================================
 batch_verifier_race_tests: $(OBJ_DIR)/consensus/signature_batch_verifier.o $(OBJ_DIR)/test/batch_verifier_race_tests.o $(DILITHIUM_OBJECTS)
@@ -1432,7 +2157,7 @@ $(OBJ_DIR)/test/lp5_control/batch_verifier_race_tests.o: src/test/batch_verifier
 	@echo "$(COLOR_BLUE)[CXX]$(COLOR_RESET)  $< (-DPREFIX_API control variant)"
 	@$(CXX) $(CXXFLAGS) $(CONSENSUS_CXXFLAGS) $(INCLUDES) -I src/test/lp5_control -DPREFIX_API -c $< -o $@
 
-batch_verifier_race_control: $(OBJ_DIR)/test/lp5_control/signature_batch_verifier_prefix.o $(OBJ_DIR)/test/lp5_control/batch_verifier_race_tests.o $(DILITHIUM_OBJECTS)
+batch_verifier_race_control: $(OBJ_DIR)/test/lp5_control/signature_batch_verifier_prefix.o $(OBJ_DIR)/test/lp5_control/batch_verifier_race_tests.o $(DILITHIUM_OBJECTS) | libzmq
 	@echo "$(COLOR_BLUE)[LINK]$(COLOR_RESET) $@"
 	@$(CXX) $(CXXFLAGS) -o $@ $^ $(LDFLAGS) $(LIBS)
 	@echo "$(COLOR_GREEN)✓ batch_verifier_race_control built (A-010 control — expect HANG when run)$(COLOR_RESET)"
@@ -1496,7 +2221,7 @@ $(OBJ_DIR)/test/fuzz:
 
 # ASSERTS MUST SURVIVE IN TEST OBJECTS, WHATEVER CXXFLAGS ARRIVES.
 #
-# Raised by the external panel (kimi): "confirm no CI leg defines NDEBUG for the
+# Review question: "confirm no CI leg defines NDEBUG for the
 # assert-based suites." Confirmed — NDEBUG appears nowhere in this Makefile or in
 # .github/workflows/, and ci.yml states that matrix.build_type sets no compiler
 # flags. So the answer today is "none".
@@ -1539,8 +2264,12 @@ $(OBJ_DIR)/%.o: src/%.cpp | $(OBJ_DIR)/attestation $(OBJ_DIR)/consensus $(OBJ_DI
 # That is acceptable here and only here: the half-word Lehmer path (32-bit approx) does not
 # rely on signed overflow, so its result is well-defined either way. Do NOT extend this
 # hardcoded-flags pattern to any consensus-path translation unit.
-$(OBJ_DIR)/chiavdf/c_wrapper.o: depends/chiavdf/src/c_bindings/c_wrapper.cpp | $(OBJ_DIR)/chiavdf
-	@echo "$(COLOR_BLUE)[CXX]$(COLOR_RESET)  $< (chiavdf)"
+#
+# The object is built from src/vdf/chiavdf_cancel.cpp, which #includes the vendored
+# c_wrapper.cpp unchanged and adds the cancellable prover used by the Digital DNA
+# timing phase (so every original chiavdf symbol is still defined exactly once).
+$(OBJ_DIR)/chiavdf/c_wrapper.o: src/vdf/chiavdf_cancel.cpp src/vdf/chiavdf_cancel.h depends/chiavdf/src/c_bindings/c_wrapper.cpp | $(OBJ_DIR)/chiavdf
+	@echo "$(COLOR_BLUE)[CXX]$(COLOR_RESET)  $< (chiavdf + cancellable prover)"
 	@$(CXX) -std=c++17 -O2 -pipe -w $(CPPFLAGS) -I depends/chiavdf/src -I depends/chiavdf/src/c_bindings -c $< -o $@
 
 # Compile chiavdf lzcnt utility (C file)
@@ -1575,7 +2304,7 @@ $(OBJ_DIR)/test/fuzz/fuzz_stubs.o: src/test/fuzz/fuzz_stubs.cpp | $(OBJ_DIR)/tes
 depends:
 	@echo "$(COLOR_YELLOW)Building dependencies...$(COLOR_RESET)"
 	@echo "$(COLOR_BLUE)[RandomX]$(COLOR_RESET) Building RandomX library..."
-	@cd depends/randomx && mkdir -p build-windows && cd build-windows && cmake -DCMAKE_SYSTEM_PROCESSOR=x86_64 -G "MSYS Makefiles" .. && make
+	@mkdir -p $(RANDOMX_BUILD_DIR) && cmake -S depends/randomx -B $(RANDOMX_BUILD_DIR) -DCMAKE_SYSTEM_PROCESSOR=x86_64 -G "MSYS Makefiles" && $(MAKE) -C $(RANDOMX_BUILD_DIR)
 	@echo "$(COLOR_BLUE)[Dilithium]$(COLOR_RESET) Building Dilithium reference C objects..."
 	@$(MAKE) --no-print-directory $(DILITHIUM_OBJECTS)
 	@echo "$(COLOR_BLUE)[libzmq]$(COLOR_RESET) Building libzmq static library..."
@@ -1599,7 +2328,7 @@ libzmq:
 		echo "Configuring libzmq..."; \
 		case "$(UNAME_S)" in \
 			MINGW*|MSYS*|Windows) \
-				cd depends/libzmq && mkdir -p build-windows && cd build-windows && \
+				mkdir -p $(WIN_DEPS_BUILD_ROOT)/libzmq && cd $(WIN_DEPS_BUILD_ROOT)/libzmq && \
 				cmake -G 'MinGW Makefiles' \
 					-DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
 					-DCMAKE_BUILD_TYPE=Release \
@@ -1607,7 +2336,7 @@ libzmq:
 					-DBUILD_TESTS=OFF -DENABLE_CPACK=OFF \
 					-DENABLE_DRAFTS=OFF -DWITH_DOC=OFF -DWITH_DOCS=OFF \
 					-DWITH_LIBSODIUM=OFF -DZMQ_BUILD_TESTS=OFF \
-					-DZMQ_HAVE_IPC=OFF .. && \
+					-DZMQ_HAVE_IPC=OFF $(CURDIR)/depends/libzmq && \
 				mingw32-make -j4 ;; \
 			*) \
 				cd depends/libzmq && mkdir -p build && cd build && \
@@ -1624,7 +2353,7 @@ libzmq:
 	fi
 
 libzmq-clean:
-	@rm -rf depends/libzmq/build depends/libzmq/build-windows
+	@rm -rf depends/libzmq/build depends/libzmq/build-windows $(WIN_DEPS_BUILD_ROOT)/libzmq
 
 # Include auto-generated header dependency files (-MMD -MP)
 # These ensure that changing any .h file triggers recompilation of all .cpp files that include it
@@ -1669,7 +2398,16 @@ DEPFILES := $(shell find $(OBJ_DIR) -name '*.d' 2>/dev/null)
 clean:
 	@echo "$(COLOR_YELLOW)Cleaning build artifacts...$(COLOR_RESET)"
 	@rm -rf $(BUILD_DIR)
-	@rm -f dilithion-node genesis_gen
+	@# dilv-node was MISSING from this list. `make clean` left a stale DilV
+	@# binary in the tree while removing everything else, so a "clean build"
+	@# could hand an operator a binary from a previous session. It did not
+	@# corrupt builds -- dilv-node's prerequisites live under $(BUILD_DIR),
+	@# which is removed above, so it always relinked -- but this repo already
+	@# treats version strings as untrustworthy and verifies the RUNNING binary
+	@# by md5. A clean target that leaves one binary behind is how that
+	@# distrust got earned. Found by the full clean-build sweep for v4.6.0.
+	@rm -f dilithion-node dilv-node genesis_gen
+	@rm -f dilithion-node-unwindtest dilv-node-unwindtest
 	@rm -f phase1_test miner_tests wallet_tests rpc_tests rpc_auth_tests timestamp_tests crypter_tests seed_attestation_key_tests wallet_encryption_integration_tests wallet_persistence_tests integration_tests net_tests tx_validation_tests tx_relay_tests mining_integration_tests dfmp_mik_tests mik_registration_persistence_tests registration_manager_tests dna_propagation_tests
 	@rm -f test_dilithion
 	@rm -f $(DILITHIUM_OBJECTS)
@@ -1699,6 +2437,7 @@ help:
 	@echo "  genesis_gen      - Build the genesis block generator"
 	@echo ""
 	@echo "$(COLOR_BLUE)Test Targets:$(COLOR_RESET)"
+	@echo "  check-no-test-hooks - Prove the built node binary has no CChainState test-override setter (nm; NODE_BIN=dilv-node for DilV)"
 	@echo "  tests            - Build AND RUN every standalone test suite"
 	@echo "  tests-fast       - Build+run the PR-gating tier only"
 	@echo "  tests-full       - Build+run the scheduled (slow) tier only"
@@ -1956,7 +2695,9 @@ FUZZ_COMMON_OBJECTS := $(OBJ_DIR)/crypto/sha3.o \
                        $(OBJ_DIR)/crypto/randomx_hash.o \
                        $(OBJ_DIR)/util/system.o
 
+# connect_checks.o: pow.cpp calls ConnectPathMaySkipDFMPChecks (defined there).
 FUZZ_CONSENSUS_OBJECTS := $(OBJ_DIR)/consensus/pow.o \
+                          $(OBJ_DIR)/consensus/connect_checks.o \
                           $(OBJ_DIR)/consensus/fees.o \
                           $(OBJ_DIR)/consensus/tx_validation.o \
                           $(OBJ_DIR)/consensus/validation.o \

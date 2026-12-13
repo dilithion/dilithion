@@ -10,8 +10,10 @@
 #include <node/mempool.h>
 #include <net/port/sync_coordinator.h>  // Phase 6 PR6.5a: routes via ISyncCoordinator
 #include <net/headers_manager.h>        // F19: CHeadersManager::OnPeerDisconnected
+#include <net/orphan_manager.h>         // P2P-12: COrphanManager::EraseOrphansForPeer
 #include <net/net.h>
 #include <net/connman.h>
+#include <net/tx_relay.h>   // CTxRelayManager::PeerDisconnected
 #include <net/protocol.h>
 #include <consensus/chain.h>  // Issue #83: g_chainstate.GetHeight() (replaces g_chain_height)
 #include <net/port/addrman_v2.h>             // Phase 1 port: CAddrMan_v2 (default)
@@ -24,6 +26,17 @@
 #include <cstdlib>  // std::getenv (Phase 1 port: addrman impl selection)
 #include <cstring>  // std::strcmp
 #include <set>
+
+// CTxRelayManager bounds its per-peer announced sets by count. That bound must be at least
+// twice the peer table, so connected peers alone (at most MAX_OUTBOUND_CONNECTIONS +
+// MAX_INBOUND_CONNECTIONS sets) can never reach it: eviction happens only when sets for ids
+// that are no longer connected exist (what is then erased is described at
+// MAX_ANNOUNCED_PEER_SETS in tx_relay.h). tx_relay.h does not include this header, so the
+// check lives here, where both are visible.
+static_assert(CTxRelayManager::MAX_ANNOUNCED_PEER_SETS >=
+                  2 * (static_cast<size_t>(CPeerManager::MAX_OUTBOUND_CONNECTIONS) +
+                       static_cast<size_t>(CPeerManager::MAX_INBOUND_CONNECTIONS)),
+              "MAX_ANNOUNCED_PEER_SETS must be at least 2 x (MAX_OUTBOUND_CONNECTIONS + MAX_INBOUND_CONNECTIONS)");
 
 // SSOT: Access to global node context for CBlockTracker
 extern NodeContext g_node_context;
@@ -396,8 +409,8 @@ size_t CPeerManager::GetConnectionCount() const {
     auto* self = const_cast<CPeerManager*>(this);
     size_t count = 0;
     for (const auto& pair : peers) {
-        CNode* node = self->GetNode(pair.first);
-        if (pair.second->IsConnected(node)) {
+        CNodeRef node = self->GetNode(pair.first);
+        if (pair.second->IsConnected(node ? &*node : nullptr)) {
             count++;
         }
     }
@@ -990,8 +1003,34 @@ bool CPeerManager::EvictPeersIfNeeded() {
     // return in this function unchanged (it unlocks on destruction if still held).
     std::unique_lock<std::recursive_mutex> lock(cs_peers);
 
-    // Only evict if we're at or over the limit
-    if (peers.size() < MAX_TOTAL_CONNECTIONS) {
+    // C-28 FIX (2026-08-20) — BUG #105, one site missed.
+    //
+    // This gate used raw `peers.size()`. That is the MAP size, which includes
+    // orphaned CPeer records with no live CNode, and nothing ever erases them:
+    // `peers.erase` exists only in RemovePeer/RemoveNode, and RemoveNode is
+    // driven solely from CConnman::DisconnectNodes, which iterates m_nodes. A
+    // CPeer absent from m_nodes is therefore unreachable by every teardown path
+    // and lives until process exit.
+    //
+    // The same bug was fixed at the three sibling gates — peers.cpp:194, :243
+    // and CanAcceptConnection at :350, each carrying the "BUG #105 FIX: Check
+    // connection limit using CONNECTED peer count, not map size" comment. This
+    // site was missed by that sweep.
+    //
+    // The accept path caps m_nodes at the same 125 using a phantom-free count
+    // (connman.cpp:1317). The gate must count live connections, not map
+    // entries, so eviction only begins when the node is actually full; the
+    // candidate loop below skips !IsConnected() entries.
+    //
+    // GetConnectionCount() is the SSOT count (live CNode::state, peers.cpp:361)
+    // and is what makes this gate agree with the accept path. cs_peers is a
+    // recursive_mutex so re-locking is safe, and it takes cs_nodes in the
+    // documented cs_peers -> cs_nodes order (peers.h:211).
+    //
+    // NOTE: orphaned map entries (no live CNode) are no longer created (PML F-1..F-3:
+    // dispatch-entry guard, no create-if-missing in the VERSION/VERACK handlers) and any
+    // that exist are erased by the PeriodicMaintenance orphan sweep (PML F-4).
+    if (GetConnectionCount() < MAX_TOTAL_CONNECTIONS) {
         return false;  // No eviction needed
     }
 
@@ -1008,7 +1047,7 @@ bool CPeerManager::EvictPeersIfNeeded() {
 
         // Never evict manual peers (Bitcoin Core pattern)
         // --connect, --addnode, and RPC addnode peers are protected from eviction
-        CNode* node = GetNode(peer_id);
+        CNodeRef node = GetNode(peer_id);
         if (node && node->fManual) {
             continue;
         }
@@ -1042,7 +1081,7 @@ bool CPeerManager::EvictPeersIfNeeded() {
         // IsHandshakeComplete(CNode*) overload that queries CNode::state. A peer
         // with no live CNode (node==nullptr) falls back to CPeer::state inside the
         // overload — same behaviour as before for that edge case.
-        if (!peer->IsHandshakeComplete(node)) {
+        if (!peer->IsHandshakeComplete(node ? &*node : nullptr)) {
             score += 200;  // Incomplete handshake
         }
 
@@ -1105,7 +1144,7 @@ bool CPeerManager::EvictPeersIfNeeded() {
         // peers + node_refs + scorer slot atomically) → CloseSocket → erase from
         // m_nodes (connman.cpp:1677). DisconnectNodes already dispatches the
         // disconnect, so we must NOT dispatch here too (double-dispatch).
-        CNode* node = GetNode(peer_to_evict);
+        CNodeRef node = GetNode(peer_to_evict);
         if (node) {
             node->MarkDisconnect();
         } else {
@@ -1124,7 +1163,7 @@ bool CPeerManager::EvictPeersIfNeeded() {
             //   headers_manager.cpp:1470 lock_guard(cs_headers)           ACQUIRED
             //
             // against the live reverse edge: ProcessHeaders holds cs_headers
-            // (headers_manager.cpp:222) and calls Misbehaving at :351/:498/:530/
+            // (headers_manager.cpp:565) and calls Misbehaving at :351/:498/:530/
             // :674/:2917/:2987, which takes cs_peers via GetPeer (peers.cpp:283).
             // cs_headers is a plain mutex; cs_peers being recursive buys nothing
             // across threads. Two threads, opposite order = deadlock.
@@ -1191,7 +1230,7 @@ void CPeerManager::PeriodicMaintenance() {
                 peer->state == CPeer::STATE_CONNECTED ||
                 peer->state == CPeer::STATE_VERSION_SENT) {
                 // Peer is in handshake state
-                CNode* node = GetNode(peer->id);
+                CNodeRef node = GetNode(peer->id);
                 int64_t timeout = (node && node->fManual) ? MANUAL_HANDSHAKE_TIMEOUT : HANDSHAKE_TIMEOUT;
                 int64_t age = now - peer->connect_time;
                 if (age > timeout) {
@@ -1207,11 +1246,41 @@ void CPeerManager::PeriodicMaintenance() {
             if (it != peers.end()) {
                 it->second->Disconnect();
                 // Also mark the CNode for disconnect
-                CNode* node = GetNode(peer_id);
+                CNodeRef node = GetNode(peer_id);
                 if (node) {
                     node->MarkDisconnect();
                 }
             }
+        }
+    }
+
+    // Safe ONLY because node ids are monotonic and never reused (connman m_next_node_id,
+    // connman.h:433): the selection->RemovePeer gap cannot hit a recycled id. If ids are ever
+    // recycled, the erase must re-check node_refs under both locks.
+    // PML F-4: orphan sweep. peers must be a subset of node_refs (plus entries younger
+    // than ORPHAN_GRACE_SECONDS). A live peer always has a node_refs entry: RegisterNode
+    // inserts both atomically and RemoveNode erases both atomically, and this check
+    // runs under the same two locks (scoped_lock = the RegisterNode/RemoveNode idiom,
+    // no new lock edge). No dispatch: OnPeerDisconnected already ran at reap time.
+    {
+        static const int64_t ORPHAN_GRACE_SECONDS = 60;
+        std::vector<int> orphans;
+        {
+            std::scoped_lock lock(cs_peers, cs_nodes);
+            const int64_t sweep_now = GetTime();
+            for (const auto& pair : peers) {
+                auto node_it = node_refs.find(pair.first);
+                const bool has_node = (node_it != node_refs.end() && node_it->second != nullptr);
+                if (!has_node && sweep_now - pair.second->connect_time > ORPHAN_GRACE_SECONDS) {
+                    orphans.push_back(pair.first);
+                }
+            }
+        }
+        for (int id : orphans) {
+            RemovePeer(id);
+        }
+        if (!orphans.empty()) {
+            LogPrintf(NET, INFO, "PeriodicMaintenance: swept %zu orphan peer entries (no live CNode)", orphans.size());
         }
     }
 
@@ -1228,75 +1297,6 @@ void CPeerManager::PeriodicMaintenance() {
 // Phase 3.2: Block tracking methods (ported from CNodeStateManager)
 // =============================================================================
 
-bool CPeerManager::MarkBlockAsInFlight(int peer_id, const uint256& hash, const CBlockIndex* pindex)
-{
-    std::lock_guard<std::recursive_mutex> lock(cs_peers);
-
-    // SSOT: CBlockTracker handles tracking via CBlockFetcher::RequestBlockFromPeer
-    // This method is now only for legacy orphan block tracking
-
-    if (mapBlocksInFlight.count(hash)) {
-        return false;
-    }
-
-    auto it = peers.find(peer_id);
-    if (it == peers.end()) {
-        return false;
-    }
-
-    CPeer* peer = it->second.get();
-
-    // Use CBlockTracker for capacity check
-    int peer_blocks_in_flight = 0;
-    if (g_node_context.block_tracker) {
-        peer_blocks_in_flight = g_node_context.block_tracker->GetPeerInFlightCount(peer_id);
-    }
-    if (peer_blocks_in_flight >= MAX_BLOCKS_IN_FLIGHT_PER_PEER) {
-        return false;
-    }
-
-    // Legacy tracking for orphan blocks (no known height)
-    QueuedBlock qb(hash, pindex);
-    peer->vBlocksInFlight.push_back(qb);
-    peer->nBlocksInFlight++;
-
-    auto list_it = std::prev(peer->vBlocksInFlight.end());
-    mapBlocksInFlight[hash] = std::make_pair(peer_id, list_it);
-
-    return true;
-}
-
-int CPeerManager::MarkBlockAsReceived(const uint256& hash)
-{
-    std::lock_guard<std::recursive_mutex> lock(cs_peers);
-
-    auto it = mapBlocksInFlight.find(hash);
-    if (it == mapBlocksInFlight.end()) {
-        return -1;
-    }
-
-    int peer_id = it->second.first;
-    auto list_it = it->second.second;
-
-    // Get peer and remove from their list
-    auto peer_it = peers.find(peer_id);
-    if (peer_it != peers.end()) {
-        CPeer* peer = peer_it->second.get();
-        peer->vBlocksInFlight.erase(list_it);
-        peer->nBlocksInFlight--;
-
-        // Reset stall count on successful receive
-        peer->nStallingCount = 0;
-        peer->nBlocksDownloaded++;
-        peer->lastSuccessTime = std::chrono::steady_clock::now();
-    }
-
-    // Remove from global map
-    mapBlocksInFlight.erase(it);
-
-    return peer_id;
-}
-
 void CPeerManager::MarkBlockAsReceived(int peer_id, const uint256& hash)
 {
     std::lock_guard<std::recursive_mutex> lock(cs_peers);
@@ -1311,78 +1311,6 @@ void CPeerManager::MarkBlockAsReceived(int peer_id, const uint256& hash)
         peer_it->second->lastSuccessTime = std::chrono::steady_clock::now();
         peer_it->second->nStallingCount = 0;
     }
-
-    // Legacy: clean up mapBlocksInFlight if present (for orphan blocks)
-    auto it = mapBlocksInFlight.find(hash);
-    if (it != mapBlocksInFlight.end()) {
-        int tracked_peer = it->second.first;
-        auto list_it = it->second.second;
-
-        auto tracked_peer_it = peers.find(tracked_peer);
-        if (tracked_peer_it != peers.end()) {
-            CPeer* peer = tracked_peer_it->second.get();
-            peer->vBlocksInFlight.erase(list_it);
-            if (peer->nBlocksInFlight > 0) {
-                peer->nBlocksInFlight--;
-            }
-        }
-        mapBlocksInFlight.erase(it);
-    }
-}
-
-int CPeerManager::RemoveBlockFromFlight(const uint256& hash)
-{
-    std::lock_guard<std::recursive_mutex> lock(cs_peers);
-
-    auto it = mapBlocksInFlight.find(hash);
-    if (it == mapBlocksInFlight.end()) {
-        return -1;
-    }
-
-    int peer_id = it->second.first;
-    auto list_it = it->second.second;
-
-    // Get peer and remove from their list (don't reset stall count - this is timeout)
-    auto peer_it = peers.find(peer_id);
-    if (peer_it != peers.end()) {
-        CPeer* peer = peer_it->second.get();
-        peer->vBlocksInFlight.erase(list_it);
-        // IBD HANG FIX #21: Guard against going negative
-        if (peer->nBlocksInFlight > 0) {
-            peer->nBlocksInFlight--;
-        }
-    }
-
-    // Remove from global map
-    mapBlocksInFlight.erase(it);
-
-    return peer_id;
-}
-
-bool CPeerManager::IsBlockInFlight(const uint256& hash) const
-{
-    std::lock_guard<std::recursive_mutex> lock(cs_peers);
-    return mapBlocksInFlight.count(hash) > 0;
-}
-
-int CPeerManager::GetBlockPeer(const uint256& hash) const
-{
-    std::lock_guard<std::recursive_mutex> lock(cs_peers);
-    auto it = mapBlocksInFlight.find(hash);
-    if (it != mapBlocksInFlight.end()) {
-        return it->second.first;
-    }
-    return -1;
-}
-
-std::vector<std::pair<uint256, int>> CPeerManager::GetBlocksInFlight() const
-{
-    std::lock_guard<std::recursive_mutex> lock(cs_peers);
-    std::vector<std::pair<uint256, int>> result;
-    for (const auto& entry : mapBlocksInFlight) {
-        result.push_back(std::make_pair(entry.first, entry.second.first));
-    }
-    return result;
 }
 
 int CPeerManager::GetBlocksInFlightForPeer(int peer_id) const
@@ -1394,96 +1322,7 @@ int CPeerManager::GetBlocksInFlightForPeer(int peer_id) const
         return g_node_context.block_tracker->GetPeerInFlightCount(peer_id);
     }
 
-    // Legacy fallback: Count from mapBlocksInFlight
-    int count = 0;
-    for (const auto& entry : mapBlocksInFlight) {
-        if (entry.second.first == peer_id) {
-            count++;
-        }
-    }
-    return count;
-}
-
-std::vector<std::pair<uint256, int>> CPeerManager::GetTimedOutBlocks(int timeout_seconds) const
-{
-    std::lock_guard<std::recursive_mutex> lock(cs_peers);
-    std::vector<std::pair<uint256, int>> result;
-
-    auto now = std::chrono::steady_clock::now();
-    auto timeout_duration = std::chrono::seconds(timeout_seconds);
-
-    for (const auto& pair : peers) {
-        CPeer* peer = pair.second.get();
-        for (const auto& qb : peer->vBlocksInFlight) {
-            auto elapsed = now - qb.time;
-            if (elapsed > timeout_duration) {
-                result.push_back(std::make_pair(qb.hash, pair.first));
-            }
-        }
-    }
-
-    return result;
-}
-
-std::vector<uint256> CPeerManager::GetAndClearPeerBlocks(int peer_id)
-{
-    std::lock_guard<std::recursive_mutex> lock(cs_peers);
-    std::vector<uint256> result;
-
-    auto it = peers.find(peer_id);
-    if (it == peers.end()) {
-        return result;
-    }
-
-    CPeer* peer = it->second.get();
-
-    // Collect all block hashes
-    for (const auto& qb : peer->vBlocksInFlight) {
-        result.push_back(qb.hash);
-        mapBlocksInFlight.erase(qb.hash);
-    }
-
-    // Clear peer's list
-    peer->vBlocksInFlight.clear();
-    peer->nBlocksInFlight = 0;
-
-    return result;
-}
-
-std::vector<int> CPeerManager::CheckForStallingPeers()
-{
-    std::lock_guard<std::recursive_mutex> lock(cs_peers);
-    std::vector<int> stallingPeers;
-    auto now = std::chrono::steady_clock::now();
-
-    for (auto& pair : peers) {
-        CPeer* peer = pair.second.get();
-        if (peer->vBlocksInFlight.empty()) {
-            continue;
-        }
-
-        // Check oldest block in flight
-        const QueuedBlock& oldest = peer->vBlocksInFlight.front();
-        auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(now - oldest.time);
-        CNode* node = GetNode(pair.first);
-        bool isManual = (node && node->fManual);
-        auto timeout = peer->GetBlockTimeout(isManual);
-
-        if (elapsed > timeout) {
-            peer->nStallingCount++;
-            peer->lastStallTime = now;
-
-            // Reset the timer for next check
-            peer->vBlocksInFlight.front().time = now;
-
-            // If stalling too many times, mark for disconnection
-            if (peer->nStallingCount >= 5) {
-                stallingPeers.push_back(pair.first);
-            }
-        }
-    }
-
-    return stallingPeers;
+    return 0;
 }
 
 void CPeerManager::UpdatePeerStats(int peer_id, bool success, std::chrono::milliseconds responseTime)
@@ -1511,33 +1350,6 @@ void CPeerManager::UpdatePeerStats(int peer_id, bool success, std::chrono::milli
         peer->nStallingCount++;
         peer->lastStallTime = std::chrono::steady_clock::now();
     }
-}
-
-void CPeerManager::ClearPeerInFlightState(int peer_id)
-{
-    std::lock_guard<std::recursive_mutex> lock(cs_peers);
-
-    auto it = peers.find(peer_id);
-    if (it == peers.end()) {
-        return;
-    }
-
-    CPeer* peer = it->second.get();
-
-    // BUG #166 FIX: Clear vBlocksInFlight and corresponding map entries
-    for (const auto& qb : peer->vBlocksInFlight) {
-        auto map_it = mapBlocksInFlight.find(qb.hash);
-        if (map_it != mapBlocksInFlight.end() && map_it->second.first == peer_id) {
-            mapBlocksInFlight.erase(map_it);
-        }
-    }
-
-    peer->vBlocksInFlight.clear();
-    peer->nBlocksInFlight = 0;
-
-    // BUG #166 FIX: Reset stall count so peer can become suitable again
-    peer->nStallingCount = 0;
-    peer->lastStallTime = std::chrono::steady_clock::now();
 }
 
 std::vector<int> CPeerManager::GetValidPeersForDownload() const
@@ -1657,20 +1469,12 @@ bool CPeerManager::OnPeerHandshakeComplete(int peer_id, int starting_height, boo
 
         auto it = peers.find(peer_id);
         if (it == peers.end()) {
-            // Create peer entry if not exists
-            // BUG FIX: Get address from CNode to avoid null addr
-            NetProtocol::CAddress addr;
-            {
-                std::lock_guard<std::recursive_mutex> node_lock(cs_nodes);
-                auto node_it = node_refs.find(peer_id);
-                if (node_it != node_refs.end() && node_it->second) {
-                    addr = node_it->second->addr;
-                }
-            }
-            auto new_peer = std::make_shared<CPeer>(peer_id, addr);
-            new_peer->state = CPeer::STATE_CONNECTED;
-            peers[peer_id] = std::move(new_peer);
-            it = peers.find(peer_id);
+            // PML F-3 (Bitcoin Core parity: handlers never create a Peer). The entry is
+            // gone because the reaper (RemoveNode) already ran for this id while the
+            // message handler still held a pinned CNode. Re-creating it here would
+            // leave an entry with no node_refs that nothing ever erases.
+            LogPrintf(NET, DEBUG, "OnPeerHandshakeComplete: peer %d has no map entry (already reaped); ignoring", peer_id);
+            return false;
         }
 
         CPeer* peer = it->second.get();
@@ -1683,8 +1487,6 @@ bool CPeerManager::OnPeerHandshakeComplete(int peer_id, int starting_height, boo
 
         // Initialize timing
         auto now = std::chrono::steady_clock::now();
-        peer->m_stalling_since = now;
-        peer->m_downloading_since = now;
         peer->m_last_block_announcement = now;
         peer->last_tip_update = now;  // Initialize so peer isn't excluded as stale before first HEADERS
         peer->lastSuccessTime = now;
@@ -1745,13 +1547,11 @@ void CPeerManager::OnPeerDisconnected(int peer_id)
         }
     }
 
-    // Re-queue any in-flight blocks from this peer (legacy tracking)
-    GetAndClearPeerBlocks(peer_id);
-
-    // SSOT: Also notify CBlockTracker to clear this peer's blocks
-    // This prevents "no suitable peers" stalls from stale in-flight blocks
-    if (g_node_context.block_tracker) {
-        auto heights = g_node_context.block_tracker->OnPeerDisconnected(peer_id);
+    // E18 (v4.6.0 D5): the SINGLE disconnect entry point for the slot table and BOTH its projections (the tracker's
+    // in-flight entries and the compact-block marks/tombstones): one clock transaction, called once per disconnect.
+    // Lock order m_mutex -> cs_cmpct_in_flight -> clock; nothing else is held here.
+    {
+        const auto heights = g_node_context.OnPeerDisconnectedAll(peer_id);
         if (!heights.empty()) {
             std::cout << "[BLOCK-TRACKER] Cleared " << heights.size()
                       << " in-flight blocks from disconnected peer " << peer_id << std::endl;
@@ -1777,6 +1577,24 @@ void CPeerManager::OnPeerDisconnected(int peer_id)
     if (g_node_context.headers_manager) {
         g_node_context.headers_manager->OnPeerDisconnected(peer_id);
     }
+
+    // (the compact-block half of the disconnect was applied by OnPeerDisconnectedAll above, in the same transaction.)
+    // P2P-12 FIX (sibling of BKL-28/A-13, found during that fix's enumeration):
+    // COrphanManager::mapOrphanBlocksByPeer is keyed by peer_id and grows with
+    // every orphan block a peer sends (block_processing.cpp AddOrphanBlock),
+    // but EraseOrphansForPeer — which exists specifically to release a peer's
+    // entries — had ZERO callers anywhere in the tree. peer_id is monotonic
+    // (CPeerManager::next_peer_id), so on a long-running, churning seed the
+    // by-peer index (and the orphans it is the only remaining reference to)
+    // grew without bound, same class as the BKL-28 maps. Wired at the same
+    // chokepoint as the other per-peer cleanups above/below. EraseOrphansForPeer
+    // also removes the primary mapOrphanBlocks entry and the mapOrphanBlocksByPrev
+    // index for each erased orphan (orphan_manager.cpp EraseOrphanInternal), so
+    // no reverse leak (hash-keyed orphan surviving its peer's by-peer entry).
+    if (g_node_context.orphan_manager) {
+        g_node_context.orphan_manager->EraseOrphansForPeer(peer_id);
+    }
+
     connection_quality.RemovePeer(peer_id);
     m_peer_bandwidth_throttle.RemovePeer(peer_id);
 
@@ -1807,42 +1625,37 @@ void CPeerManager::OnPeerDisconnected(int peer_id)
     // GETDATA rate limiter, now hoisted). See the full order note at net.h decl.
     CleanupPeerRateLimitState(peer_id);
 
+    // FIX (residual leak): CleanupPeerRateLimitState only ever
+    // touched the free-standing `g_peer_*` maps. The maps that are private
+    // MEMBERS of CNetMessageProcessor (peer_inv_timestamps, peer_addr_timestamps,
+    // the six peer_dna_*_timestamps maps, and dna_pending_nonces_) had no
+    // disconnect-time erase anywhere — verified: `net.h` declares them, and no
+    // erase of any of them existed on this path before this change. peer_id is
+    // monotonic (next_peer_id, above), so on a long-running seed churning
+    // through peers these grew without bound, same class as the six maps
+    // CleanupPeerRateLimitState already covers. Same chokepoint, same
+    // "runs under only narrowly-scoped locks, not cs_peers/cs_vNodes" placement
+    // as the call above.
+    if (auto* msg_proc = g_message_processor.load()) {
+        msg_proc->CleanupPeerState(peer_id);
+    }
+
+    // TXRELAY: release the transaction-relay state keyed by this peer: its announced set
+    // (tx_inv_sent) and every request mark it owns, with the per-peer counter. Before this the
+    // method existed with no caller outside src/test, so a peer that announced hashes and never
+    // delivered them left its marks (and its announced set) behind for the life of the process.
+    // Same chokepoint and same lock posture as the two cleanups above: no net lock is held here
+    // (DisconnectNodes dispatches after releasing cs_vNodes, EvictPeersIfNeeded after cs_peers),
+    // and the relay's own mutex is a leaf that is taken last and calls nothing that takes a net lock.
+    if (auto* relay = g_tx_relay_manager.load()) {
+        relay->PeerDisconnected(peer_id);
+    }
+
     // The actual peer removal is handled by RemovePeer()
 }
 
 // Phase 1: CNode management methods (event-driven networking)
 // These methods replace CPeer methods for new event-driven architecture
-
-CNode* CPeerManager::AddNode(const NetProtocol::CAddress& addr, bool inbound) {
-    // DEPRECATED: Use CConnman::ConnectNode() or CConnman::AcceptConnection() instead.
-    std::string ip = addr.ToStringIP();
-    if (banman.IsBanned(ip)) {
-        return nullptr;
-    }
-
-    if (!CanAcceptConnection()) {
-        return nullptr;
-    }
-
-    int node_id = next_peer_id++;
-    CNode* node_ptr = new CNode(node_id, addr, inbound);
-
-    {
-        std::lock_guard<std::recursive_mutex> lock(cs_nodes);
-        node_refs[node_id] = node_ptr;
-    }
-
-    {
-        std::lock_guard<std::recursive_mutex> lock(cs_peers);
-        if (peers.find(node_id) == peers.end()) {
-            auto peer = std::make_shared<CPeer>(node_id, addr);
-            peer->state = inbound ? CPeer::STATE_CONNECTED : CPeer::STATE_CONNECTING;
-            peers[node_id] = std::move(peer);
-        }
-    }
-
-    return node_ptr;
-}
 
 bool CPeerManager::RegisterNode(int node_id, CNode* node, const NetProtocol::CAddress& addr, bool inbound) {
     // Store reference to CConnman's CNode (non-owning)
@@ -1922,42 +1735,21 @@ void CPeerManager::RemoveNode(int node_id) {
     if (m_scorer) m_scorer->ResetScore(node_id);
 }
 
-CNode* CPeerManager::GetNode(int node_id) {
+void CPeerManager::DetachAllNodes() {
+    std::lock_guard<std::recursive_mutex> lock(cs_nodes);
+    node_refs.clear();
+}
+
+CNodeRef CPeerManager::GetNode(int node_id) {
+    // The pin is taken under cs_nodes only. A node in node_refs has not passed
+    // RemoveNode (which erases under cs_peers + cs_nodes), and DisconnectNodes calls
+    // RemoveNode before it parks the node and checks its count, so a pinned node
+    // outlives every reader. No cs_vNodes is taken: the lock order is unchanged.
     std::lock_guard<std::recursive_mutex> lock(cs_nodes);
 
     auto it = node_refs.find(node_id);
-    if (it != node_refs.end()) {
-        return it->second;
+    if (it != node_refs.end() && it->second) {
+        return CNodeRef(it->second->AddRef());
     }
-    return nullptr;
-}
-
-std::vector<CNode*> CPeerManager::GetAllNodes() {
-    std::lock_guard<std::recursive_mutex> lock(cs_nodes);
-
-    std::vector<CNode*> result;
-    result.reserve(node_refs.size());
-
-    for (auto& pair : node_refs) {
-        if (pair.second) {
-            result.push_back(pair.second);
-        }
-    }
-
-    return result;
-}
-
-std::vector<CNode*> CPeerManager::GetConnectedNodes() {
-    std::lock_guard<std::recursive_mutex> lock(cs_nodes);
-
-    std::vector<CNode*> result;
-
-    for (auto& pair : node_refs) {
-        CNode* node = pair.second;
-        if (node && node->IsConnected()) {
-            result.push_back(node);
-        }
-    }
-
-    return result;
+    return CNodeRef();
 }

@@ -44,6 +44,7 @@ static const char* StateName(WalletFileState s) {
         case WalletFileState::Unopenable: return "Unopenable";
         case WalletFileState::Invalid: return "Invalid";
         case WalletFileState::Present: return "Present";
+        case WalletFileState::NewerFormat: return "NewerFormat";
     }
     return "?";
 }
@@ -106,10 +107,45 @@ int main() {
     write_bytes(garbage, "NOT A WALLET AT ALL", 19);
     expect_state(garbage, WalletFileState::Invalid, "non-empty bad magic is Invalid");
 
-    // One byte off must not be accepted.
+    // DILWLT08 is the v4.6.1 format. This binary cannot read it, but it must be
+    // told apart from corruption so the user is sent to the newer release and
+    // not to a flag that replaces the file (K-WF v14, Q5).
+    const std::string newer = (dir / "newer.dat").string();
+    write_bytes(newer, "DILWLT08", 8);
+    expect_state(newer, WalletFileState::NewerFormat, "DILWLT08 magic is NewerFormat");
+    const std::string newer_body = (dir / "newer_body.dat").string();
+    write_bytes(newer_body, "DILWLT08\x01\x02\x03\x04\x05\x06\x07\x08", 16);
+    expect_state(newer_body, WalletFileState::NewerFormat,
+                 "DILWLT08 with a body is NewerFormat");
+    check(!IsKnownWalletMagic("DILWLT08"),
+          "DILWLT08 is not a magic this binary can load");
+
+    // Anything else off by a byte is still just Invalid: only the one named
+    // newer format gets the newer-version message.
     const std::string near_miss = (dir / "near.dat").string();
-    write_bytes(near_miss, "DILWLT08", 8);
-    expect_state(near_miss, WalletFileState::Invalid, "unknown version magic is Invalid");
+    write_bytes(near_miss, "DILWLT0A", 8);
+    expect_state(near_miss, WalletFileState::Invalid, "non-digit version magic is Invalid");
+    const std::string near_miss_x = (dir / "nearx.dat").string();
+    write_bytes(near_miss_x, "DILWLTAB", 8);
+    expect_state(near_miss_x, WalletFileState::Invalid, "DILWLTAB is Invalid");
+    const std::string near_miss_p = (dir / "nearp.dat").string();
+    write_bytes(near_miss_p, "DILWLS09", 8);
+    expect_state(near_miss_p, WalletFileState::Invalid, "wrong family prefix is Invalid");
+
+    // Any LATER version in the DILWLT family is newer too, not corrupt: 09 and up.
+    static const char* kLater[] = {"DILWLT09", "DILWLT10", "DILWLT42", "DILWLT99"};
+    for (const char* m : kLater) {
+        const std::string p = (dir / (std::string("later_") + m + ".dat")).string();
+        write_bytes(p, m, 8);
+        expect_state(p, WalletFileState::NewerFormat,
+                     std::string(m) + " is NewerFormat");
+    }
+    const std::string near_miss0 = (dir / "near0.dat").string();
+    write_bytes(near_miss0, "DILWLT00", 8);
+    expect_state(near_miss0, WalletFileState::Invalid, "DILWLT00 is Invalid");
+    const std::string random_magic = (dir / "random_magic.dat").string();
+    write_bytes(random_magic, "\x9f\x12\xa0\x55\xc3\x01\x77\xee", 8);
+    expect_state(random_magic, WalletFileState::Invalid, "random magic is Invalid");
 
     // A directory has size 0. If it were classified Empty the node would sail
     // past it and try to Save() a wallet over a directory.

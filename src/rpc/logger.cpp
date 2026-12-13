@@ -2,6 +2,7 @@
 // Distributed under the MIT software license
 
 #include <rpc/logger.h>
+#include <rpc/server.h>   // CRPCServer::EscapeJSON, the one shared JSON string escaper
 #include <crypto/sha3.h>
 #include <iomanip>
 #include <sstream>
@@ -81,24 +82,33 @@ std::string CRPCLogger::HashParams(const std::string& params) const {
     return oss.str();
 }
 
+// RPC-ERROR-ENVELOPE-CONCATENATES-CLIENT-BYTES-RAW (audit-log sibling): every
+// string field of a log line is escaped. `username` is the Authorization
+// header's decoded user name (arbitrary bytes on the AUTH_FAILURE path) and
+// these files are JSON-lines, so all client-supplied fields in a log line are
+// JSON-escaped. `method`, `details` and `error_message` carry client bytes
+// too, and `error_message` is a slice of the error object's JSON text.
+// Escaping is the identity on the server-generated fields an honest line
+// holds.
 std::string CRPCLogger::FormatLogEntry(const RequestLog& log) const {
+    const auto esc = [](const std::string& s) { return CRPCServer::EscapeJSON(s); };
     std::ostringstream oss;
     oss << "{"
-        << "\"timestamp\":\"" << log.timestamp << "\","
-        << "\"client_ip\":\"" << log.client_ip << "\","
-        << "\"username\":\"" << (log.username.empty() ? "anonymous" : log.username) << "\","
-        << "\"method\":\"" << log.method << "\","
-        << "\"params_hash\":\"" << log.params_hash << "\","
+        << "\"timestamp\":\"" << esc(log.timestamp) << "\","
+        << "\"client_ip\":\"" << esc(log.client_ip) << "\","
+        << "\"username\":\"" << esc(log.username.empty() ? "anonymous" : log.username) << "\","
+        << "\"method\":\"" << esc(log.method) << "\","
+        << "\"params_hash\":\"" << esc(log.params_hash) << "\","
         << "\"success\":" << (log.success ? "true" : "false") << ","
         << "\"duration_ms\":" << log.duration_ms;
-    
+
     if (!log.success && !log.error_code.empty()) {
-        oss << ",\"error_code\":\"" << log.error_code << "\"";
+        oss << ",\"error_code\":\"" << esc(log.error_code) << "\"";
         if (!log.error_message.empty()) {
-            oss << ",\"error_message\":\"" << log.error_message << "\"";
+            oss << ",\"error_message\":\"" << esc(log.error_message) << "\"";
         }
     }
-    
+
     oss << "}";
     return oss.str();
 }
@@ -107,13 +117,14 @@ std::string CRPCLogger::FormatSecurityEvent(const std::string& event_type,
                                              const std::string& client_ip,
                                              const std::string& username,
                                              const std::string& details) const {
+    const auto esc = [](const std::string& s) { return CRPCServer::EscapeJSON(s); };
     std::ostringstream oss;
     oss << "{"
-        << "\"timestamp\":\"" << GetTimestamp() << "\","
-        << "\"event_type\":\"" << event_type << "\","
-        << "\"client_ip\":\"" << client_ip << "\","
-        << "\"username\":\"" << (username.empty() ? "unknown" : username) << "\","
-        << "\"details\":\"" << details << "\""
+        << "\"timestamp\":\"" << esc(GetTimestamp()) << "\","
+        << "\"event_type\":\"" << esc(event_type) << "\","
+        << "\"client_ip\":\"" << esc(client_ip) << "\","
+        << "\"username\":\"" << esc(username.empty() ? "unknown" : username) << "\","
+        << "\"details\":\"" << esc(details) << "\""
         << "}";
     return oss.str();
 }

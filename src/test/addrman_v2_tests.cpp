@@ -3,7 +3,7 @@
 //
 // Phase 1 Day 3: AddrMan v2 unit tests.
 //
-// Covers (per port_phase_1_implementation_plan.md §4):
+// Covers (per the port's Phase 1 implementation plan, §4):
 //   * Public API: Add / Select / GetAddresses / Size / Save / Load
 //   * Persistence: round-trip, file-missing graceful, corrupted-file rejection
 //   * Migration: happy path, truncated/corrupt input, idempotent re-run

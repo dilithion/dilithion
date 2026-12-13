@@ -221,6 +221,26 @@ enum class RPCPermission : uint32_t {
     ROLE_READONLY     = 0x000F,
 
     /**
+     * ROLE_PUBLIC_SERVICE (0x000D) - Bits 0, 2, 3
+     *
+     * C-15 (2026-08-17). The mask granted to a KNOWN-DEFAULT, publicly-known
+     * credential. Deliberately NOT ROLE_READONLY: it excludes READ_WALLET
+     * (0x0002), because an identity whose password is published in a public
+     * repository must not be able to enumerate wallet balances.
+     *
+     * Permissions: READ_BLOCKCHAIN | READ_MEMPOOL | READ_MINING
+     *
+     * This is exactly the set the legitimate users of the published `rpc:rpc`
+     * credential need: miner MIK attestation (getmikattestation, mapped to
+     * READ_MINING), the block explorers (chain reads), and the miner
+     * dashboard (mining + chain reads). It grants NO admin, so it cannot
+     * stop the node, export keys, control peers or mining.
+     *
+     * Security: the default credential is public; never grant it admin.
+     */
+    ROLE_PUBLIC_SERVICE = 0x000D,
+
+    /**
      * ROLE_WALLET (0x003F) - Bits 0-5
      *
      * Wallet operations (read + write) but no server control.
@@ -400,6 +420,44 @@ public:
      * Thread-safe: Yes (mutex protected)
      */
     bool InitializeLegacyMode(const std::string& username, const std::string& password);
+
+    /**
+     * C-15: is this credential pair a PUBLISHED default?
+     *
+     * Such a pair authenticates (shipped miner binaries depend on it) but is
+     * demoted to ROLE_PUBLIC_SERVICE instead of ROLE_ADMIN. Public and static
+     * so operators, tests and tooling can assert the policy directly rather
+     * than inferring it from behaviour.
+     *
+     * Matching is deliberately CASE-INSENSITIVE and whitespace-trimmed: the
+     * point is to catch the known-default credential, so a variant
+     * as trivial as "RPC" or " rpc " must not restore full admin. When in
+     * doubt this errs toward demotion — the failure mode of a false positive
+     * is a loud startup warning and an operator setting a real password,
+     * whereas a false negative would leave the default credential privileged.
+     */
+    static bool IsKnownDefaultCredential(const std::string& username,
+                                         const std::string& password);
+
+    /**
+     * C-15 part 2: register an ADDITIONAL least-privilege identity, alongside
+     * whatever legacy/admin user is configured.
+     *
+     * Exists so a seed can hold a REAL admin credential while the publicly-known
+     * attestation identity keeps working. Without it, rotating a seed's
+     * rpcpassword deletes the only user `rpc:rpc` maps to and kills miner MIK
+     * registration network-wide (the credential is compiled into shipped miner
+     * binaries; the quorum is 3-of-4).
+     *
+     * The identity is ALWAYS granted ROLE_PUBLIC_SERVICE — never admin,
+     * never wallet — regardless of what the caller passes. It refuses to
+     * overwrite an existing user, so it can never downgrade or clobber a
+     * configured admin account.
+     *
+     * @return true if registered (or already present with the same mask).
+     */
+    bool RegisterPublicServiceIdentity(const std::string& username,
+                                       const std::string& password);
 
     /**
      * Authenticate user and return permissions

@@ -16,17 +16,23 @@
 #include <net/banman.h>  // For MisbehaviorType
 #include <core/chainparams.h>  // Phase 4: per-chain outbound class targets
 #include <consensus/chain.h>    // g_chainstate: deferred-reclamation epoch checkpoints
+#include <core/node_context.h>  // g_node_context.download_clock: the D5 frame hook (route C)
+#include <crypto/sha3.h>        // the frame hook's hash is CBlockHeader::GetFastHash over the raw prefix bytes
+#include <primitives/block.h>   // CBlockHeader::VDF_VERSION
 
 // Defined in src/core/globals.cpp; declared per-TU, matching the idiom in
 // headers_manager.cpp / block_processing.cpp / tx_index.cpp.
 extern CChainState g_chainstate;
 #include <util/time.h>
 #include <util/logging.h>
+#include <util/fdset_guard.h>
+#include <util/live_thread_count.h>
 #include <util/strencodings.h>  // For strprintf
 
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <functional>
 #include <iostream>  // For std::cout
 #include <map>       // For std::map in InactivityCheck
 #include <random>    // For std::random_device (CWE-676 fix: replaces unsafe rand())
@@ -59,6 +65,90 @@ static std::atomic<int> g_blocks_routed_to_queue{0};  // Step 4: Pushed to m_blo
 static std::atomic<int> g_blocks_worker_received{0};  // Step 5: Popped by BlocksWorkerThread
 static std::atomic<int> g_blocks_processed{0};        // Step 6: ProcessQueuedMessage returned
 
+namespace {
+// CNode pins (Bitcoin Core CConnman::NodesSnapshot, net.h). Pin() is called with
+// cs_vNodes held on a node that is still in m_nodes; the destructor (or
+// ReleaseAll) drops the pins. While a node is pinned, DisconnectNodes keeps it in
+// m_nodes_disconnected instead of deleting it.
+class PinnedNodes {
+public:
+    PinnedNodes() = default;
+    PinnedNodes(const PinnedNodes&) = delete;
+    PinnedNodes& operator=(const PinnedNodes&) = delete;
+    ~PinnedNodes() { ReleaseAll(); }
+    void Reserve(size_t n) { m_pinned.reserve(n); }
+    void Pin(CNode* node) {
+        m_pinned.push_back(node);  // before AddRef: a throwing push takes no pin
+        node->AddRef();
+    }
+    void ReleaseAll() {
+        for (CNode* node : m_pinned) node->Release();
+        m_pinned.clear();
+    }
+private:
+    std::vector<CNode*> m_pinned;
+};
+
+// One pin, no allocation (PushMessage(int) runs per message).
+struct NodePin {
+    CNode* node{nullptr};
+    NodePin() = default;
+    NodePin(const NodePin&) = delete;
+    NodePin& operator=(const NodePin&) = delete;
+    ~NodePin() { if (node) node->Release(); }
+};
+}  // namespace
+
+// A diagnostic on a path that must not unwind: DisconnectNodes phase 2 (an
+// exception escaping it destroys `detached`, freeing pinned nodes and nodes that
+// never reached RemoveNode) and StopNodes. LogPrintf can throw (bad_alloc while
+// formatting, a failing sink); the throw is swallowed here. `level` is pasted
+// here, as LogPrintf does, never forwarded: forwarding would macro-expand it
+// first, and <windows.h> defines ERROR as 0 (MinGW: "LVL_0 is not a member").
+#define CONNMAN_LOG_NOTHROW(category, level, ...)                                         \
+    do {                                                                                  \
+        try {                                                                             \
+            CLogger::GetInstance().LogPrintFormat(LogCategory::category,                  \
+                                                  LogLevel::LVL_##level, __VA_ARGS__);    \
+        } catch (...) {}                                                                  \
+    } while (0)
+
+#ifdef DILITHION_CONNMAN_FDSET_TEST_ACCESS
+// TEST-ONLY fault seam, compiled into connman_fdsettest.o only (never into a
+// production object): cnode_uaf_arms --arm=f4-throwlog makes the phase-2
+// dispatch throw so the catch-handler diagnostics run. Unset, it does nothing.
+std::function<void(int)> g_connman_test_dispatch_fault;
+// Lane M R2-1/R2-2 seams, same rules: StopNodes calls the fault seam at stage 0
+// in place of each CloseSocket (a throwing CloseSocket) and at stage 1 once
+// after the close loop (any other call that throws after the swap), and reports
+// every node it deliberately leaks to the leak seam, so an arm knows who owns it.
+std::function<void(int, int)> g_connman_test_stop_fault;
+std::function<void(CNode*)> g_connman_test_stop_leaked;
+#define CONNMAN_TEST_STOP_FAULT(stage, node_id)                                           \
+    do {                                                                                  \
+        if (g_connman_test_stop_fault) g_connman_test_stop_fault((stage), (node_id));     \
+    } while (0)
+#define CONNMAN_TEST_STOP_LEAKED(pnode)                                                   \
+    do {                                                                                  \
+        try {                                                                             \
+            if (g_connman_test_stop_leaked) g_connman_test_stop_leaked(pnode);            \
+        } catch (...) {}                                                                  \
+    } while (0)
+// Lane M R3-3: StopNodes reports "drain wait entered with N pinned" (N >= 1), so an
+// arm's holder releases its pin only after StopNodes has SEEN it.
+std::function<void(size_t)> g_connman_test_stop_drain_entered;
+#define CONNMAN_TEST_STOP_DRAIN_ENTERED(n_pinned)                                         \
+    do {                                                                                  \
+        try {                                                                             \
+            if (g_connman_test_stop_drain_entered) g_connman_test_stop_drain_entered(n_pinned); \
+        } catch (...) {}                                                                  \
+    } while (0)
+#else
+#define CONNMAN_TEST_STOP_FAULT(stage, node_id) do {} while (0)
+#define CONNMAN_TEST_STOP_LEAKED(pnode) do {} while (0)
+#define CONNMAN_TEST_STOP_DRAIN_ENTERED(n_pinned) do {} while (0)
+#endif
+
 CConnman::CConnman() = default;
 
 bool CConnman::DispatchPeerConnected(int node_id, CNode* pnode,
@@ -70,6 +160,9 @@ bool CConnman::DispatchPeerConnected(int node_id, CNode* pnode,
 
 void CConnman::DispatchPeerDisconnected(int node_id)
 {
+#ifdef DILITHION_CONNMAN_FDSET_TEST_ACCESS
+    if (g_connman_test_dispatch_fault) g_connman_test_dispatch_fault(node_id);
+#endif
     if (m_peer_manager) {
         m_peer_manager->OnPeerDisconnected(node_id);
     }
@@ -155,6 +248,16 @@ bool CConnman::Start(CPeerManager& peer_mgr, CNetMessageProcessor& msg_proc, con
         bool is_ipv6 = false;
         if (!CSock::CreateListenSocket(m_options.nListenPort, "", m_listen_socket, is_ipv6)) {
             LogPrintf(NET, ERROR, "[CConnman] Failed to create listen socket\n");
+            return false;
+        }
+
+        // The listen socket sits in every select() set for the life of
+        // the process; refuse to start if it can never be waited on.
+        if (!IsFdSelectable(static_cast<fdset_sock_t>(m_listen_socket))) {
+            LogPrintf(NET, ERROR, "[CConnman] Listen socket descriptor %lld >= FD_SETSIZE %d - cannot be polled; "
+                      "raise the open-file limit\n",
+                      static_cast<long long>(m_listen_socket), static_cast<int>(FD_SETSIZE));
+            CSock::Close(m_listen_socket);
             return false;
         }
 
@@ -278,47 +381,223 @@ bool CConnman::Start(CPeerManager& peer_mgr, CNetMessageProcessor& msg_proc, con
 }
 
 void CConnman::Stop() {
+    // v4.6.0 lane E: Bitcoin Core's split. StopThreads() joins; StopNodes()
+    // frees. A caller with other CNode* holders still running calls only
+    // StopThreads() and leaves the free for later (see connman.h).
+    StopThreads();
+    StopNodes();
+}
+
+void CConnman::StopThreads() {
+    // v4.6.0 lane E: how many net threads were still running when this stop
+    // began (read BEFORE the interrupt), for the completion marker below.
+    const int running_at_stop = m_live_threads.load();
+
     // Signal interrupt
     Interrupt();
 
+    int joined = 0;
     // Wait for threads
     if (threadSocketHandler.joinable()) {
         threadSocketHandler.join();
+        ++joined;
     }
     if (threadMessageHandler.joinable()) {
         threadMessageHandler.join();
+        ++joined;
     }
     if (threadOpenConnections.joinable()) {
         threadOpenConnections.join();
+        ++joined;
     }
 
     // IBD Redesign Phase 1: Join async worker threads
     if (m_headers_worker_thread.joinable()) {
         m_headers_worker_thread.join();
+        ++joined;
     }
     // Join all block worker threads
     for (auto& t : m_blocks_worker_threads) {
         if (t.joinable()) {
             t.join();
+            ++joined;
         }
     }
     m_blocks_worker_threads.clear();
+
+    // v4.6.0 lane E: a COMPLETION marker, logged only when a join ran.
+    if (joined > 0) {
+        try {
+            LogPrintf(NET, INFO, "[CConnman] Net threads stopped (%d joined, %d running when the stop began) -- CNodes not freed yet\n",
+                      joined, running_at_stop);
+        } catch (...) {}
+    }
+}
+
+void CConnman::StopNodes() {
+    // Lane M R2-4 / R3-1: DisconnectNodes mutates m_nodes_disconnected without a
+    // lock on the socket-handler thread (Core v28 does the same: its sweep, net.cpp
+    // 1918-1929, and its StopNodes, 3419-3422, touch the pool unlocked and rely on
+    // the join order). Here the join is CHECKED, not assumed, and BEFORE any
+    // teardown: while that thread is still joinable StopNodes does nothing at all.
+    // It closes no listen socket and takes neither pool: a node in m_nodes may
+    // still be in CPeerManager::node_refs with an unpinned consumer using it, just
+    // as a parked node may still be swept. Stop() and ~CConnman reach here only
+    // after StopThreads has joined; the ERROR line names the caller bug.
+    if (threadSocketHandler.joinable()) {
+        CONNMAN_LOG_NOTHROW(NET, ERROR,
+                            "[CConnman] StopNodes called while the socket-handler thread is still running; "
+                            "closing and freeing nothing (StopThreads() must run first)\n");
+        return;
+    }
 
     // Close listen socket
     if (CSock::IsValid(m_listen_socket)) {
         CSock::Close(m_listen_socket);
     }
 
-    // Disconnect all nodes
+    // Disconnect all nodes. Core's StopNodes: swap the pool out under the lock
+    // (swap cannot throw), close and delete outside it. Pins taken through CConnman
+    // (GetNode, GetNodes, PushMessage(int)) scan m_nodes, so none can be taken once it
+    // is swapped out. Pins through CPeerManager::GetNode read CPeerManager::node_refs,
+    // which this function does not touch: they are closed off by the owner calling
+    // CPeerManager::DetachAllNodes() before StopNodes (NodeContext::Shutdown,
+    // dilithion-node.cpp, dilv-node.cpp). A pin taken before either point is seen by
+    // the count below and its node is leaked.
+    std::vector<std::unique_ptr<CNode>> nodes;
+    std::vector<std::unique_ptr<CNode>> disconnected;
     {
         std::lock_guard<std::mutex> lock(cs_vNodes);
-        for (auto& node : m_nodes) {
-            node->CloseSocket();
-        }
-        m_nodes.clear();
+        nodes.swap(m_nodes);
+        disconnected.swap(m_nodes_disconnected);
     }
 
-    LogPrintf(NET, INFO, "[CConnman] Stopped\n");
+    // Lane M R2-1. From here this function OWNS every node in `nodes` and
+    // `disconnected`: an exception leaving this scope destroys both vectors and
+    // frees nodes another thread still pins. So every exit is contained. Each
+    // CloseSocket (std::mutex::lock can throw) has its own try; every other call
+    // below is noexcept (atomic loads, steady_clock, sleep_for, unique_ptr::
+    // release) or CONNMAN_LOG_NOTHROW; ~CNode is noexcept, so a throw there is
+    // std::terminate, never an unwind. The catch-all is for anything a later
+    // edit adds: it leaks every node still owned rather than free a pinned one.
+    size_t freed = 0;
+    try {
+        for (auto& node : nodes) {
+            try {
+                CONNMAN_TEST_STOP_FAULT(0, node->id);
+                node->CloseSocket();
+            } catch (...) {
+                CONNMAN_LOG_NOTHROW(NET, ERROR, "[CConnman] StopNodes: CloseSocket threw for node %d\n",
+                                    node->id);
+            }
+        }
+        CONNMAN_TEST_STOP_FAULT(1, -1);
+
+        // In both node mains every thread outside connman that can pin a
+        // CNode is stopped and joined before StopNodes: the P2P maintenance thread
+        // join, the RPC server stop, connman's own threads (StopThreads) and the
+        // async broadcaster (QuiesceAndDetach) all come before the StopNodes call.
+        // The call sites are named, not numbered, so this stays true as the files
+        // move. ~CConnman reaches here only through Stop(). That ordering is the
+        // guarantee; this is the enforcement. A caller that breaks it through CConnman
+        // costs a leak and an ERROR line. Through CPeerManager::GetNode the same holds
+        // only if the owner called DetachAllNodes() first; a missed call keeps the
+        // behaviour from before that method existed. Core's StopNodes
+        // deletes without looking at the count; this checks it.
+        auto count_pinned = [&]() {
+            size_t n = 0;
+            for (const auto* pool : {&nodes, &disconnected}) {
+                for (const auto& node : *pool) {
+                    if (node && node->GetRefCount() > 0) ++n;
+                }
+            }
+            return n;
+        };
+        size_t pinned = count_pinned();
+        if (pinned > 0) {
+            CONNMAN_LOG_NOTHROW(NET, WARN,
+                                "[CConnman] StopNodes: %zu CNode(s) still pinned by a thread outside connman; "
+                                "waiting up to %d ms for the pins to drain\n",
+                                pinned, STOPNODES_PIN_DRAIN_MS);
+            CONNMAN_TEST_STOP_DRAIN_ENTERED(pinned);
+            const auto deadline = std::chrono::steady_clock::now() +
+                                  std::chrono::milliseconds(STOPNODES_PIN_DRAIN_MS);
+            while (pinned > 0 && std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                pinned = count_pinned();
+            }
+            if (pinned > 0) {
+                CONNMAN_LOG_NOTHROW(NET, ERROR,
+                                    "[CConnman] StopNodes: %zu CNode(s) still pinned after %d ms; leaking them "
+                                    "rather than freeing a node another thread is using\n",
+                                    pinned, STOPNODES_PIN_DRAIN_MS);
+                for (auto* pool : {&nodes, &disconnected}) {
+                    for (auto& node : *pool) {
+                        if (node && node->GetRefCount() > 0) {
+                            CONNMAN_TEST_STOP_LEAKED(node.get());
+                            (void)node.release();  // deliberate leak: the holder still uses it
+                        }
+                    }
+                }
+            }
+        }
+
+        for (const auto* pool : {&nodes, &disconnected}) {
+            for (const auto& node : *pool) {
+                if (node) ++freed;
+            }
+        }
+        // v4.6.0 lane E: logged immediately BEFORE the first CNode is deleted
+        // (the "Stopped" line below comes after the deletion). The unwind-order
+        // arm requires every CNode* holder's completion marker to precede THIS
+        // line. A throwing log call must not skip the free below.
+        CONNMAN_LOG_NOTHROW(NET, INFO, "[CConnman] freeing %zu CNode(s)\n", freed);
+        nodes.clear();
+        disconnected.clear();
+    } catch (...) {
+        // Unreachable on today's code (see above); the containment for whatever
+        // a later edit adds. Which nodes are still pinned is no longer known to be
+        // stable, so every node still owned is leaked, none freed. That includes the
+        // unpinned ones, and on a throw before the close loop finished, their open
+        // sockets too: a bounded leak at shutdown, chosen over a possible free.
+        size_t leaked = 0;
+        for (auto* pool : {&nodes, &disconnected}) {
+            for (auto& node : *pool) {
+                if (node) {
+                    CONNMAN_TEST_STOP_LEAKED(node.get());
+                    (void)node.release();
+                    ++leaked;
+                }
+            }
+        }
+        CONNMAN_LOG_NOTHROW(NET, ERROR,
+                            "[CConnman] StopNodes: an exception escaped after taking ownership of the nodes; "
+                            "leaking %zu CNode(s) rather than freeing one another thread may still use\n",
+                            leaked);
+        return;
+    }
+
+    CONNMAN_LOG_NOTHROW(NET, INFO, "[CConnman] Stopped (%zu CNode(s) freed)\n", freed);
+}
+
+bool CConnman::WithPinnedNode(int nodeid, const std::function<void(CNode&)>& fn) {
+    // The PushMessage(int) discipline: find and pin under cs_vNodes, use with the
+    // lock released. Unlike Core's ForNode the callback does NOT run under
+    // cs_vNodes, so it adds no lock edge after cs_vNodes (cs_headers -> cs_vNodes
+    // -> cs_peers -> cs_nodes, net.h:459-462).
+    NodePin pin;
+    {
+        std::lock_guard<std::mutex> lock(cs_vNodes);
+        for (const auto& node : m_nodes) {
+            if (node->id == nodeid) {
+                pin.node = node->AddRef();
+                break;
+            }
+        }
+    }
+    if (!pin.node) return false;
+    fn(*pin.node);
+    return true;
 }
 
 void CConnman::Interrupt() {
@@ -328,12 +607,22 @@ void CConnman::Interrupt() {
     // Wake message handler
     WakeMessageHandler();
 
-    // IBD Redesign Phase 1: Wake async worker threads so they can exit
+    // IBD Redesign Phase 1: Wake async worker threads so they can exit.
+    // v4.6.0 lane E (lost wakeup): each worker checks flagInterruptMsgProc in
+    // its wait predicate while holding its queue mutex, then blocks in an
+    // UNTIMED wait. Pass through that mutex after the store and before the
+    // notify (Bitcoin Core's Interrupt() sets flagInterruptMsgProc under
+    // mutexMsgProc for the same reason): a worker is then either not yet at
+    // its predicate check (it sees the flag) or already waiting (the notify
+    // wakes it). Without this a notify landing between the check and the wait
+    // was lost and Stop()'s join of that worker never returned.
+    { std::lock_guard<std::mutex> lock(m_headers_queue_mutex); }
     m_headers_cv.notify_all();
+    { std::lock_guard<std::mutex> lock(m_blocks_queue_mutex); }
     m_blocks_cv.notify_all();
 }
 
-CNode* CConnman::ConnectNode(const NetProtocol::CAddress& addr, bool manual,
+CNodeRef CConnman::ConnectNode(const NetProtocol::CAddress& addr, bool manual,
                              CNode::OutboundClass cls) {
     // Phase 2: Implement outbound connection
 
@@ -345,7 +634,7 @@ CNode* CConnman::ConnectNode(const NetProtocol::CAddress& addr, bool manual,
     if (IsOurAddress(addr) && addr.port == m_options.nListenPort) {
         LogPrintf(NET, WARN, "[CConnman] Preventing self-connection to %s:%d\n",
                   ip_str.c_str(), addr.port);
-        return nullptr;
+        return CNodeRef();
     }
 
     // Step 1: Create socket and initiate async TCP connect BEFORE locking.
@@ -353,20 +642,20 @@ CNode* CConnman::ConnectNode(const NetProtocol::CAddress& addr, bool manual,
     int family = CSock::DetectFamily(ip_str);
     if (family == 0) {
         LogPrintf(NET, ERROR, "[CConnman] Invalid address family for %s\n", ip_str.c_str());
-        return nullptr;
+        return CNodeRef();
     }
     socket_t sock = socket(family, SOCK_STREAM, IPPROTO_TCP);
     if (!CSock::IsValid(sock)) {
         LogPrintf(NET, ERROR, "[CConnman] Failed to create socket for %s:%d\n",
                   ip_str.c_str(), addr.port);
-        return nullptr;
+        return CNodeRef();
     }
 
     if (!CSock::SetNonBlocking(sock)) {
         LogPrintf(NET, ERROR, "[CConnman] ConnectNode: Failed to set non-blocking for %s:%d\n",
                   ip_str.c_str(), addr.port);
         CSock::Close(sock);
-        return nullptr;
+        return CNodeRef();
     }
 
     struct sockaddr_storage ss;
@@ -375,7 +664,7 @@ CNode* CConnman::ConnectNode(const NetProtocol::CAddress& addr, bool manual,
         LogPrintf(NET, ERROR, "[CConnman] ConnectNode: Failed to fill address for %s:%d\n",
                   ip_str.c_str(), addr.port);
         CSock::Close(sock);
-        return nullptr;
+        return CNodeRef();
     }
 
     int result = connect(sock, (struct sockaddr*)&ss, ss_len);
@@ -385,14 +674,14 @@ CNode* CConnman::ConnectNode(const NetProtocol::CAddress& addr, bool manual,
         CSock::Close(sock);
         LogPrintf(NET, ERROR, "[CConnman] Failed to connect to %s:%d (error %d)\n",
                   ip_str.c_str(), addr.port, err);
-        return nullptr;
+        return CNodeRef();
     }
 #else
     if (result < 0 && errno != EINPROGRESS && errno != EAGAIN) {
         CSock::Close(sock);
         LogPrintf(NET, ERROR, "[CConnman] Failed to connect to %s:%d (error %d)\n",
                   ip_str.c_str(), addr.port, errno);
-        return nullptr;
+        return CNodeRef();
     }
 #endif
 
@@ -412,7 +701,7 @@ CNode* CConnman::ConnectNode(const NetProtocol::CAddress& addr, bool manual,
                     LogPrintf(NET, WARN, "[CConnman] Skipping duplicate outbound to %s:%d (already connected)\n",
                               ip_str.c_str(), addr.port);
                     CSock::Close(sock);
-                    return nullptr;
+                    return CNodeRef();
                 }
             }
         }
@@ -439,7 +728,7 @@ CNode* CConnman::ConnectNode(const NetProtocol::CAddress& addr, bool manual,
                           static_cast<long>(OUTBOUND_LIMIT_LOG_INTERVAL_SECONDS));
             }
             CSock::Close(sock);
-            return nullptr;
+            return CNodeRef();
         }
 
         // Create CNode and add to m_nodes (still holding lock)
@@ -458,13 +747,16 @@ CNode* CConnman::ConnectNode(const NetProtocol::CAddress& addr, bool manual,
         if (!DispatchPeerConnected(node_id, pnode, addr, false)) {
             LogPrintf(NET, WARN, "[CConnman] Not connecting to banned IP %s\n", ip_str.c_str());
             // node destructor closes socket
-            return nullptr;
+            return CNodeRef();
         }
         m_nodes.push_back(std::move(node));
 
         LogPrintf(NET, INFO, "[CConnman] Connecting to %s:%d (node %d)\n",
                   ip_str.c_str(), addr.port, pnode->id);
-        return pnode;
+        // The pin is taken in the same cs_vNodes scope that inserted the node
+        // (the return value is built before the lock is released), so the reaper
+        // cannot free it before the caller's first read.
+        return CNodeRef(pnode->AddRef());
     }
 }
 
@@ -506,7 +798,7 @@ bool CConnman::AcceptConnection(std::unique_ptr<CSocket> socket, const NetProtoc
     //     peers.cpp:1708           headers_manager->OnPeerDisconnected(id)
     //     headers_manager.cpp:1470  lock_guard(cs_headers)             ACQUIRED
     //
-    // against the live reverse edge headers_manager.cpp:222 (cs_headers) -> :498
+    // against the live reverse edge headers_manager.cpp:565 (cs_headers) -> :498
     // PushMessage -> connman.cpp:598 (cs_vNodes). Both non-recursive: deadlock.
     //
     // The codebase already knew: the sibling accept path at connman.cpp:1302-1310
@@ -661,24 +953,34 @@ void CConnman::DisconnectNode(int nodeid, const std::string& reason) {
     }
 }
 
-std::vector<CNode*> CConnman::GetNodes() const {
-    std::vector<CNode*> result;
+std::vector<CNodeRef> CConnman::GetNodes() const {
+    std::vector<CNodeRef> result;
     std::lock_guard<std::mutex> lock(cs_vNodes);
-    result.reserve(m_nodes.size());
+    result.reserve(m_nodes.size());  // before pinning: a throw here takes no pin
     for (const auto& node : m_nodes) {
-        result.push_back(node.get());
+        result.push_back(CNodeRef(node->AddRef()));  // capacity reserved: push_back cannot throw
     }
     return result;
 }
 
-CNode* CConnman::GetNode(int nodeid) const {
+CNodeRef CConnman::GetNode(int nodeid) const {
     std::lock_guard<std::mutex> lock(cs_vNodes);
     for (const auto& node : m_nodes) {
         if (node->id == nodeid) {
-            return node.get();
+            return CNodeRef(node->AddRef());
         }
     }
-    return nullptr;
+    return CNodeRef();
+}
+
+bool CConnman::IsNodeLive(int nodeid) const {
+    std::lock_guard<std::mutex> lock(cs_vNodes);
+    for (const auto& node : m_nodes) {
+        if (node->id == nodeid) {
+            return !node->fDisconnect.load();
+        }
+    }
+    return false;
 }
 
 size_t CConnman::GetNodeCount() const {
@@ -686,19 +988,89 @@ size_t CConnman::GetNodeCount() const {
     return m_nodes.size();
 }
 
-void CConnman::PushMessage(CNode* pnode, CSerializedNetMsg&& msg) {
-    if (!pnode) return;
-    pnode->PushSendMsg(std::move(msg));
+bool CConnman::PushMessage(CNode* pnode, CSerializedNetMsg&& msg) {
+    if (!pnode) return false;
+    if (pnode->PushSendMsg(std::move(msg))) return true;
+    // Refused: the push would have taken this peer's send queue past the hard cap H, and the peer is
+    // already marked for disconnect (CNode::PushSendMsg). Reported here, after cs_vSendMsg is
+    // released, once per peer: the latch keeps a producer that keeps pushing from repeating the line.
+    // No ban and no misbehavior score: a peer that stops draining is dropped, not penalised.
+    if (!pnode->fSendCapLogged.exchange(true)) {
+        LogPrintf(NET, WARN, "[CConnman] Node %d send queue hard cap reached (%zu bytes queued, cap %zu); disconnecting\n",
+                  pnode->id, pnode->GetSendMemUsage(), NetBackpressure::SendHardCapBytes());
+    }
+    return false;
 }
 
 bool CConnman::PushMessage(int nodeid, CSerializedNetMsg&& msg) {
-    CNode* pnode = GetNode(nodeid);
+    // Bitcoin Core ForNode discipline: find the node AND pin it under cs_vNodes.
+    // GetNode() releases the lock before returning, and DisconnectNodes could
+    // delete the node before PushSendMsg ran (a lifetime error on any thread).
+    NodePin pin;
+    {
+        std::lock_guard<std::mutex> lock(cs_vNodes);
+        for (const auto& node : m_nodes) {
+            if (node->id == nodeid) {
+                pin.node = node->AddRef();
+                break;
+            }
+        }
+    }
+    CNode* pnode = pin.node;
     if (!pnode) {
         LogPrintf(NET, WARN, "[CConnman] PushMessage failed: node %d not found\n", nodeid);
         return false;
     }
-    PushMessage(pnode, std::move(msg));
+    return PushMessage(pnode, std::move(msg));
+}
+
+bool CConnman::QueueGetData(int nodeid, std::vector<NetProtocol::CInv>&& items) {
+    NodePin pin;
+    NetBackpressure::g_getdata_node_lookups.fetch_add(1, std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> lock(cs_vNodes);
+        for (const auto& node : m_nodes) {
+            if (node->id == nodeid) { pin.node = node->AddRef(); break; }
+        }
+    }
+    if (!pin.node) return false;
+    pin.node->QueueGetData(std::move(items));
     return true;
+}
+
+bool CConnman::ServeGetDataBacklog(int nodeid, const std::function<bool(const NetProtocol::CInv&)>& serve) {
+    NodePin pin;
+    NetBackpressure::g_getdata_node_lookups.fetch_add(1, std::memory_order_relaxed);   // N9: one lookup per call
+    {
+        std::lock_guard<std::mutex> lock(cs_vNodes);
+        for (const auto& node : m_nodes) {
+            if (node->id == nodeid) { pin.node = node->AddRef(); break; }
+        }
+    }
+    if (!pin.node) return true;
+    NetProtocol::CInv inv;
+    bool block_served = false;
+    // Core: tx items while unpaused, then at most one non-tx item, then return (the caller reports
+    // more work if an unpaused backlog remains).
+    while (!block_served && pin.node->PopGetDataUnlessPaused(inv, /*allow_non_tx=*/true)) {
+        if (inv.type != NetProtocol::MSG_TX_INV) block_served = true;
+        if (!serve(inv)) {
+            pin.node->ClearGetData();
+            return false;
+        }
+    }
+    return true;
+}
+
+void CConnman::ClearGetData(int nodeid) {
+    NodePin pin;
+    {
+        std::lock_guard<std::mutex> lock(cs_vNodes);
+        for (const auto& node : m_nodes) {
+            if (node->id == nodeid) { pin.node = node->AddRef(); break; }
+        }
+    }
+    if (pin.node) pin.node->ClearGetData();
 }
 
 bool CConnman::PushMessage(int nodeid, const CNetMessage& msg) {
@@ -709,13 +1081,13 @@ bool CConnman::PushMessage(int nodeid, const CNetMessage& msg) {
     return PushMessage(nodeid, std::move(serialized));
 }
 
-void CConnman::PushMessage(CNode* pnode, const CNetMessage& msg) {
-    if (!pnode) return;
+bool CConnman::PushMessage(CNode* pnode, const CNetMessage& msg) {
+    if (!pnode) return false;
     // Convert CNetMessage to CSerializedNetMsg
     std::string command = msg.header.GetCommand();
     std::vector<uint8_t> data = msg.Serialize();
     CSerializedNetMsg serialized(std::move(command), std::move(data));
-    PushMessage(pnode, std::move(serialized));
+    return PushMessage(pnode, std::move(serialized));
 }
 
 void CConnman::WakeMessageHandler() {
@@ -727,6 +1099,7 @@ void CConnman::WakeMessageHandler() {
 }
 
 void CConnman::ThreadSocketHandler() {
+    LiveThreadScope live_scope(m_live_threads);  // v4.6.0 lane E: see StopThreads()
     LogPrintf(NET, INFO, "[CConnman] ThreadSocketHandler started\n");
 
     // Track when we last ran inactivity check (don't run every iteration)
@@ -767,7 +1140,296 @@ void CConnman::ThreadSocketHandler() {
     LogPrintf(NET, INFO, "[CConnman] ThreadSocketHandler stopped\n");
 }
 
+using NetBackpressure::RequestElicitsLargeResponse;
+
+// One pass of the message handler: collect, route and process what is ready. Returns fMoreWork
+// (Core ThreadMessageHandler): true only when a non-paused peer still has work. Split out of
+// ThreadMessageHandler so a test drives exactly the production pass without the thread.
+bool CConnman::MessageHandlerPass() {
+    bool fMoreWork = false;
+
+    // IBD Redesign Phase 1: Collect messages and route by type
+    // Headers and blocks go to async queues (never block this thread)
+    // Control messages (version, verack, ping, pong, etc.) process inline (fast)
+
+    struct PendingMessage {
+        int node_id;
+        CNode* node;   // pinned for the whole pass (PinnedNodes below)
+        CProcessedMsg msg;
+    };
+    std::vector<PendingMessage> pending_messages;
+    std::vector<CNode*> getdata_backlog_nodes;   // NETH-2: peers whose getdata backlog is served this pass
+
+    // N1: room left in the two async queues. Only this thread pushes to them and the workers only
+    // pop, so room read here can only grow before the routing step below uses it. A headers / block
+    // message that does not fit is NOT popped from its peer: it stays charged in vProcessMsg, so the
+    // receive bound (fPauseRecv) backpressures the socket. Nothing is dropped (Core has no second
+    // queue: it processes inline, so the socket-side bound is the only one).
+    size_t headers_room = 0, blocks_room = 0;
+    {
+        std::lock_guard<std::mutex> hl(m_headers_queue_mutex);
+        headers_room = m_headers_queue.size() < MAX_HEADERS_QUEUE_SIZE ? MAX_HEADERS_QUEUE_SIZE - m_headers_queue.size() : 0;
+    }
+    {
+        std::lock_guard<std::mutex> bl(m_blocks_queue_mutex);
+        blocks_room = m_blocks_queue.size() < MAX_BLOCKS_QUEUE_SIZE ? MAX_BLOCKS_QUEUE_SIZE - m_blocks_queue.size() : 0;
+    }
+    const auto admit = [&](const std::string& cmd) {
+        if (cmd == "headers") {
+            if (headers_room == 0) return false;
+            --headers_room;
+        } else if (cmd == "block") {
+            if (blocks_room == 0) return false;
+            --blocks_room;
+        }
+        return true;
+    };
+
+    // Bitcoin Core ThreadMessageHandler NodesSnapshot: every node is pinned
+    // while this batch is processed, so a CNode* that a handler on this thread
+    // resolves by id (ProcessVersionMessage, ProcessVerackMessage, the node's
+    // on_version/on_verack callbacks) stays valid if the peer hangs up and
+    // DisconnectNodes reaps it meanwhile. Released after the routing loop.
+    PinnedNodes pinned;
+
+    // Collect messages while holding cs_vNodes (short lock duration)
+    {
+        std::lock_guard<std::mutex> lock(cs_vNodes);
+        pinned.Reserve(m_nodes.size());
+        for (auto& node : m_nodes) {
+            pinned.Pin(node.get());
+        }
+
+        // Fairness: Max messages per node per batch
+        constexpr int MAX_MSGS_PER_NODE_PER_BATCH = 50;
+        // Global batch limit
+        constexpr int MAX_MSGS_TOTAL_PER_BATCH = 500;
+
+        // N4: the walk starts at a rotating offset, and after a global cutoff the next pass resumes
+        // just past the last peer visited, so a ready peer behind the cutoff is reached within a
+        // bounded number of passes instead of being starved by peers at the front of m_nodes.
+        const size_t n_nodes = m_nodes.size();
+        const size_t start = n_nodes ? m_handler_start % n_nodes : 0;
+        size_t next_start = start + 1;
+
+        for (size_t visited = 0; visited < n_nodes; ++visited) {
+            auto& node = m_nodes[(start + visited) % n_nodes];
+            if (node->fDisconnect.load()) {
+                continue;
+            }
+
+            // NETH-2 (Core net_processing.cpp:5405-5413). A peer with an unserved getdata backlog is
+            // served that backlog BEFORE another of its messages is touched ("this maintains the order
+            // of responses and prevents m_getdata_requests to grow unbounded"); a send-paused peer is
+            // not processed at all ("Don't bother if send buffer is too full to respond anyway") and
+            // does not count as more work (net.cpp:2956), so the handler sleeps instead of spinning.
+            const bool send_paused = node->fPauseSend.load();
+            if (node->HasPendingGetData() && !send_paused) {
+                getdata_backlog_nodes.push_back(node.get());
+                continue;
+            }
+            // M-1 (mutual pause). A peer that is send-paused AND recv-paused cannot make progress
+            // by waiting: its own backlog / sends wait for the remote to read, and the remote may be
+            // in the same state toward us (two nodes each serving the other large blocks), so neither
+            // reads and both sit until the socket timeout. Core has the same shape and avoids it by
+            // never downloading from a peer without more chain work, plus its 20 minute timeout.
+            // Here, in that state only, the handler pops messages that cannot elicit a large
+            // response (blocks, headers, inv, pings...) so the receive backlog drains, reading
+            // resumes and the remote's send queue drains. A request that CAN elicit a large response
+            // stays queued. The popping is itself bounded by the peer's send memory: it stops once that
+            // passes C = 2 x send bound + MAX_PROTOCOL_MESSAGE_LENGTH. C is above anything an honest
+            // peer has queued when relief starts (the send bound plus one maximum-size message: the
+            // getdata server stops at the pause and sends at most one non-tx item per call, and a block
+            // is never pushed unsolicited), so honest pairs always get relief; a smaller C (2 x the
+            // bound alone) stalls two honest peers exchanging 4 MiB blocks. The queue is therefore at
+            // most C plus the responses to the messages popped in the last pass: responses are pushed
+            // after this walk, so the check below cannot see them. That is at most
+            // MAX_MSGS_PER_NODE_PER_BATCH messages, all admitted (none is a getdata, getheaders,
+            // getaddr, mempool or getblocktxn). For every admitted command but one, the reply is no
+            // larger than the message that caused it, or is a fixed small message: the getdata for a
+            // tx inv is at most 50000 items x 36 bytes + CompactSize (net.cpp inv/getdata rows,
+            // 1,800,009 bytes) and needs an inv of the same size from the peer, a cmpctblock draws a
+            // request of at most half its size, a pong is 32 bytes, a dnaires at most 8192 + 24.
+            // headers queues at most one getheaders per message (HeadersManager::ProcessHeaders makes
+            // at most one fork request attempt per call, as Core sends one per unconnecting headers
+            // message), so it draws at most one reply per message like the others. That reply is about 1.1 KB (a
+            // locator and a stop hash) against a trigger that can be one 145 byte header, so it is the
+            // one reply that can exceed its trigger in bytes; a full pass of
+            // MAX_MSGS_PER_NODE_PER_BATCH messages adds at most that many such replies, a few tens of
+            // KB against the margin H keeps above C. The relief ceiling does not bound the queue on
+            // its own: the hard cap H in CNode::PushSendMsg does, whatever any handler pushes and
+            // whether or not the push answers a message (relay announcements, pings, headers replies).
+            // What was requested stays below H for two reasons. Requested responses stop at the send
+            // pause. Replies to messages popped here stop at C (plus the last pass's replies, bounded
+            // above): the check at the top of the loop reads the send memory before each pop, so once
+            // the queue is above C nothing more is popped, and replies cannot pile up over several
+            // passes. H = 2 x C + the receive bound + MAX_PROTOCOL_MESSAGE_LENGTH is above both. A
+            // peer that reads more slowly than we push unsolicited messages (relay, ping) reaches H
+            // and is disconnected, with one log line and no ban. The send timeout (H-1) bounds how
+            // long a stalled queue is kept.
+            const bool relief = send_paused && node->fPauseRecv.load();
+            if (send_paused && !relief) {
+                continue;
+            }
+            const size_t relief_ceiling = NetBackpressure::ReliefCeilingBytes();
+
+            int msgs_from_this_node = 0;
+            bool held_by_async_queue = false;
+            bool hit_global_cutoff = false;
+            CProcessedMsg processed_msg;
+            while (true) {
+                // Lock order: read at the top of the iteration, never inside the PopProcessMsgIf
+                // lambda. GetSendMemUsage takes cs_vSendMsg, a leaf (its holders are the CNode
+                // accessors in node.cpp, which take nothing else), so here it adds only the edge
+                // cs_vNodes -> cs_vSendMsg; inside the lambda cs_vProcessMsg is held and it would
+                // add cs_vProcessMsg -> cs_vSendMsg.
+                if (relief && node->GetSendMemUsage() > relief_ceiling) {
+                    break;
+                }
+                bool refused = false;
+                if (!node->PopProcessMsgIf(processed_msg, [&](const std::string& cmd) {
+                        if (relief && RequestElicitsLargeResponse(cmd)) return false;
+                        if (admit(cmd)) return true;
+                        refused = true;
+                        return false;
+                    })) {
+                    held_by_async_queue = refused;
+                    break;
+                }
+                // PIPELINE COUNTER: Step 3 - Block popped from node's vProcessMsg
+                if (processed_msg.command == "block") {
+                    g_blocks_popped_from_node++;
+                }
+                const bool large_response = RequestElicitsLargeResponse(processed_msg.command);
+                pending_messages.push_back({node->id, node.get(), std::move(processed_msg)});
+                msgs_from_this_node++;
+
+                // Core handles ONE message per peer per pass, so the pause is re-read after every
+                // response. A batch of up to 50 would let 50 requests push 50 responses before the
+                // flag is next read; stop after any request whose response can be large.
+                if (large_response) {
+                    break;
+                }
+                if (msgs_from_this_node >= MAX_MSGS_PER_NODE_PER_BATCH) {
+                    break;
+                }
+                if (pending_messages.size() >= static_cast<size_t>(MAX_MSGS_TOTAL_PER_BATCH)) {
+                    fMoreWork = true;
+                    hit_global_cutoff = true;
+                    break;
+                }
+            }
+
+            // A message held back by a full async queue is not "more work" (that would spin): the
+            // worker that frees a slot wakes this thread (WakeMessageHandler).
+            if (!held_by_async_queue && node->HasProcessMsgs() && !node->fPauseSend.load()) {
+                fMoreWork = true;
+            }
+            if (relief && msgs_from_this_node > 0 && node->HasProcessMsgs()) {
+                fMoreWork = true;   // M-1: keep draining while the mutual pause lasts
+            }
+
+            if (hit_global_cutoff || pending_messages.size() >= static_cast<size_t>(MAX_MSGS_TOTAL_PER_BATCH)) {
+                next_start = start + visited + 1;
+                break;
+            }
+        }
+        m_handler_start = n_nodes ? next_start % n_nodes : 0;
+    }
+    // cs_vNodes released
+
+    // Route messages by type
+    int headers_queued = 0;
+    int blocks_queued = 0;
+    int control_processed = 0;
+
+    for (const auto& pending : pending_messages) {
+        // SHUTSTALL: CConnman::Stop() joins this thread, so a stop that arrives mid-pass must not
+        // wait for the rest of a batch (up to 500 inline messages). Bitcoin Core v28.0
+        // ThreadMessageHandler (net.cpp:2950-2962) returns once flagInterruptMsgProc is set,
+        // after each node's ProcessMessages and SendMessages; here the test is per message.
+        // Shutdown discards the unrouted remainder; the batch pin is released below as usual.
+        if (flagInterruptMsgProc.load()) {
+            fMoreWork = false;
+            break;
+        }
+        const std::string& cmd = pending.msg.command;
+
+        // IBD Redesign: Route headers and blocks to async queues
+        if (cmd == "headers") {
+            // Queue for async processing - NEVER BLOCK HERE. Room was reserved at collection (N1):
+            // nothing is dropped.
+            {
+                std::lock_guard<std::mutex> lock(m_headers_queue_mutex);
+                m_headers_queue.push({pending.node_id, pending.msg.command, pending.msg.data, pending.msg.stamp});
+            }
+            m_headers_cv.notify_one();
+            headers_queued++;
+        }
+        else if (cmd == "block") {
+            // Queue for async processing - NEVER BLOCK HERE. Room was reserved at collection (N1).
+            {
+                std::lock_guard<std::mutex> lock(m_blocks_queue_mutex);
+                m_blocks_queue.push({pending.node_id, pending.msg.command, pending.msg.data, pending.msg.stamp});
+            }
+            m_blocks_cv.notify_one();
+            blocks_queued++;
+            // PIPELINE COUNTER: Step 4 - Block pushed to m_blocks_queue
+            g_blocks_routed_to_queue++;
+        }
+        else {
+            // Control messages: process inline (fast - version, verack, ping, pong, inv, getdata, etc.)
+            bool success = ProcessQueuedMessage({pending.node_id, pending.msg.command, pending.msg.data, pending.msg.stamp});
+            if (!success) {
+                // Inside the batch-pin scope: a throwing log must not end the loop.
+                CONNMAN_LOG_NOTHROW(NET, WARN, "[CConnman] Failed to process control message '%s' from node %d\n",
+                                    cmd.c_str(), pending.node_id);
+            }
+            control_processed++;
+            // N3: a getdata serves tx items and at most ONE block per call, so a backlog may remain
+            // although the peer is not paused: that is more work (Core ProcessGetData returns it).
+            if (RequestElicitsLargeResponse(cmd) && pending.node->HasPendingGetData() && !pending.node->fPauseSend.load()) {
+                fMoreWork = true;
+            }
+        }
+    }
+
+    // NETH-2: serve each peer's getdata backlog, item by item, until its send buffer is full again.
+    // The batch pin is still held, so the node outlives the call. A drained, un-paused peer that
+    // still has messages is more work (net_processing.cpp:5405-5409 returns "more work" the same way).
+    for (CNode* node : getdata_backlog_nodes) {
+        // SHUTSTALL: same per-iteration interrupt test as the routing loop above (Core net.cpp:2958-2962).
+        if (flagInterruptMsgProc.load()) {
+            fMoreWork = false;
+            break;
+        }
+        if (!m_msg_processor) {
+            // N8: nothing can serve the backlog; keeping it would leave the peer skipped forever.
+            node->ClearGetData();
+            static std::atomic<bool> s_logged{false};
+            if (!s_logged.exchange(true)) {
+                LogPrintf(NET, WARN, "[CConnman] getdata backlog dropped: no message processor registered\n");
+            }
+            continue;
+        }
+        m_msg_processor->ProcessPendingGetData(node->id);
+        if (!node->fPauseSend.load() && (node->HasProcessMsgs() || node->HasPendingGetData())) {
+            fMoreWork = true;
+        }
+    }
+    pinned.ReleaseAll();
+
+    // Log routing summary (reduced logging)
+    if (headers_queued > 0 || blocks_queued > 0) {
+        LogPrintf(NET, DEBUG, "[CConnman] Routed: %d headers, %d blocks to async; %d control inline\n",
+                  headers_queued, blocks_queued, control_processed);
+    }
+
+    return fMoreWork;
+}
+
 void CConnman::ThreadMessageHandler() {
+    LiveThreadScope live_scope(m_live_threads);  // v4.6.0 lane E: see StopThreads()
     LogPrintf(NET, INFO, "[CConnman] ThreadMessageHandler started (async dispatch mode)\n");
 
     while (!flagInterruptMsgProc.load()) {
@@ -780,119 +1442,7 @@ void CConnman::ThreadMessageHandler() {
         // (getheaders/getdata/inv), and those resolve block indices.
         g_chainstate.EpochCheckpoint("p2p-msg-handler");
 
-        bool fMoreWork = false;
-
-        // IBD Redesign Phase 1: Collect messages and route by type
-        // Headers and blocks go to async queues (never block this thread)
-        // Control messages (version, verack, ping, pong, etc.) process inline (fast)
-
-        struct PendingMessage {
-            int node_id;
-            CProcessedMsg msg;
-        };
-        std::vector<PendingMessage> pending_messages;
-
-        // Collect messages while holding cs_vNodes (short lock duration)
-        {
-            std::lock_guard<std::mutex> lock(cs_vNodes);
-
-            // Fairness: Max messages per node per batch
-            constexpr int MAX_MSGS_PER_NODE_PER_BATCH = 50;
-            // Global batch limit
-            constexpr int MAX_MSGS_TOTAL_PER_BATCH = 500;
-
-            for (auto& node : m_nodes) {
-                if (node->fDisconnect.load()) {
-                    continue;
-                }
-
-                int msgs_from_this_node = 0;
-                CProcessedMsg processed_msg;
-                while (node->PopProcessMsg(processed_msg)) {
-                    // PIPELINE COUNTER: Step 3 - Block popped from node's vProcessMsg
-                    if (processed_msg.command == "block") {
-                        g_blocks_popped_from_node++;
-                    }
-                    pending_messages.push_back({node->id, std::move(processed_msg)});
-                    msgs_from_this_node++;
-
-                    if (msgs_from_this_node >= MAX_MSGS_PER_NODE_PER_BATCH) {
-                        break;
-                    }
-                    if (pending_messages.size() >= static_cast<size_t>(MAX_MSGS_TOTAL_PER_BATCH)) {
-                        fMoreWork = true;
-                        break;
-                    }
-                }
-
-                if (node->HasProcessMsgs()) {
-                    fMoreWork = true;
-                }
-
-                if (pending_messages.size() >= static_cast<size_t>(MAX_MSGS_TOTAL_PER_BATCH)) {
-                    break;
-                }
-            }
-        }
-        // cs_vNodes released
-
-        // Route messages by type
-        int headers_queued = 0;
-        int blocks_queued = 0;
-        int control_processed = 0;
-
-        for (const auto& pending : pending_messages) {
-            const std::string& cmd = pending.msg.command;
-
-            // IBD Redesign: Route headers and blocks to async queues
-            if (cmd == "headers") {
-                // Queue for async processing - NEVER BLOCK HERE
-                {
-                    std::lock_guard<std::mutex> lock(m_headers_queue_mutex);
-                    // BUG #275: Drop oldest headers if queue is full to prevent OOM
-                    if (m_headers_queue.size() >= MAX_HEADERS_QUEUE_SIZE) {
-                        m_headers_queue.pop();
-                        LogPrintf(NET, WARN, "[CConnman] Headers queue full (%zu), dropped oldest entry\n",
-                                  MAX_HEADERS_QUEUE_SIZE);
-                    }
-                    m_headers_queue.push({pending.node_id, pending.msg.command, pending.msg.data});
-                }
-                m_headers_cv.notify_one();
-                headers_queued++;
-            }
-            else if (cmd == "block") {
-                // Queue for async processing - NEVER BLOCK HERE
-                {
-                    std::lock_guard<std::mutex> lock(m_blocks_queue_mutex);
-                    // BUG #275: Drop oldest blocks if queue is full to prevent OOM
-                    if (m_blocks_queue.size() >= MAX_BLOCKS_QUEUE_SIZE) {
-                        m_blocks_queue.pop();
-                        LogPrintf(NET, WARN, "[CConnman] Blocks queue full (%zu), dropped oldest entry\n",
-                                  MAX_BLOCKS_QUEUE_SIZE);
-                    }
-                    m_blocks_queue.push({pending.node_id, pending.msg.command, pending.msg.data});
-                }
-                m_blocks_cv.notify_one();
-                blocks_queued++;
-                // PIPELINE COUNTER: Step 4 - Block pushed to m_blocks_queue
-                g_blocks_routed_to_queue++;
-            }
-            else {
-                // Control messages: process inline (fast - version, verack, ping, pong, inv, getdata, etc.)
-                bool success = ProcessQueuedMessage({pending.node_id, pending.msg.command, pending.msg.data});
-                if (!success) {
-                    LogPrintf(NET, WARN, "[CConnman] Failed to process control message '%s' from node %d\n",
-                              cmd.c_str(), pending.node_id);
-                }
-                control_processed++;
-            }
-        }
-
-        // Log routing summary (reduced logging)
-        if (headers_queued > 0 || blocks_queued > 0) {
-            LogPrintf(NET, DEBUG, "[CConnman] Routed: %d headers, %d blocks to async; %d control inline\n",
-                      headers_queued, blocks_queued, control_processed);
-        }
+        const bool fMoreWork = MessageHandlerPass();
 
         // Wait for more work
         if (!fMoreWork && !flagInterruptMsgProc.load()) {
@@ -926,7 +1476,7 @@ bool CConnman::ProcessQueuedMessage(const QueuedMessage& msg) {
     // Process using message processor or fallback handler
     bool success = false;
     if (m_msg_processor) {
-        success = m_msg_processor->ProcessMessage(msg.node_id, message);
+        success = m_msg_processor->ProcessMessage(msg.node_id, message, msg.stamp.matched ? &msg.stamp : nullptr);
     } else if (m_msg_handler) {
         // Fallback to callback if processor not set
         std::lock_guard<std::mutex> lock(cs_vNodes);
@@ -964,6 +1514,7 @@ bool CConnman::ProcessQueuedMessage(const QueuedMessage& msg) {
 // Processes headers messages asynchronously - headers processing can take 100+ seconds
 // for 2000 headers with RandomX, so this MUST NOT block the message handler
 void CConnman::HeadersWorkerThread() {
+    LiveThreadScope live_scope(m_live_threads);  // v4.6.0 lane E: see StopThreads()
     LogPrintf(NET, INFO, "[CConnman] HeadersWorkerThread started\n");
 
     while (!flagInterruptMsgProc.load()) {
@@ -1005,6 +1556,7 @@ void CConnman::HeadersWorkerThread() {
             msg = std::move(m_headers_queue.front());
             m_headers_queue.pop();
         }
+        WakeMessageHandler();   // N1: a freed slot may admit a message the handler held back
 
         // Process headers message (expensive - RandomX hash computation)
         LogPrintf(NET, DEBUG, "[HeadersWorker] Processing headers from node %d\n", msg.node_id);
@@ -1025,6 +1577,7 @@ void CConnman::HeadersWorkerThread() {
 // Processes block messages asynchronously - block validation can take time
 // and we don't want to block the message handler
 void CConnman::BlocksWorkerThread() {
+    LiveThreadScope live_scope(m_live_threads);  // v4.6.0 lane E: see StopThreads()
     LogPrintf(NET, INFO, "[CConnman] BlocksWorkerThread started\n");
 
     while (!flagInterruptMsgProc.load()) {
@@ -1066,6 +1619,7 @@ void CConnman::BlocksWorkerThread() {
             msg = std::move(m_blocks_queue.front());
             m_blocks_queue.pop();
         }
+        WakeMessageHandler();   // N1: a freed slot may admit a message the handler held back
 
         // PIPELINE COUNTER: Step 5 - Block popped by BlocksWorkerThread
         g_blocks_worker_received++;
@@ -1085,7 +1639,9 @@ void CConnman::BlocksWorkerThread() {
                   msg.node_id, elapsed, success);
 
         // PIPELINE COUNTER SUMMARY - Log every block to find where they drop
-        LogPrintf(NET, INFO, "[PIPELINE] extracted=%d pushed=%d popped=%d routed=%d worker=%d processed=%d\n",
+        // OPS-5: left-on debugging instrument, was a level louder (INFO) than the
+        // permanent per-block log immediately above it (DEBUG) — demoted.
+        LogPrintf(NET, DEBUG, "[PIPELINE] extracted=%d pushed=%d popped=%d routed=%d worker=%d processed=%d\n",
                   g_blocks_extracted.load(), g_blocks_pushed_to_node.load(),
                   g_blocks_popped_from_node.load(), g_blocks_routed_to_queue.load(),
                   g_blocks_worker_received.load(), g_blocks_processed.load());
@@ -1122,6 +1678,7 @@ void CConnman::RemoveManualNode(const std::string& ip_str) {
 }
 
 void CConnman::ThreadOpenConnections() {
+    LiveThreadScope live_scope(m_live_threads);  // v4.6.0 lane E: see StopThreads()
     LogPrintf(NET, INFO, "[CConnman] ThreadOpenConnections started\n");
 
     // Phase 4 port: per-class outbound targets, sourced from chainparams.
@@ -1182,7 +1739,7 @@ void CConnman::ThreadOpenConnections() {
             // Attempt connection to seed
             LogPrintf(NET, INFO, "[CConnman] Connecting to seed node %s:%d\n",
                       seed_ip.c_str(), seed_addr.port);
-            CNode* pnode = ConnectNode(seed_addr);
+            CNodeRef pnode = ConnectNode(seed_addr);
             if (pnode) {
                 // Note: Connection is async - STATE_CONNECTING until TCP handshake completes
                 // Don't mark as "connected" yet - SocketHandler will log when connection succeeds
@@ -1228,7 +1785,7 @@ void CConnman::ThreadOpenConnections() {
                 if (connected_ips.count(ip_str)) continue;
                 if (!addr.IsRoutable()) continue;
                 m_peer_manager->MarkAddressTried(addr);
-                CNode* pnode = ConnectNode(addr, /*manual=*/false, cls);
+                CNodeRef pnode = ConnectNode(addr, /*manual=*/false, cls);
                 if (pnode) {
                     LogPrintf(NET, INFO,
                         "[CConnman] ThreadOpenConnections: connected to %s as %s (node %d)\n",
@@ -1278,7 +1835,7 @@ void CConnman::ThreadOpenConnections() {
 
                 LogPrintf(NET, INFO, "[CConnman] Auto-reconnecting manual node %s:%d\n",
                           manual_ip.c_str(), manual_addr.port);
-                CNode* pnode = ConnectNode(manual_addr, true);
+                CNodeRef pnode = ConnectNode(manual_addr, true);
                 if (pnode) {
                     connected_endpoints.insert(std::move(manual_endpoint));
                     connected_ips.insert(std::move(manual_ip));
@@ -1304,7 +1861,11 @@ void CConnman::SocketHandler() {
                 continue;
             }
 
-            recv_set.insert(sock);
+            // NETH-2 (Core net.cpp:2003): a peer whose unprocessed backlog is over the receive bound
+            // is not read until the handler drains it. It stays in the error set, so a reset is seen.
+            if (!node->fPauseRecv.load()) {
+                recv_set.insert(sock);
+            }
             // Add to send_set if: has messages to send OR connection is in progress
             // For non-blocking connect(), writability indicates connection completed
             int node_state = node->state.load();
@@ -1354,6 +1915,22 @@ void CConnman::SocketHandler() {
                 }
 #endif
                 break;  // No more pending connections
+            }
+
+            // A descriptor at/above FD_SETSIZE cannot be waited on by this
+            // select() loop; refuse it
+            // here, while we still own it outright and nothing references it.
+            if (!IsFdSelectable(static_cast<fdset_sock_t>(client_fd))) {
+                static std::atomic<uint64_t> s_refusals{0};
+                const uint64_t n = ++s_refusals;
+                if (ShouldLogRefusal(n)) {
+                    LogPrintf(NET, ERROR, "[CConnman] Refusing inbound: descriptor %lld >= FD_SETSIZE %d - "
+                              "the process is at its open-file limit (refusal #%llu)\n",
+                              static_cast<long long>(client_fd), static_cast<int>(FD_SETSIZE),
+                              static_cast<unsigned long long>(n));
+                }
+                CSock::Close(client_fd);
+                continue;
             }
 
             // Set non-blocking
@@ -1592,44 +2169,65 @@ bool CConnman::SocketEventsSelect(std::set<int>& recv_set, std::set<int>& send_s
     FD_ZERO(&fd_error);
 
     int max_fd = 0;
-
-    for (int sock : recv_set) {
-        FD_SET(sock, &fd_recv);
-        if (sock > max_fd) max_fd = sock;
-    }
-    for (int sock : send_set) {
-        FD_SET(sock, &fd_send);
-        if (sock > max_fd) max_fd = sock;
-    }
-    for (int sock : error_set) {
-        FD_SET(sock, &fd_error);
-        if (sock > max_fd) max_fd = sock;
+    size_t n_added = 0;
+    // Sockets an fd_set cannot hold (see util/fdset_guard.h). They are
+    // handed back as error-ready so SocketHandler marks them for disconnect;
+    // they are never FD_SET (UB) nor FD_ISSET (also UB).
+    std::set<int> unselectable;
+    auto add_all = [&](const std::set<int>& src, fd_set* dst) {
+        for (int sock : src) {
+            if (!FdSetAdd(static_cast<fdset_sock_t>(sock), dst)) {
+                unselectable.insert(sock);
+                continue;
+            }
+            ++n_added;
+            if (sock > max_fd) max_fd = sock;
+        }
+    };
+    add_all(recv_set, &fd_recv);
+    add_all(send_set, &fd_send);
+    add_all(error_set, &fd_error);
+    if (!unselectable.empty()) {
+        static std::atomic<uint64_t> s_refusals{0};
+        const uint64_t n = ++s_refusals;
+        if (ShouldLogRefusal(n)) {
+            LogPrintf(NET, ERROR, "[CConnman] SocketEventsSelect: %zu socket(s) with descriptor >= FD_SETSIZE (%d) "
+                      "cannot be waited on; marking them for disconnect (refusal #%llu)\n",
+                      unselectable.size(), static_cast<int>(FD_SETSIZE),
+                      static_cast<unsigned long long>(n));
+        }
     }
 
     struct timeval timeout;
     timeout.tv_sec = SELECT_TIMEOUT_MS / 1000;
     timeout.tv_usec = (SELECT_TIMEOUT_MS % 1000) * 1000;
 
-    int result = select(max_fd + 1, &fd_recv, &fd_send, &fd_error, &timeout);
+    int result = 0;
+    if (n_added > 0) {
+        result = select(max_fd + 1, &fd_recv, &fd_send, &fd_error, &timeout);
+    }
 
-    if (result <= 0) {
+    if (result < 0 || (result == 0 && unselectable.empty())) {
         recv_set.clear();
         send_set.clear();
         error_set.clear();
         return false;
     }
 
-    // Update sets to only include ready sockets
+    // Update sets to only include ready sockets (never FD_ISSET an unselectable one)
     std::set<int> ready_recv, ready_send, ready_error;
-    for (int sock : recv_set) {
-        if (FD_ISSET(sock, &fd_recv)) ready_recv.insert(sock);
+    if (result > 0) {
+        for (int sock : recv_set) {
+            if (!unselectable.count(sock) && FD_ISSET(sock, &fd_recv)) ready_recv.insert(sock);
+        }
+        for (int sock : send_set) {
+            if (!unselectable.count(sock) && FD_ISSET(sock, &fd_send)) ready_send.insert(sock);
+        }
+        for (int sock : error_set) {
+            if (!unselectable.count(sock) && FD_ISSET(sock, &fd_error)) ready_error.insert(sock);
+        }
     }
-    for (int sock : send_set) {
-        if (FD_ISSET(sock, &fd_send)) ready_send.insert(sock);
-    }
-    for (int sock : error_set) {
-        if (FD_ISSET(sock, &fd_error)) ready_error.insert(sock);
-    }
+    for (int sock : unselectable) ready_error.insert(sock);
 
     recv_set = std::move(ready_recv);
     send_set = std::move(ready_send);
@@ -1690,6 +2288,18 @@ bool CConnman::SendMessages(CNode* pnode) {
     int sock = pnode->GetSocket();
     if (sock < 0) return false;
 
+    // NETH-2: a send-paused peer is skipped by the handler without a wake of its own, so the send
+    // that clears the pause wakes it (Core wakes via the same per-iteration notification).
+    // M-3 (documented, Core parity): the pause is sampled once at entry. If it rises and clears inside
+    // this single call (handler pushes, then this loop drains everything), no wake fires and the
+    // handler sleeps its timed wait (100 ms). Core's SocketHandler has the same shape and relies on
+    // the same backstop; the cost is latency of at most one wait, never a stall or a lost message.
+    const bool was_send_paused = pnode->fPauseSend.load();
+    struct WakeIfUnpaused {
+        CConnman* c; CNode* n; bool was_paused;
+        ~WakeIfUnpaused() { if (was_paused && !n->fPauseSend.load()) c->WakeMessageHandler(); }
+    } wake_if_unpaused{this, pnode, was_send_paused};
+
     while (pnode->HasSendMsgs()) {
         const CSerializedNetMsg* msg = pnode->GetSendMsg();
         if (!msg || msg->data.empty()) break;
@@ -1735,11 +2345,88 @@ bool CConnman::SendMessages(CNode* pnode) {
     return true;
 }
 
+// ---- D5 route C: the frame hook (TRANSITIONS E5 + E6 + E7 as ONE operation per observation) ----
+namespace {
+std::function<void(const FrameHookRecord&)> g_frame_hook_observer;   // test only; set before any thread feeds bytes
+
+/// The ONE place a block frame's nVersion is read: the first four payload bytes (little endian) choose the header
+/// length that precedes the first transaction byte (80 legacy, 144 VDF). Called only once the buffer holds the 24-byte
+/// wire header plus those four bytes (buffer.size() >= 28), at most once per frame (the cursor caches the answer).
+size_t ReadFrameVersion(int peer, const std::vector<uint8_t>& buffer)
+{
+    const int32_t version = static_cast<int32_t>(
+        uint32_t(buffer[24]) | (uint32_t(buffer[25]) << 8) | (uint32_t(buffer[26]) << 16) | (uint32_t(buffer[27]) << 24));
+    const size_t prefix = (version < CBlockHeader::VDF_VERSION) ? 80 : 144;
+    if (g_frame_hook_observer && CPeerDownloadClock::TestSeamEnabled()) {
+        FrameHookRecord r;
+        r.type = FrameHookRecord::VERSION_READ; r.peer = peer; r.buffer_size = buffer.size(); r.prefix_chosen = prefix;
+        g_frame_hook_observer(r);
+    }
+    return prefix;
+}
+} // namespace
+
+void SetFrameHookObserverForTest(std::function<void(const FrameHookRecord&)> observer)
+{
+    if (!CPeerDownloadClock::TestSeamAllow("SetFrameHookObserverForTest")) return;
+    g_frame_hook_observer = std::move(observer);
+}
+
+void CConnman::ObserveFrameLocked(CNode* pnode, const std::string& cmd, uint32_t payload_size,
+                                  const std::vector<uint8_t>& buffer)
+{
+    const bool is_block = (cmd == "block");
+    const bool is_txn = (cmd == "blocktxn");
+    if (!is_block && !is_txn) return;   // no other command is ever matched or credited
+    // Legal iff the payload meets the SAME per-command minimum the size refusal consults (no drift).
+    uint32_t min_payload = 0;
+    if (!NetProtocol::MinPayloadSizeForCommand(cmd, min_payload) || payload_size < min_payload) return;
+    const auto& clock = g_node_context.download_clock;
+    if (!clock) return;
+
+    CNode::FrameCursor& cur = pnode->FrameCursorLocked();
+    if (!cur.have_off) {
+        if (is_txn) {
+            cur.off = 32;
+        } else {
+            if (buffer.size() < 28) return;   // nVersion not visible: read nothing, choose nothing, credit nothing
+            cur.off = ReadFrameVersion(pnode->id, buffer);
+        }
+        cur.have_off = true;
+    }
+    const size_t total_size = 24 + size_t(payload_size);
+    const size_t prefix_end = 24 + cur.off;
+    if (total_size < prefix_end) return;      // frame ends inside its own prefix: never matched, never credited
+    const size_t size = buffer.size();
+    if (size <= cur.last_obs_size) return;    // no new bytes: no call, no clock mutex
+    cur.last_obs_size = size;
+    if (size < prefix_end) return;            // bytes before the prefix count for nothing
+
+    CPeerDownloadClock::FrameObs o;
+    o.kind = is_block ? CPeerDownloadClock::Kind::BLOCK : CPeerDownloadClock::Kind::BLOCKTXN;
+    o.prefix_now_visible = !cur.prefix_seen;
+    o.grew = true;
+    o.complete = size >= total_size;
+    if (o.prefix_now_visible) {
+        if (is_block) SHA3_256(buffer.data() + 24, cur.off, o.hash.data);
+        else std::memcpy(o.hash.data, buffer.data() + 24, 32);
+    }
+    if (g_frame_hook_observer && CPeerDownloadClock::TestSeamEnabled()) {
+        FrameHookRecord r;
+        r.type = FrameHookRecord::ONFRAME; r.peer = pnode->id; r.buffer_size = size;
+        r.prefix_now_visible = o.prefix_now_visible; r.grew = o.grew; r.complete = o.complete;
+        g_frame_hook_observer(r);
+    }
+    cur.stamp = clock->OnFrame(pnode->id, o, cur.stamp.matched ? &cur.stamp : nullptr, CPeerDownloadClock::WriterKey{});
+    cur.prefix_seen = true;
+}
+
 void CConnman::ExtractMessages(CNode* pnode) {
     if (!pnode) return;
 
     // Extract complete messages from receive buffer
     // Loop until no more complete messages can be extracted
+    bool size_violation = false;  // NETH-1: per-command size row breached at header parse
     while (true) {
         // Use thread-safe locked accessor - lock is held for entire scope
         auto [lock, buffer] = pnode->GetLockedRecvBuffer();
@@ -1771,23 +2458,56 @@ void CConnman::ExtractMessages(CNode* pnode) {
             
             // Clear buffer and disconnect on invalid magic
             buffer.clear();
+            pnode->FrameCursorLocked().Reset();   // D5: the cursor dies with the buffer
             pnode->MarkDisconnect();
             return;
         }
 
-        // Check payload size
-        if (header.payload_size > NetProtocol::MAX_MESSAGE_SIZE) {
+        // NETH-1 (P2P-5): size caps are enforced HERE, at header parse, before the
+        // rest of the payload is accumulated. Invariant: at the first examination
+        // of a newly arrived header, at most 24 + one recv chunk is buffered. The
+        // sole caller is ReceiveMsgBytes (above): ONE recv() of <= 4096 bytes,
+        // AppendRecvBytes, then this function, so the buffer cannot grow by more
+        // than one chunk between examinations (source-pinned by
+        // p2p_size_cap_tests/r2c_receive_loop_appends_one_chunk_per_extract).
+        // (Bitcoin Core net.cpp:733-734 checks MAX_SIZE and
+        // MAX_PROTOCOL_MESSAGE_LENGTH at the same point).
+        // (1) Global cap, derived from consensus (protocol.h): also bounds any
+        //     UNKNOWN command, which is then buffered and ignored (Core).
+        if (header.payload_size > NetProtocol::MAX_MESSAGE_SIZE ||
+            header.payload_size > NetProtocol::MAX_PROTOCOL_MESSAGE_LENGTH) {
             std::cout << "[P2P] ERROR: Payload too large from node " << pnode->id
                       << " (" << header.payload_size << " bytes)" << std::endl;
-            
+
             // Clear buffer and disconnect on oversized message
             buffer.clear();
+            pnode->FrameCursorLocked().Reset();   // D5: the cursor dies with the buffer
             pnode->MarkDisconnect();
             return;
+        }
+
+        // (2) Per-command table, consulted before buffering so a 9-byte-max
+        //     command cannot pin a global-cap payload per connection.
+        if (!NetProtocol::IsPayloadSizeAllowedForCommand(cmd, header.payload_size)) {
+            std::cout << "[P2P] ERROR: Invalid payload size for '" << cmd << "' from node "
+                      << pnode->id << " (" << header.payload_size << " bytes)" << std::endl;
+
+            buffer.clear();
+            pnode->FrameCursorLocked().Reset();   // D5: the cursor dies with the buffer
+            pnode->MarkDisconnect();
+            // Score AFTER the receive-buffer lock is released: the `break` ends
+            // this iteration's scope and destroys `lock`, so no peer-manager lock
+            // is ever taken while the buffer lock is held.
+            size_violation = true;
+            break;
         }
 
         // Calculate total message size
         size_t total_size = 24 + header.payload_size;
+
+        // D5 route C: ONE observation of this frame (after the size refusals above, before the partial break), with
+        // cs_vRecv held by this iteration's locked receive-buffer accessor. Lock order: cs_vRecv, then the clock (leaf).
+        ObserveFrameLocked(pnode, cmd, header.payload_size, buffer);
 
         // Check if we have the complete message
         if (buffer.size() < total_size) {
@@ -1813,6 +2533,7 @@ void CConnman::ExtractMessages(CNode* pnode) {
                 
                 // Clear buffer and disconnect on checksum failure
                 buffer.clear();
+                pnode->FrameCursorLocked().Reset();   // D5: the cursor dies with the buffer
                 pnode->MarkDisconnect();
                 
                 // Penalize node for checksum failure (could be attack or corruption)
@@ -1832,6 +2553,9 @@ void CConnman::ExtractMessages(CNode* pnode) {
 
         // Remove processed message from buffer
         buffer.erase(buffer.begin(), buffer.begin() + total_size);
+        // The stamp this frame's observation(s) issued travels with the message; the cursor resets for the next frame.
+        const FrameStamp frame_stamp = pnode->FrameCursorLocked().stamp;
+        pnode->FrameCursorLocked().Reset();
 
         // Create processed message and push to queue
         std::string command = header.GetCommand();
@@ -1854,7 +2578,15 @@ void CConnman::ExtractMessages(CNode* pnode) {
         }
 
         CProcessedMsg processed_msg(std::move(command), std::move(payload));
+        processed_msg.stamp = frame_stamp;
         pnode->PushProcessMsg(std::move(processed_msg));
+    }
+
+    // NETH-1: same score the post-buffer check (ProcessMessage) has always
+    // applied. Misbehaving() resolves the peer by id itself (no-op if absent),
+    // so no GetAllPeers() scan; the receive-buffer lock is already released.
+    if (size_violation && m_peer_manager) {
+        m_peer_manager->Misbehaving(pnode->id, 20, MisbehaviorType::INVALID_MESSAGE_SIZE);
     }
 }
 
@@ -1878,8 +2610,8 @@ void CConnman::DisconnectNodes() {
     // "collect ids and dispatch later":
     //
     //   BUG #262 — DispatchPeerDisconnected MUST precede RemoveNode, because
-    //              OnPeerDisconnected → GetAndClearPeerBlocks needs the peer to
-    //              still exist in the peers map or mapBlocksInFlight leaks.
+    //              OnPeerDisconnected needs the peer to
+    //              still exist in the peers map (it reads the peer's address).
     //   BUG #153 — RemoveNode MUST precede CNode destruction, so node_refs is
     //              cleared while the CNode is still alive.
     //   BUG #148 — no node_ref may outlive its CNode.
@@ -1907,10 +2639,14 @@ void CConnman::DisconnectNodes() {
         // phase-2 try/catch closes. Allocating up front means the only throw
         // point happens while nothing is detached yet.
         detached.reserve(m_nodes.size());
+        // Same rule for the deferred-delete pool below: reserve now, so moving the
+        // reaped nodes into it after phase 2 cannot throw.
+        m_nodes_disconnected.reserve(m_nodes_disconnected.size() + m_nodes.size());
 
         auto it = m_nodes.begin();
         while (it != m_nodes.end()) {
             if ((*it)->fDisconnect.load()) {
+                (*it)->ClearGetData();   // release the getdata backlog with the peer (noexcept)
                 detached.push_back(std::move(*it));
                 it = m_nodes.erase(it);
             } else {
@@ -1940,7 +2676,11 @@ void CConnman::DisconnectNodes() {
     // The PRE-FIX code could not fail this way: the CNode stayed owned by
     // m_nodes until after RemoveNode, so an escaping exception left it alive
     // and re-reapable. Taking ownership is what makes a throw destructive, so
-    // taking ownership obliges us to contain the throw.
+    // taking ownership obliges us to contain the throw. That includes the
+    // catch handlers' own diagnostics: a log call that throws from
+    // inside a handler would escape the loop and `detached` would free every
+    // remaining node, pinned or not, before RemoveNode. They use
+    // CONNMAN_LOG_NOTHROW; nothing else in this loop logs.
     for (auto& node : detached) {
         if (!node) {
             continue;
@@ -1955,11 +2695,11 @@ void CConnman::DisconnectNodes() {
             // the ~20 Hz reaper loop and the rest of this function already uses
             // categorised LogPrintf(NET, …); raw unthrottled stderr on a hot loop
             // is a log-flood vector as well as an inconsistency.
-            LogPrintf(NET, ERROR,
+            CONNMAN_LOG_NOTHROW(NET, ERROR,
                       "[CConnman] DispatchPeerDisconnected threw for node %d: %s — continuing "
                       "teardown so node_refs cannot dangle\n", node_id, e.what());
         } catch (...) {
-            LogPrintf(NET, ERROR,
+            CONNMAN_LOG_NOTHROW(NET, ERROR,
                       "[CConnman] DispatchPeerDisconnected threw (unknown) for node %d — "
                       "continuing teardown so node_refs cannot dangle\n", node_id);
         }
@@ -1978,7 +2718,7 @@ void CConnman::DisconnectNodes() {
             // instead. A leaked node is strictly better than a freed one that
             // node_refs may still point at and hand to Misbehaving /
             // PeriodicMaintenance / GetConnectionCount.
-            LogPrintf(NET, ERROR,
+            CONNMAN_LOG_NOTHROW(NET, ERROR,
                       "[CConnman] RemoveNode threw for node %d — node_refs may still hold this id; "
                       "closing its socket and LEAKING the CNode rather than freeing one that may "
                       "still be referenced\n", node_id);
@@ -1993,7 +2733,7 @@ void CConnman::DisconnectNodes() {
             try {
                 node->CloseSocket();
             } catch (...) {
-                LogPrintf(NET, ERROR, "[CConnman] CloseSocket also threw for node %d\n", node_id);
+                CONNMAN_LOG_NOTHROW(NET, ERROR, "[CConnman] CloseSocket also threw for node %d\n", node_id);
             }
             (void)node.release();
             continue;  // object deliberately leaked; do not touch it again
@@ -2002,11 +2742,31 @@ void CConnman::DisconnectNodes() {
         try {
             node->CloseSocket();
         } catch (...) {
-            LogPrintf(NET, ERROR, "[CConnman] CloseSocket threw for node %d\n", node_id);
+            CONNMAN_LOG_NOTHROW(NET, ERROR, "[CConnman] CloseSocket threw for node %d\n", node_id);
         }
     }
-    // `detached` unwinds here — CNodes destroyed after RemoveNode. BUG #148/#153
-    // hold on every path, including the throwing one.
+
+    // Bitcoin Core CConnman::DisconnectNodes: hold each reaped node in the
+    // disconnected pool until all refs are released, and destroy it only after
+    // other threads have stopped using it (GetRefCount() == 0). A node out of
+    // m_nodes cannot be newly pinned, so its count only falls. Capacity was
+    // reserved in phase 1: these moves cannot throw. Destruction still follows
+    // RemoveNode, so BUG #148/#153 hold on every path, including the throwing one.
+    for (auto& node : detached) {
+        if (node) {
+            const int pins = node->GetRefCount();
+            const int parked_id = node->id;
+            m_nodes_disconnected.push_back(std::move(node));
+            if (pins > 0) CONNMAN_LOG_NOTHROW(NET, DEBUG, "[CConnman] DisconnectNodes: parked node %d with %d pin(s)\n", parked_id, pins);
+        }
+    }
+    for (auto it = m_nodes_disconnected.begin(); it != m_nodes_disconnected.end();) {
+        if ((*it)->GetRefCount() <= 0) {
+            it = m_nodes_disconnected.erase(it);  // ~CNode
+        } else {
+            ++it;
+        }
+    }
 }
 
 void CConnman::InactivityCheck() {
@@ -2059,6 +2819,29 @@ void CConnman::InactivityCheck() {
                 if (connect_time > 0 && (now - connect_time) > VERACK_TIMEOUT_SECONDS) {
                     LogPrintf(NET, WARN, "[CConnman] Node %d VERACK timeout (VERSION sent but no VERACK in %llds)\n",
                               node_id, now - connect_time);
+                    nodes_to_disconnect.push_back(node_id);
+                    continue;
+                }
+            }
+
+            // H-1 (Core net.cpp InactivityCheck, "socket sending timeout": now > m_last_send +
+            // TIMEOUT_INTERVAL). A peer that keeps sending but never reads leaves bytes queued that
+            // cannot drain; NETH-2 removed the queue COUNT cap, and fPauseSend only stops the handler,
+            // not unsolicited pushes (relay, pings). This timeout disconnects a peer that has stopped
+            // reading. It does not bound the queue of a peer that reads slowly: one that drains a few
+            // bytes inside every window never trips it. Its queue is bounded by the hard cap H in
+            // CNode::PushSendMsg: a peer that reads more slowly than we push unsolicited messages
+            // (relay, ping) reaches H and is disconnected, with one log line and no ban. Core has no
+            // such cap, and its send timeout resets on any byte.
+            // Core's reference is m_last_send alone (its ping keeps it fresh); here the reference is
+            // the later of the last byte written and the moment the queue became non-empty, so a
+            // quiet peer that is queued a message after a long silence is not mistaken for a stalled
+            // one.
+            {
+                const int64_t send_progress = node->SendProgressTime();
+                if (send_progress > 0 && (now - send_progress) > TIMEOUT_SECONDS) {
+                    LogPrintf(NET, WARN, "[CConnman] Node %d socket sending timeout (no bytes drained for %llds, %zu bytes queued)\n",
+                              node_id, static_cast<long long>(now - send_progress), node->GetSendMemUsage());
                     nodes_to_disconnect.push_back(node_id);
                     continue;
                 }

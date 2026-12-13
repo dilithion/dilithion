@@ -511,6 +511,7 @@ class TestNode:
             f'--port={self.p2p_port}',
             f'--rpcport={self.rpc_port}',
             '--nolisten=0',  # Accept incoming connections
+            '--no-upnp',  # stdin is not a tty: the UPnP prompt would answer YES at EOF and map the router
             *extra_args
         ]
 

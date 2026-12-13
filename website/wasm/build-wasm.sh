@@ -7,7 +7,7 @@
 #
 # Prerequisites:
 #   - Emscripten SDK (emsdk) installed and activated
-#   - Windows: C:/Users/will/emsdk/emsdk_env.bat
+#   - Windows: <emsdk>/emsdk_env.bat
 #
 # Emscripten version: 3.1.51
 

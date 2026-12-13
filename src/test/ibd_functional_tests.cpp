@@ -32,15 +32,39 @@
 #include <node/block_validation_queue.h>
 #include <primitives/block.h>
 #include <core/chainparams.h>
+#include <test/scoped_chain_params.h>
+#include <test/slot_clock_violation_fixture.h>
 #include <iostream>
+#include <sstream>
+#include <node/fork_manager.h>
 #include <algorithm>
+#include <map>
 
-BOOST_AUTO_TEST_SUITE(ibd_functional_tests)
+// Every case gets a value-initialised ChainParams (every scalar zero, what the
+// cases used to `new` into Dilithion::g_chainParams) installed for its own scope,
+// and the previous pointer back afterwards. The cases used to install it "if not
+// already set" and never restore it, so this suite left params with
+// halvingInterval == 0 in the global for every later suite in the process:
+// consensus_validation_tests then divided by zero in CalculateBlockSubsidy and
+// killed the unfiltered Windows run (register row
+// FULL-BOOST-SUITE-CRASHES-ON-WINDOWS-DANGLING-G-CHAINPARAMS). The first case
+// installed it and every later case in this file read it, so a fixture on every
+// case is what each case already saw in a whole-suite run.
+struct IbdFunctionalParamsFixture {
+    dilithion_test::ScopedChainParams chainParamsScope{Dilithion::ChainParams()};
+};
+
+// NETH-1 R2i: defined in fdset_guard_tests.cpp (owner of the friend access), global namespace.
+CNode* NethAddNode(CConnman& c, int id);
+
+// The suite runs under the clock violation fixture as well: a contract violation the clock counts must fail the
+// case that provoked it (none of these cases declares one).
+struct IbdFunctionalSuiteFixture : IbdFunctionalParamsFixture, SlotClockViolationFixture {};
+
+BOOST_FIXTURE_TEST_SUITE(ibd_functional_tests, IbdFunctionalSuiteFixture)
 
 BOOST_AUTO_TEST_CASE(test_ibd_coordinator_integration) {
     // Test that IBD coordinator integrates correctly with all components
-    if (!Dilithion::g_chainParams)
-        Dilithion::g_chainParams = new Dilithion::ChainParams();
     CChainState chainstate;
     NodeContext node_context;
 
@@ -208,23 +232,17 @@ BOOST_AUTO_TEST_CASE(test_addblock_rejects_completed_height_dedup_livelock) {
 
     // 2. Mark the orphan height completed (the orphan receive path does exactly this
     //    via MarkCompleted(parent_height + 1) in block_processing.cpp:1257).
-    g_node_context.block_tracker->MarkCompleted(H);
+    g_node_context.block_tracker->MarkCompleted(hash, H);
 
-    // 3. Selection-layer suppression WORKS: IsTracked sees m_completed_heights, so
-    //    GetNextBlocksToRequest skips H. (This is precisely why the selection-layer
-    //    A2/A1 designs are inert for this bug.)
-    BOOST_CHECK(g_node_context.block_tracker->IsTracked(H));
-    {
-        // GetNextBlocksToRequest must not re-select a completed height.
-        auto sel = fetcher.GetNextBlocksToRequest(/*max_blocks=*/8, /*chain_height=*/H - 1,
-                                                  /*header_height=*/H + 5);
-        BOOST_CHECK(std::find(sel.begin(), sel.end(), H) == sel.end());
-    }
+    // 3. D5 route C: a completed block is a fact BY HASH (AlreadyHave), not a tracked height. IsTracked(H)
+    //    is true only while a LIVE fetch entry holds H, so the selection layer no longer suppresses the
+    //    height; the suppression is at admission (step 4), which is the path the stall recovery takes.
+    //    (Old assertions: IsTracked(H) was true and GetNextBlocksToRequest skipped H; both were by height.)
+    BOOST_CHECK(g_node_context.block_tracker->AlreadyHave(hash));
+    BOOST_CHECK(!g_node_context.block_tracker->IsTracked(H));
 
-    // 4. THE BUG / THE FIX: the DIRECT stall-recovery re-request must be REFUSED for a
-    //    completed height. Pre-fix AddBlock checks only m_heights and ALLOWS it
-    //    (returns true) -> duplicate GETDATA -> disconnect. This assertion FAILS today
-    //    (red) and PASSES after the AddBlock m_completed_heights guard (green).
+    // 4. The DIRECT stall-recovery re-request must be REFUSED for a completed
+    //    block: admission must consult the completed memo (by hash), not only the in-flight set.
     BOOST_CHECK(!fetcher.RequestBlockFromPeer(peer_id, H, hash));
     // And the refused request must not have re-entered the IN-FLIGHT set as a side effect.
     // NOTE: use GetInFlightCount() (delegates to GetTotalInFlight() = m_heights only), NOT
@@ -259,22 +277,26 @@ BOOST_AUTO_TEST_CASE(test_clear_above_height_reenables_completed_refetch_after_r
     uint256 hash; hash.data[0] = 0xCD;
     const NodeId peer_id = 1;
 
-    // 1. Mark height H completed (orphan-with-data path: MarkCompleted(parent+1)).
-    g_node_context.block_tracker->MarkCompleted(H);
-    BOOST_CHECK(g_node_context.block_tracker->IsTracked(H));
+    // 1. Mark block (hash, H) completed (orphan-with-data path). D5 route C: the memo is BY HASH.
+    g_node_context.block_tracker->MarkCompleted(hash, H);
+    BOOST_CHECK(g_node_context.block_tracker->AlreadyHave(hash));   // old: IsTracked(H) (by height)
 
-    // 2. AddBlock(H) is REFUSED while H is completed (Part A guard).
+    // 2. AddBlock for that block is REFUSED while it is completed (AlreadyHave guard).
     BOOST_CHECK(!fetcher.RequestBlockFromPeer(peer_id, H, hash));
     BOOST_CHECK_EQUAL(fetcher.GetInFlightCount(), 0);
 
-    // 3. A reorg clears everything above the fork point H-1. This MUST drop the
-    //    completed flag for H (ClearAboveHeight clears m_completed_heights > fork_point).
+    // 3. A reorg clears everything above the fork point H-1. E17: ClearAboveHeight LEAVES the completed
+    //    memo (the block is still in the DB; only a fetch slot is a reorg's business). Old assertion:
+    //    the completed flag was dropped (!IsTracked(H)). New: the memo survives the reorg.
     fetcher.ClearAboveHeight(H - 1);
-    BOOST_CHECK(!g_node_context.block_tracker->IsTracked(H));  // completed flag gone
+    BOOST_CHECK(g_node_context.block_tracker->AlreadyHave(hash));
+    BOOST_CHECK(!fetcher.RequestBlockFromPeer(peer_id, H, hash));   // the same block is still not re-requested
 
-    // 4. THE RE-ENABLE: AddBlock(H) now SUCCEEDS — the height is re-requestable on
-    //    the winning fork. Pre-clear it was permanently refused; post-clear it is fetchable.
-    BOOST_CHECK(fetcher.RequestBlockFromPeer(peer_id, H, hash));
+    // 4. THE RE-ENABLE, by hash: the winning fork's block at H has a DIFFERENT hash, so it is not AlreadyHave
+    //    and is fetchable at once. Old: the same hash became re-requestable because the height flag was cleared.
+    uint256 winner; winner.data[0] = 0xCE;
+    BOOST_CHECK(!g_node_context.block_tracker->AlreadyHave(winner));
+    BOOST_CHECK(fetcher.RequestBlockFromPeer(peer_id, H, winner));
     BOOST_CHECK_EQUAL(fetcher.GetInFlightCount(), 1);
     BOOST_CHECK(fetcher.IsHeightInFlight(H));
 
@@ -328,37 +350,37 @@ BOOST_AUTO_TEST_CASE(test_completed_height_ages_out_on_divergent_hash_no_reorg) 
     uint256 divergent_hash; divergent_hash.data[0] = 0xDD;
     const NodeId peer_id = 1;
 
-    // 1. Height H is MarkCompleted (orphan-with-data path: MarkCompleted(parent+1)).
-    //    The stored block diverges from the IBD-expected hash, and NO reorg occurs, so
-    //    ClearAboveHeight is never called.
-    g_node_context.block_tracker->MarkCompleted(H);
-    BOOST_CHECK(g_node_context.block_tracker->IsTracked(H));
+    // 1. The divergent block at H is MarkCompleted (orphan-with-data path); NO reorg occurs.
+    //    D5 route C: the memo is BY HASH, so only the divergent hash is a known fact.
+    g_node_context.block_tracker->FreezeClockForTest();
+    g_node_context.block_tracker->MarkCompleted(divergent_hash, H);
+    BOOST_CHECK(g_node_context.block_tracker->AlreadyHave(divergent_hash));
+    BOOST_CHECK(!g_node_context.block_tracker->AlreadyHave(expected_hash));
+    BOOST_CHECK(!g_node_context.block_tracker->IsTracked(H));   // old: true (the memo was by height)
 
-    // 2. STUCK STATE: the stall-recovery force-request for the IBD-expected hash is
-    //    REFUSED because H is completed (AddBlock completed-height reject). No GETDATA.
-    BOOST_CHECK(!fetcher.RequestBlockFromPeer(peer_id, H, expected_hash));
+    // 2. THE STUCK STATE IS GONE BY CONSTRUCTION: the stall-recovery force-request for the IBD-expected hash
+    //    is ADMITTED (old: REFUSED forever without a reorg). A GETDATA flows with no age-out needed.
+    BOOST_CHECK(fetcher.RequestBlockFromPeer(peer_id, H, expected_hash));
+    BOOST_CHECK_EQUAL(fetcher.GetInFlightCount(), 1);
+    fetcher.ClearAboveHeight(H - 1);   // withdraw it again; the memo is left (E17)
     BOOST_CHECK_EQUAL(fetcher.GetInFlightCount(), 0);
 
-    // 3. No reorg fires. With a NON-zero TTL the entry is NOT yet stale, so the backstop
-    //    leaves it in place and the height is STILL refused -- proving the age-out is
-    //    time-gated and does not prematurely re-enable a freshly-completed height.
-    int aged_now = g_node_context.block_tracker->RetryStaleCompleted(/*ttl_seconds=*/3600);
-    BOOST_CHECK_EQUAL(aged_now, 0);
-    BOOST_CHECK(g_node_context.block_tracker->IsTracked(H));
-    BOOST_CHECK(!fetcher.RequestBlockFromPeer(peer_id, H, expected_hash));
+    // 3. The age-out backstop is still time-gated: a fresh entry is NOT stale, so the divergent block itself
+    //    stays refused (old: RetryStaleCompleted(3600) == 0; now the TTL is the memo's own 120 s).
+    BOOST_CHECK_EQUAL(g_node_context.block_tracker->RetryStaleCompleted(), 0);
+    BOOST_CHECK(g_node_context.block_tracker->AlreadyHave(divergent_hash));
+    BOOST_CHECK(!fetcher.RequestBlockFromPeer(peer_id, H, divergent_hash));
 
-    // 4. THE FIX / THE RE-ENABLE: once the entry ages past the TTL (ttl=0 forces immediate
-    //    expiry of the already-inserted entry), RetryStaleCompleted clears it. The height
-    //    is no longer completed, so the force-request SUCCEEDS and a GETDATA would flow.
-    int aged = g_node_context.block_tracker->RetryStaleCompleted(/*ttl_seconds=*/0);
-    BOOST_CHECK_EQUAL(aged, 1);
-    BOOST_CHECK(!g_node_context.block_tracker->IsTracked(H));   // completed flag aged out
-    BOOST_CHECK(fetcher.RequestBlockFromPeer(peer_id, H, expected_hash));  // re-requestable!
+    // 4. Past the TTL the entry ages out (old: RetryStaleCompleted(0) forced it): the divergent block becomes
+    //    re-requestable. Clock advanced by TTL + 1 s on the frozen test clock.
+    BOOST_REQUIRE(g_node_context.block_tracker->AdvanceClockForTest(std::chrono::seconds(121)));
+    BOOST_CHECK_EQUAL(g_node_context.block_tracker->RetryStaleCompleted(), 1);
+    BOOST_CHECK(!g_node_context.block_tracker->AlreadyHave(divergent_hash));
+    BOOST_CHECK(fetcher.RequestBlockFromPeer(peer_id, H, divergent_hash));
     BOOST_CHECK_EQUAL(fetcher.GetInFlightCount(), 1);
     BOOST_CHECK(fetcher.IsHeightInFlight(H));
 
-    // 5. REORG-SAFETY is unaffected: ClearAboveHeight still clears the (now in-flight)
-    //    height above a fork point, same as before the age-out change.
+    // 5. REORG-SAFETY is unaffected: ClearAboveHeight still clears the in-flight height above a fork point.
     fetcher.ClearAboveHeight(H - 1);
     BOOST_CHECK(!fetcher.IsHeightInFlight(H));
     BOOST_CHECK_EQUAL(fetcher.GetInFlightCount(), 0);
@@ -368,8 +390,6 @@ BOOST_AUTO_TEST_CASE(test_completed_height_ages_out_on_divergent_hash_no_reorg) 
 
 BOOST_AUTO_TEST_CASE(test_headers_manager_basic) {
     // Test basic headers manager functionality
-    if (!Dilithion::g_chainParams)
-        Dilithion::g_chainParams = new Dilithion::ChainParams();
     CHeadersManager manager;
 
     // HeadersManager now auto-adds genesis in constructor, so best height is 0
@@ -529,8 +549,6 @@ BOOST_AUTO_TEST_CASE(test_clear_above_height) {
 // the hash is no longer in the served set = cleanup occurred).
 // ============================================================================
 BOOST_AUTO_TEST_CASE(test_partb_seed_rate_limited_resend) {
-    if (!Dilithion::g_chainParams)
-        Dilithion::g_chainParams = new Dilithion::ChainParams();
 
     // -----------------------------------------------------------------------
     // Scaffold: a CPeerManager + CNetMessageProcessor with a minimal connman
@@ -589,6 +607,31 @@ BOOST_AUTO_TEST_CASE(test_partb_seed_rate_limited_resend) {
     peer_manager.AddPeerWithId(peer_c);
     peer_manager.AddPeerWithId(peer_d);
     peer_manager.AddPeerWithId(peer_e);
+    // NETH-1 R2i: a served-state record now undoes itself when the connection manager no longer
+    // lists the peer as live (the peer was reaped mid-request). These peers stand for live
+    // connections, so each gets a socketless node, as a production peer would have.
+    std::map<int, CNode*> nodes;
+    for (int id : {peer_a, peer_c, peer_d, peer_e}) nodes[id] = NethAddNode(*g_node_context.connman, id);
+
+    // NETH-2: with a connection manager present, a getdata is queued on the peer and served from its
+    // backlog at most ONE block per pass (Core's ProcessGetData); the rest waits for the message
+    // handler's next pass (ProcessPendingGetData). The served record the re-send budget keys on is
+    // written per block as it is served, so a case that needs N hashes recorded as served must run
+    // the passes the production handler would run. This also pins that precondition: all N handler
+    // calls happened and all N hashes are recorded. Without it a change to the serving order turns the
+    // budget cases vacuous (a repeat of a hash the server never recorded is not a re-send), which is
+    // how (c) passed without testing anything and (d) and (e) failed.
+    auto serve_all = [&](int peer, const std::vector<NetProtocol::CInv>& invs) {
+        const int calls_before = getdata_call_count.load();
+        BOOST_CHECK(proc.ProcessMessage(peer, make_getdata(invs)));
+        CNode* node = nodes.at(peer);
+        for (size_t pass = 0; pass < invs.size() && node->HasPendingGetData(); ++pass) {
+            proc.ProcessPendingGetData(peer);
+        }
+        BOOST_REQUIRE(!node->HasPendingGetData());
+        BOOST_REQUIRE_EQUAL(getdata_call_count.load() - calls_before, static_cast<int>(invs.size()));
+        for (const auto& inv : invs) BOOST_REQUIRE(proc.IsBlockServedToPeer(peer, inv.hash));
+    };
 
     // -----------------------------------------------------------------------
     // (a) Re-send happens: a first GETDATA for an already-served block triggers
@@ -679,7 +722,7 @@ BOOST_AUTO_TEST_CASE(test_partb_seed_rate_limited_resend) {
             for (int i = 0; i < WITHIN_BUDGET_REQS; ++i) {
                 first_batch.push_back(block_inv(static_cast<uint8_t>(0x10 + i)));
             }
-            BOOST_CHECK(proc.ProcessMessage(peer_c, make_getdata(first_batch)));
+            serve_all(peer_c, first_batch);
         }
 
         int score_before = peer_manager.GetMisbehaviorScore(peer_c);
@@ -692,7 +735,12 @@ BOOST_AUTO_TEST_CASE(test_partb_seed_rate_limited_resend) {
             for (int i = 0; i < WITHIN_BUDGET_REQS; ++i) {
                 dup_batch.push_back(block_inv(static_cast<uint8_t>(0x10 + i)));
             }
+            const int calls_before = getdata_call_count.load();
             BOOST_CHECK(proc.ProcessMessage(peer_c, make_getdata(dup_batch)));
+            // All 7 were approved for re-send (none skipped): each was either served in this pass or
+            // is waiting on the peer's backlog.
+            BOOST_CHECK_EQUAL(static_cast<size_t>(getdata_call_count.load() - calls_before) + nodes.at(peer_c)->PendingGetDataCount(),
+                              static_cast<size_t>(WITHIN_BUDGET_REQS));
         }
 
         // Misbehaving must be ZERO: within-budget re-requests are served free.
@@ -725,7 +773,7 @@ BOOST_AUTO_TEST_CASE(test_partb_seed_rate_limited_resend) {
             for (int i = 0; i < OVER_BUDGET_HASHES; ++i) {
                 first_batch.push_back(block_inv(static_cast<uint8_t>(0x30 + i)));
             }
-            BOOST_CHECK(proc.ProcessMessage(peer_d, make_getdata(first_batch)));
+            serve_all(peer_d, first_batch);
         }
 
         int score_before = peer_manager.GetMisbehaviorScore(peer_d);
@@ -789,7 +837,7 @@ BOOST_AUTO_TEST_CASE(test_partb_seed_rate_limited_resend) {
                     first_serve.push_back(inv);
                 }
             }
-            BOOST_CHECK(proc.ProcessMessage(peer_e, make_getdata(first_serve)));
+            serve_all(peer_e, first_serve);
         }
 
         // Three breach batches — one per strike.
@@ -803,25 +851,26 @@ BOOST_AUTO_TEST_CASE(test_partb_seed_rate_limited_resend) {
                 dup_batch.push_back(inv);
             }
             proc.ProcessMessage(peer_e, make_getdata(dup_batch));
+            // Strikes 1 and 2 only score; the THIRD strike is the one that disconnects.
+            BOOST_CHECK_EQUAL(g_node_context.connman->IsNodeLive(peer_e), b + 1 < NUM_STRIKE_BATCHES);
         }
 
         // After 3 strike batches the code calls DisconnectNode(peer_e) then
-        // CleanupPeerRateLimitState(peer_e), which erases g_peer_served_blocks[peer_e].
-        // Observable: a now-"served" hash sent again must be treated as a first-time
-        // request (no longer in the served set), so on_getdata fires.
-        // Use hash data[0]=0x40, data[1]=0xEE which was in the first_serve batch.
+        // CleanupPeerRateLimitState(peer_e). NETH-1 R2k: a disconnect-marked peer that is still
+        // registered is not live, so a further getdata from it is REFUSED at admission, unscored,
+        // before any serving state is created: the handler is not invoked and no state is rebuilt.
+        // (That the cleanup erased the state is pinned by p2p_size_cap_tests
+        // r2k_not_live_peer_is_refused_before_any_state_or_read; here the observable is that the
+        // disconnect fired and the peer is no longer served.)
         int before = getdata_call_count.load();
         {
             NetProtocol::CInv inv;
             inv.type = NetProtocol::MSG_BLOCK_INV;
             inv.hash.data[0] = 0x40;
             inv.hash.data[1] = 0xEE;
-            BOOST_CHECK(proc.ProcessMessage(peer_e, make_getdata({inv})));
+            BOOST_CHECK(!proc.ProcessMessage(peer_e, make_getdata({inv})));
         }
-        // If cleanup happened (disconnect fired), the hash is unknown → on_getdata fired.
-        // If cleanup did NOT happen, the hash is in served set → duplicate path → no re-send.
-        // (Well, the budget may be exhausted too, but clean state = on_getdata fires.)
-        BOOST_CHECK_GT(getdata_call_count.load(), before);  // (e) PASS: cleanup confirms disconnect fired
+        BOOST_CHECK_EQUAL(getdata_call_count.load(), before);  // (e) the disconnected peer is not served
 
         // Document which lever fired: the strike counter is the primary lever here.
         // MAX_DEDUP_STRIKES = 3. Each breach batch increments strikes by 1.
@@ -833,6 +882,111 @@ BOOST_AUTO_TEST_CASE(test_partb_seed_rate_limited_resend) {
 
     // Teardown: restore g_node_context.connman to avoid leaking into other tests.
     g_node_context.connman.reset();
+}
+
+// ---------------------------------------------------------------------------
+// D5 P1: the fetcher's typed Admission (SLOT_EXISTS goes to the next peer; RETRY repeats the walk from a fresh
+// BeginWalk token, bounded) and the next-height walk over the by-hash memo.
+// ---------------------------------------------------------------------------
+namespace {
+using FAdm = CPeerDownloadClock::Admission;
+struct FetcherWalkRig {
+    CPeerManager peer_manager{""};
+    CBlockFetcher fetcher{&peer_manager};
+    std::shared_ptr<CPeerDownloadClock> clk = std::make_shared<CPeerDownloadClock>();
+    std::unique_ptr<CBlockTracker> saved = std::move(g_node_context.block_tracker);
+    FetcherWalkRig() {
+        g_node_context.block_tracker = std::make_unique<CBlockTracker>();
+        BOOST_REQUIRE(g_node_context.block_tracker->AttachDownloadClock(clk));
+        g_node_context.block_tracker->FreezeClockForTest();
+    }
+    ~FetcherWalkRig() {
+        fetcher.SetWalkHookForTest(nullptr);
+        g_node_context.block_tracker = std::move(saved);
+    }
+    static uint256 Hh(uint32_t n) { uint256 h; h.data[0] = uint8_t(n); h.data[1] = uint8_t(n >> 8); h.data[2] = 0xF7; return h; }
+    // best_known of `peer` advanced: the token a walk read before this call is stale.
+    void BumpBestKnown(int peer) {
+        std::vector<CPeerDownloadClock::Delta> d;
+        CPeerDownloadClock::Txn t(*clk, CPeerDownloadClock::Held::TRACKER, CPeerDownloadClock::WriterKey::ForTest());
+        bool again = false;
+        t.CommitHeaders(peer, CPeerDownloadClock::Watch{}, Hh(0xBEEF), true, true, {}, {}, {}, d, again);
+    }
+};
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(fetcher_slot_exists_goes_to_next_peer) {
+    FetcherWalkRig r;
+    const uint256 X = r.Hh(5);
+    BOOST_REQUIRE(r.fetcher.RequestBlockFromPeer(1, 5, X));
+    g_node_context.block_tracker->WithdrawHeight(5);
+    BOOST_REQUIRE(!g_node_context.block_tracker->IsTracked(5));            // peer 1's request is now an owed row; its slot stays
+    // a single-peer ask repeats the same (peer, hash): refused, no other peer to try
+    NodeId got = -1;
+    BOOST_CHECK(r.fetcher.RequestBlock({1}, 5, X, &got) == FAdm::SLOT_EXISTS);
+    BOOST_CHECK(!g_node_context.block_tracker->IsTracked(5));
+    // with a second peer in the list the walk moves on and admits it there
+    BOOST_CHECK(r.fetcher.RequestBlock({1, 2}, 5, X, &got) == FAdm::ADMITTED);
+    BOOST_CHECK_EQUAL(got, 2);
+    BOOST_CHECK(g_node_context.block_tracker->IsTracked(5));
+    BOOST_CHECK_EQUAL(g_node_context.block_tracker->GetPeerInFlightCount(2), 1);
+}
+
+BOOST_AUTO_TEST_CASE(fetcher_retry_repeats_the_walk_with_a_fresh_token) {
+    FetcherWalkRig r;
+    int calls = 0;
+    r.fetcher.SetWalkHookForTest([&] { if (++calls == 1) r.BumpBestKnown(1); });   // best_known moves once, after the token is read
+    NodeId got = -1;
+    BOOST_CHECK(r.fetcher.RequestBlock({1}, 7, r.Hh(7), &got) == FAdm::ADMITTED);
+    BOOST_CHECK_EQUAL(calls, 2);                                                   // the first commit answered RETRY; the repeat admitted
+    BOOST_CHECK(g_node_context.block_tracker->IsTracked(7));
+    BOOST_CHECK_EQUAL(got, 1);
+}
+
+BOOST_AUTO_TEST_CASE(fetcher_retry_is_bounded_and_admits_nothing_when_best_known_keeps_moving) {
+    FetcherWalkRig r;
+    int calls = 0;
+    r.fetcher.SetWalkHookForTest([&] { ++calls; r.BumpBestKnown(1); });            // moves on every walk
+    BOOST_CHECK(r.fetcher.RequestBlock({1}, 8, r.Hh(8)) == FAdm::RETRY);
+    BOOST_CHECK_EQUAL(calls, CBlockFetcher::kMaxAdmissionWalks);
+    BOOST_CHECK(!g_node_context.block_tracker->IsTracked(8));
+}
+
+BOOST_AUTO_TEST_CASE(next_height_walk_is_over_the_by_hash_memo) {
+    FetcherWalkRig r;
+    const auto hash_at = [&](int h) { return r.Hh(uint32_t(h)); };
+    g_node_context.block_tracker->MarkCompleted(r.Hh(101), 101);                   // the block at 101 is a fact (memo, by hash)
+    auto with = r.fetcher.GetNextBlocksToRequest(10, 100, 105, hash_at);
+    BOOST_CHECK(std::find(with.begin(), with.end(), 101) == with.end());           // skipped by hash
+    BOOST_CHECK(std::find(with.begin(), with.end(), 102) != with.end());
+    // a different block at the same height (fork recovery) is not in the memo: it is walked
+    const auto fork_hash_at = [&](int h) { return h == 101 ? r.Hh(9001) : r.Hh(uint32_t(h)); };
+    auto fork = r.fetcher.GetNextBlocksToRequest(10, 100, 105, fork_hash_at);
+    BOOST_CHECK(std::find(fork.begin(), fork.end(), 101) != fork.end());
+    // no resolver: the walk is the old height walk (a memo hit is then refused at admission instead)
+    auto none = r.fetcher.GetNextBlocksToRequest(10, 100, 105);
+    BOOST_CHECK(std::find(none.begin(), none.end(), 101) != none.end());
+}
+
+// A-12b (AM-6): the fork-bias transition is keyed on the candidate being active, not on its fork point lying below
+// the base: a candidate whose fork point equals the base still logs FORK-BIAS-ACTIVATED (scripts/four_node_local.sh
+// counts that marker). The start is not lowered (the fork point is not below the base).
+BOOST_AUTO_TEST_CASE(fork_bias_marker_for_a_candidate_at_the_base) {
+    FetcherWalkRig r;
+    ForkManager& fm = ForkManager::GetInstance();
+    if (fm.HasActiveFork()) fm.CancelActive(g_node_context, CancelReason::Operator, "A-12b: reset");
+    auto f = fm.CreateForkCandidate(g_node_context, r.Hh(9100), 100, 100, 105, {}).fork;
+    BOOST_REQUIRE(f != nullptr);
+    std::ostringstream ss;
+    std::streambuf* old = std::cout.rdbuf(ss.rdbuf());
+    const auto hash_at = [&](int h) { return r.Hh(uint32_t(h)); };
+    auto got = r.fetcher.GetNextBlocksToRequest(10, 100, 105, hash_at);
+    std::cout.flush();
+    std::cout.rdbuf(old);
+    fm.CancelActive(g_node_context, CancelReason::Operator, "A-12b: done");
+    BOOST_CHECK_MESSAGE(ss.str().find("FORK-BIAS-ACTIVATED fork_point=100") != std::string::npos,
+                        "the transition is logged for a candidate at the base; output: " << ss.str());
+    BOOST_CHECK(!got.empty() && got.front() == 101);   // the start is not lowered
 }
 
 BOOST_AUTO_TEST_SUITE_END()

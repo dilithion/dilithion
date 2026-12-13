@@ -74,13 +74,9 @@ std::vector<uint8_t> CBlockHeader::SerializeHeader() const {
     return buf;
 }
 
-uint256 CBlockHeader::GetHash() const {
-    // Return cached hash if available
-    if (fHashCached) {
-        return cachedHash;
-    }
-
-    std::vector<uint8_t> data = SerializeHeader();
+uint256 CBlockHeader::ComputeHash() const {
+    // Pure function of the public fields; never touches the memo.
+    const std::vector<uint8_t> data = SerializeHeader();
 
     uint256 result;
     if (IsVDFBlock()) {
@@ -90,10 +86,14 @@ uint256 CBlockHeader::GetHash() const {
         // Legacy blocks use RandomX hash of the 80-byte header.
         randomx_hash_fast(data.data(), data.size(), result.data);
     }
-
-    cachedHash = result;
-    fHashCached = true;
     return result;
+}
+
+uint256 CBlockHeader::GetHash() const {
+    // CON-19: compute-once memo, race-free by construction - see
+    // primitives/hash_memo.h for the protocol and block.h for the
+    // invalidation contract.
+    return m_hashMemo.GetOrCompute([this]() { return ComputeHash(); });
 }
 
 uint256 CBlockHeader::GetFastHash() const {

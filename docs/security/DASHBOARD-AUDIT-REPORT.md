@@ -64,7 +64,7 @@ const UPDATE_INTERVAL = 30000; // 30 seconds between updates
 ### ⚠️ ISSUE IDENTIFIED (Non-critical):
 
 **Local Repository Out of Sync**
-- **Location:** `C:\Users\will\dilithion\website\script.js`
+- **Location:** `<repo>\website\script.js`
 - **Issue:** TESTNET_LAUNCH_DATE uses 2024 instead of 2025
   - Local: 1730505600000 (Nov 2, **2024**) - WRONG
   - Deployed: 1762041600000 (Nov 2, **2025**) - CORRECT
@@ -322,7 +322,7 @@ Verified at lines 408-432:
 
 #### 1. Local Repository Out of Sync
 - **Severity:** Low (cosmetic, doesn't affect deployed site)
-- **Location:** `C:\Users\will\dilithion\website\script.js`
+- **Location:** `<repo>\website\script.js`
 - **Issue:** TESTNET_LAUNCH_DATE uses 2024 instead of 2025
 - **Impact:** None - deployed version is correct
 - **Fix:** Update local file to match deployed version

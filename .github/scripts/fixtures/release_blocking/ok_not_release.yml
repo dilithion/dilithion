@@ -1,0 +1,12 @@
+# expect:
+name: not a release
+on:
+  workflow_dispatch:
+jobs:
+  b:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-22.04
+    steps:
+    - name: Assert x (BLOCKING)
+      if: "!startsWith(github.ref, 'refs/tags/')"
+      run: true

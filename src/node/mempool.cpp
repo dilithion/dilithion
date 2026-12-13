@@ -1299,3 +1299,33 @@ void CTxMemPool::MarkRebroadcast(const uint256& txid) {
         metric_rebroadcasts.fetch_add(1);
     }
 }
+
+std::vector<CTransactionRef> SelectRebroadcastBatch(const std::vector<CTransactionRef>& candidates,
+                                                    uint256& cursor, size_t max_count) {
+    std::vector<CTransactionRef> result;
+    if (candidates.empty() || max_count == 0) return result;
+
+    std::vector<std::pair<uint256, CTransactionRef>> ordered;
+    ordered.reserve(candidates.size());
+    for (const auto& tx : candidates) ordered.emplace_back(tx->GetHash(), tx);
+    std::sort(ordered.begin(), ordered.end(),
+              [](const std::pair<uint256, CTransactionRef>& a, const std::pair<uint256, CTransactionRef>& b) {
+                  return a.first < b.first;
+              });
+    ordered.erase(std::unique(ordered.begin(), ordered.end(),
+                              [](const std::pair<uint256, CTransactionRef>& a, const std::pair<uint256, CTransactionRef>& b) {
+                                  return a.first == b.first;
+                              }),
+                  ordered.end());
+
+    const size_t n = ordered.size();
+    // First entry whose txid is strictly greater than the cursor; n means none, which wraps to the smallest.
+    size_t start = static_cast<size_t>(std::upper_bound(
+        ordered.begin(), ordered.end(), cursor,
+        [](const uint256& c, const std::pair<uint256, CTransactionRef>& e) { return c < e.first; }) - ordered.begin());
+    const size_t take = std::min(max_count, n);
+    result.reserve(take);
+    for (size_t i = 0; i < take; ++i) result.push_back(ordered[(start + i) % n].second);
+    cursor = ordered[(start + take - 1) % n].first;
+    return result;
+}

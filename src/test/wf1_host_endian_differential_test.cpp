@@ -35,6 +35,7 @@
 #include <node/genesis.h>
 #include <core/chainparams.h>
 #include <crypto/randomx_hash.h>
+#include <test/scoped_randomx_key.h>
 #include <crypto/sha3.h>
 #include <crypto/siphash.h>
 #include <net/blockencodings.h>
@@ -453,8 +454,12 @@ BOOST_AUTO_TEST_CASE(genesis_dil_mainnet_unchanged) {
     // Arg 3 = light_mode: 1 => light mode (256 MB cache, no 2GB+ dataset). The
     // RandomX hash is a pure function of the key + input; light vs full mode
     // produce the identical hash, so this must match the frozen constant.
-    const char* rx_key = "Dilithion-RandomX-v1";
-    randomx_init_for_hashing(rx_key, strlen(rx_key), 1);  // light init (arg3=1)
+    // Light init; the guard restores the fixture key on exit so later suites in
+    // this process do not hash under the production key. Both VMs: hash_fast
+    // prefers the validation VM whenever an earlier suite left it ready, which
+    // would silently ignore a legacy-only re-key.
+    dilithion_test::ScopedRandomXKey rxKeyGuard(dilithion_test::ProductionRandomXKey(),
+                                                dilithion_test::RandomXVm::Both);
     genesis.InvalidateCache();
     std::string computed = genesis.GetHash().GetHex();
     BOOST_CHECK_MESSAGE(computed == frozen,

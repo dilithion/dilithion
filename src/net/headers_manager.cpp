@@ -12,12 +12,15 @@
 #include <consensus/chain_work.h>             // Phase 3 BLOCKER fix: shared chain-work helper
 #include <consensus/params.h>
 #include <consensus/pow.h>
+#include <consensus/activation.h>  // v4.6.0 activation discipline: G9, the PoW-chain floor below
 #include <consensus/chain.h>
 #include <util/time.h>
 #include <util/logging.h>  // For g_verbose flag
+#include <util/live_thread_count.h>
 #include <node/genesis.h>
 #include <net/port/sync_coordinator.h>  // Phase 6 PR6.5a: IsSynced() via adapter
 #include <consensus/ichain_selector.h>  // Phase 6 PR6.1: chain_selector wiring
+#include <node/fork_manager.h>  // NETH-4 fold R5: SetHeaderForkPending only (leaf publish, no stage lock)
 // PR5.5 (2026-04-26): node/fork_manager.h include retired from
 // HeadersManager. ForkManager-driven fork-cancellation defensive cleanup
 // during header invalidation has been removed in favor of relying on the
@@ -30,9 +33,23 @@
 #include <api/metrics.h>  // Fork detection metrics
 #include <algorithm>
 #include <chrono>
+#include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <future>
 #include <iostream>
+#include <string>
+
+// Format a 32-bit value as lower-case hex into a LOCAL buffer. Streaming the
+// hex / dec manipulators into the shared std::cerr changes the stream's global
+// format state, which races with every other thread writing to it; these
+// refusal lines are reachable from several threads at once. "%x" with no
+// padding prints exactly what the manipulator printed, so the text is unchanged.
+static std::string HexU32(uint32_t v) {
+    char buf[16];
+    std::snprintf(buf, sizeof buf, "%x", static_cast<unsigned int>(v));
+    return buf;
+}
 
 // BUG #150 FIX: Access to validated chainstate for fork-safe locator building
 extern CChainState g_chainstate;
@@ -82,6 +99,85 @@ static bool CheckpointCheckHeader(int height, const uint256& headerHash) {
         }
     }
     return true;  // no checkpoint at this height
+}
+
+// =============================================================================
+// v4.5.3 parity (DilV / regtest): the fixed-nBits header rule
+// =============================================================================
+//
+// On a fixed-nBits chain (DilV, regtest) GetNextWorkRequired returns
+// genesisNBits for every block (pow.cpp, `IsDilV() || IsRegtest()`), and the
+// ConnectTip work gate refuses any other value. The work a header adds to the
+// header chain is derived from its own nBits, so a header carrying any other
+// value is refused at admission, whatever its version. The rule has no knob and
+// no height term: it is parent-independent and safe at every height, below the
+// highest checkpoint included, because every canonical DilV header at h >= 1
+// carries genesisNBits whatever its version.
+//
+// ENFORCED at one point, CHeadersManager::AdmitHeader, which every insertion
+// into the header store goes through. ValidateHeader and the ProcessHeaders
+// unknown-parent branch also call it first, as early refusals; neither is
+// relied on for the guarantee.
+//
+// NO PEER PENALTY on a refusal: every peer-facing caller aborts the batch and
+// nothing else (OnBlockActivated and BulkLoadHeaders handle local data). A
+// not-yet-upgraded honest node can store and relay such a header, so a penalty
+// here could make upgraded nodes ban honest older peers. Refusing it stores
+// nothing; a penalty would add nothing.
+static bool FixedNBitsHeaderCheck(const CBlockHeader& header, const char* door) {
+    // Fail closed: without chain parameters the rule cannot be evaluated, so
+    // nothing is admitted.
+    if (!Dilithion::g_chainParams) {
+        std::cerr << "[HeadersManager] " << door << " FAILED: no chain parameters" << std::endl;
+        return false;
+    }
+    const bool fixedNBitsChain =
+        Dilithion::g_chainParams->IsDilV() || Dilithion::g_chainParams->IsRegtest();
+    if (fixedNBitsChain && header.nBits != Dilithion::g_chainParams->genesisNBits) {
+        std::cerr << "[HeadersManager] " << door << " FAILED: header nBits 0x"
+                  << HexU32(header.nBits) << " != fixed genesisNBits 0x"
+                  << HexU32(Dilithion::g_chainParams->genesisNBits)
+                  << (header.IsVDFBlock() ? "" : " (non-VDF version)") << std::endl;
+        return false;
+    }
+    return true;
+}
+
+// =============================================================================
+// v4.5.3 parity: THE header-admission choke point
+// =============================================================================
+// EVERY insertion of a header into the header store (mapHeaders) goes through
+// this one function, so the fixed-nBits rule holds for the store as a whole,
+// not door by door. Do not write `mapHeaders[...] = ...` anywhere else.
+// Callers (the eight doors):
+//   ProcessHeaders FAST PATH 1 (below checkpoint)        - aborts the batch
+//   ProcessHeaders slow path                             - aborts the batch
+//   ProcessHeadersWithDoSProtection (redownload store)   - aborts the batch
+//   OnBlockActivated (chain-tip callback)                - stores nothing
+//   BackfillActivatedAncestors (tip callback, before it) - stops the back-fill
+//   BulkLoadHeaders (startup replay of the active chain) - stops the replay
+//   QueueHeadersForValidation STEP 2, below checkpoint   - aborts the batch
+//   QueueHeadersForValidation STEP 2, above checkpoint   - aborts the batch
+// The one exemption is the constructor's genesis seed: it stores exactly the
+// chain's own genesis header, alone. Every honest header passes, so no honest
+// path is refused. Each caller's later `mapHeaders[hash]` read follows an
+// admitted store of that key under the same cs_headers scope, so it never
+// default-inserts.
+// PRECONDITION: the caller holds cs_headers (a std::lock_guard on it in an
+// enclosing scope). All eight doors do. scripts/check_admitheader_lock.py
+// verifies it for every call site and runs in `make tests-fast` /
+// `make tests-full` (target check-admitheader-lock). There is deliberately no
+// runtime assertion: the try_lock idiom is undefined behaviour on a
+// std::mutex the calling thread owns.
+// Returns false, storing nothing, if the header fails the rule.
+bool CHeadersManager::AdmitHeader(const uint256& hash, const HeaderWithChainWork& headerData,
+                                  const char* door)
+{
+    if (!FixedNBitsHeaderCheck(headerData.header, door)) {
+        return false;
+    }
+    mapHeaders[hash] = headerData;
+    return true;
 }
 
 // LP-10 deliverable 0b: explicit-threshold construction. Delegates to the
@@ -304,7 +400,7 @@ CHeadersManager::CHeadersManager()
 
     HeaderWithChainWork genesisData(static_cast<CBlockHeader>(genesis), 0);  // height 0
     genesisData.chainWork = genesisWork;
-    mapHeaders[genesisHash] = genesisData;
+    mapHeaders[genesisHash] = genesisData;   // the one store not via AdmitHeader: genesis, alone
     AddToHeightIndex(genesisHash, 0);
 
     // Phase 6 PR6.1 (v1.5 fix-up 2026-04-27 per Cursor verification follow-up):
@@ -365,6 +461,22 @@ CHeadersManager::~CHeadersManager()
 // Defaults (60s / 1000 headers) match the prior hardcoded values, so
 // behavior is unchanged unless a factory overrides. If g_chainParams
 // is null (test fixtures without setup), fall back to the same defaults.
+bool CHeadersManager::HeaderMeetsFixedNBitsRule(const CBlockHeader& header) const
+{
+    return FixedNBitsHeaderCheck(header, "cmpctblock pre-gate");
+}
+
+bool CHeadersManager::HeaderMeetsCheckpoint(int height, const uint256& hash) const
+{
+    return CheckpointCheckHeader(height, hash);
+}
+
+bool CHeadersManager::ChargeHeaderBudget(NodeId peer, size_t n)
+{
+    std::lock_guard<std::mutex> lock(cs_headers);
+    return CheckPeerHeaderRateLimit(peer, n);
+}
+
 bool CHeadersManager::CheckPeerHeaderRateLimit(NodeId peer, size_t batchSize)
 {
     const int64_t now_sec = std::chrono::duration_cast<std::chrono::seconds>(
@@ -391,15 +503,18 @@ bool CHeadersManager::CheckPeerHeaderRateLimit(NodeId peer, size_t batchSize)
     return rate.headers_in_window <= limit;
 }
 
-bool CHeadersManager::ProcessHeaders(NodeId peer, const std::vector<CBlockHeader>& headers)
+bool CHeadersManager::ProcessHeaders(NodeId peer, const std::vector<CBlockHeader>& headers, bool budget_charged)
 {
     if (g_verbose.load(std::memory_order_relaxed))
         std::cout << "[HeadersManager] ProcessHeaders called: peer=" << peer
                   << ", count=" << headers.size() << std::endl;
 
-    // DEADLOCK FIX: Get chainstate tip BEFORE acquiring cs_headers
-    // This is needed because GetLocatorImpl may be called while holding cs_headers,
-    // and we must avoid calling GetTip() (which needs cs_main) while holding cs_headers.
+    // [HISTORICAL: this used to read "DEADLOCK FIX: Get chainstate tip BEFORE
+    // acquiring cs_headers ... avoid calling GetTip() (which needs cs_main) while
+    // holding cs_headers". Taking cs_main under cs_headers is the ratified FORWARD
+    // direction (FORWARD = cs_headers -> cs_main; chain.h MainLockGuard "LOCK
+    // ORDER"); the deadlock was the REVERSE edge, removed by #183.] The pre-fetch
+    // survives for POINTER LIFETIME (P2P-16), not lock order.
     // P2P-16: this site held the released CBlockIndex* across the ENTIRE batch —
     // a far wider window than GetLocator's, since everything below runs between
     // the pre-fetch and the eventual GetLocatorImpl call. Resolve to values here
@@ -448,7 +563,7 @@ bool CHeadersManager::ProcessHeaders(NodeId peer, const std::vector<CBlockHeader
         // normal end-of-chain reply - but it means this budget bounds HEADERS,
         // not MESSAGES. Whether empty messages need their own bound is a
         // separate question, and not one to answer inside a lock-order fix.
-        if (!CheckPeerHeaderRateLimit(peer, headers.size())) {
+        if (!budget_charged && !CheckPeerHeaderRateLimit(peer, headers.size())) {
             LogPrintf(NET, WARN,
                 "[HeadersManager] Rate-limit reject (Process): peer=%d batch=%zu "
                 "(window limit = %d/%ds)\n",
@@ -465,8 +580,6 @@ bool CHeadersManager::ProcessHeaders(NodeId peer, const std::vector<CBlockHeader
     int chainstateHeightPreFetched = 0;
     const std::map<int, uint256> chainstateHashesPreFetched =
         ResolveChainstateHashes(headersHeightPreFetched, &chainstateHeightPreFetched);
-    const int startHeightPreFetched =
-        std::max(chainstateHeightPreFetched, headersHeightPreFetched);
 
     std::lock_guard<std::mutex> lock(cs_headers);
 
@@ -580,7 +693,9 @@ bool CHeadersManager::ProcessHeaders(NodeId peer, const std::vector<CBlockHeader
             uint256 chainWork = CalculateChainWork(header, pprev);
             HeaderWithChainWork headerData(header, height);
             headerData.chainWork = chainWork;
-            mapHeaders[storageHash] = headerData;
+            if (!AdmitHeader(storageHash, headerData, "ProcessHeaders below-checkpoint")) {
+                return false;
+            }
             AddToHeightIndex(storageHash, height);
             UpdateChainTips(storageHash);   // Patch H -- register competing tip
             UpdateBestHeader(storageHash);  // Patch H -- re-evaluate active chain
@@ -634,10 +749,7 @@ bool CHeadersManager::ProcessHeaders(NodeId peer, const std::vector<CBlockHeader
                 uint256 newChainWork = CalculateChainWork(header, pprev);
                 if (ChainWorkGreaterThan(newChainWork, it->second.chainWork)) {
                     it->second.chainWork = newChainWork;
-                    int newHeight = pprev->height + 1;
-                    if (it->second.height != newHeight) {
-                        it->second.height = newHeight;
-                    }
+                    SetEntryHeight(it->second, storageHash, pprev->height + 1);
                 }
             }
             pprev = &it->second;
@@ -645,6 +757,15 @@ bool CHeadersManager::ProcessHeaders(NodeId peer, const std::vector<CBlockHeader
             heightStart = it->second.height;
             UpdateBestHeader(storageHash);
             continue;
+        }
+
+        // v4.5.3 parity: the parent-independent fixed-nBits rule, BEFORE the
+        // parent lookup. The unknown-parent branch below records the parent as
+        // pending, sends GETHEADERS and may set fork_detected; a header the rule
+        // refuses must cause none of that. Same refusal as ValidateHeader's:
+        // abort the batch, no peer penalty (FixedNBitsHeaderCheck says why).
+        if (!FixedNBitsHeaderCheck(header, "ProcessHeaders before parent lookup")) {
+            return false;
         }
 
         // FORK DETECTION: Only relevant above checkpoint
@@ -703,66 +824,17 @@ bool CHeadersManager::ProcessHeaders(NodeId peer, const std::vector<CBlockHeader
                 // Check if we already requested this parent (avoid duplicate requests)
                 if (m_pendingParentRequests.find(header.hashPrevBlock) == m_pendingParentRequests.end()) {
                     std::cout << "[HeadersManager] FORK: Parent " << header.hashPrevBlock.GetHex().substr(0, 16)
-                              << " unknown - requesting headers from common ancestor (peer=" << peer << ")" << std::endl;
+                              << " unknown (peer=" << peer << ")" << std::endl;
 
-                    // Track missing parent and request ancestors immediately
-                    m_pendingParentRequests.insert(header.hashPrevBlock);
-
-                    // ⚠️ KNOWN COST, NAMED NOT FIXED (external review F5; COORD ruled it
-                    // out of PR #194). This locator is built from startHeightPreFetched,
-                    // which was captured BEFORE this batch was processed. In headers-first
-                    // IBD that means the peer can re-send headers it already sent, and
-                    // those duplicates count against CheckPeerHeaderRateLimit.
-                    //
-                    // The cost is PER SEND, not per round, and that is worse than it
-                    // first reads: this send sits inside the loop over the batch, and
-                    // m_pendingParentRequests dedupes PARENT HASHES, not sends. N
-                    // distinct unknown parents in one batch therefore produce N
-                    // GETHEADERS messages, every one of them carrying the SAME
-                    // pre-batch locator - so the duplicate cost multiplies by the
-                    // number of distinct missing parents, not by the number of
-                    // continuation rounds.
-                    //
-                    // The fix is to defer the send until cs_headers is released and rebuild
-                    // from a fresh GetLocator(). That is NOT a statement move: the
-                    // cs_headers guard taken at the top of ProcessHeaders is
-                    // FUNCTION-scope, this send sits inside the batch loop, and eight
-                    // returns follow it — so it needs the
-                    // collect-then-dispatch shape used by TipNotifyDrain, with every one of
-                    // those returns shown to flush or to not reach the send. A return that
-                    // skips the dispatch silently drops a GETHEADERS, which is the same
-                    // silent-drop class as the F1 bug this PR fixes.
-                    //
-                    // Deferring also removes the cs_headers -> cs_vNodes edge that the
-                    // PushMessage below creates. That edge is the DECLARED order in net.h,
-                    // so it is not an inversion today — but it is worth losing.
-                    // Follow-up PR. Do not attempt it as a one-line change.
-                    //
-                    // DEADLOCK FIX: Use GetLocatorImpl directly since we already hold cs_headers.
-                    // Calling RequestHeaders() would call GetLocator() which tries to relock cs_headers,
-                    // causing a deadlock (std::mutex is not recursive).
-                    // Pass pre-fetched tip to avoid cs_main/cs_headers lock inversion.
-                    std::vector<uint256> locator = GetLocatorImpl(uint256(), startHeightPreFetched, chainstateHashesPreFetched, chainstateHeightPreFetched);
-
-                    // Send GETHEADERS message directly
-                    auto* connman = g_node_context.connman.get();
-                    auto* msg_proc = g_message_processor.load();
-                    if (connman && msg_proc) {
-                        NetProtocol::CGetHeadersMessage msg(locator, uint256());
-                        CNetMessage getheaders = msg_proc->CreateGetHeadersMessage(msg);
-                        connman->PushMessage(peer, getheaders);
-                        std::cout << "[HeadersManager] FORK: Sent GETHEADERS to peer " << peer << std::endl;
-                    }
-
-                    // BUG #261 FIX: Only signal fork if node is synced
-                    // During startup/IBD, headers with "unknown parents" are normal
-                    // because we're still loading/syncing. Only treat as fork if synced.
-                    bool is_synced = g_node_context.sync_coordinator &&
-                                     g_node_context.sync_coordinator->IsSynced();
-                    if (is_synced) {
-                        g_node_context.fork_detected.store(true);
-                        g_metrics.SetForkDetected(true, 0, 0);
-                    }
+                    // POLLGAP P2 (D-DIL-2026-10-03-1, R2-1): the request for an unknown parent is NOT made here.
+                    // Production never reached the send that used to sit in this block (the validation thread owns
+                    // the parent resolution and returns ORPHAN before ProcessHeaders runs), and the only callers
+                    // that reached it were tests and the no-thread fallback. The request is made at the ORPHAN
+                    // return of QueueHeadersForValidation, through the per-peer limiter only; that return records
+                    // nothing here and raises no fork signal (the batch has passed no header check yet). In
+                    // production the pending-parent set is written only by the orphan-block path. This synchronous path (the no-thread fallback, and the headers-sync fallback
+                    // entry, tests only) therefore makes none. The m_pendingParentRequests check above and its
+                    // `continue` below are bookkeeping on this path, not a live guard.
                 }
 
                 // Continue - remaining headers will also fail to connect, that's expected
@@ -770,13 +842,17 @@ bool CHeadersManager::ProcessHeaders(NodeId peer, const std::vector<CBlockHeader
             }
         }
 
+        // Calculate height first: ValidateHeader selects its proof arm by chain
+        // AND height, so the height is an input to validation,
+        // not just to storage.
+        int height = pprev ? (pprev->height + 1) : 1;
+
         // Validate header
-        if (!ValidateHeader(header, pprev ? &pprev->header : nullptr)) {
+        if (!ValidateHeader(header, pprev ? &pprev->header : nullptr, height)) {
             return false;
         }
 
-        // Calculate height and chain work
-        int height = pprev ? (pprev->height + 1) : 1;
+        // Calculate chain work
         uint256 chainWork = CalculateChainWork(header, pprev);
 
         // v4.1 site 2/5: header-time checkpoint enforcement (BEFORE store)
@@ -790,7 +866,9 @@ bool CHeadersManager::ProcessHeaders(NodeId peer, const std::vector<CBlockHeader
         // Store header
         HeaderWithChainWork headerData(header, height);
         headerData.chainWork = chainWork;
-        mapHeaders[storageHash] = headerData;
+        if (!AdmitHeader(storageHash, headerData, "ProcessHeaders")) {
+            return false;
+        }
         AddToHeightIndex(storageHash, height);
 
         UpdateChainTips(storageHash);
@@ -803,15 +881,16 @@ bool CHeadersManager::ProcessHeaders(NodeId peer, const std::vector<CBlockHeader
 
         // FORK RESOLUTION: Check if this header was a pending parent
         // If so, the fork is resolving - clear from pending and check if fully resolved
-        if (m_pendingParentRequests.erase(storageHash) > 0) {
+        // (ErasePendingParentLocked clears the header fork signal when that empties the map).
+        if (ErasePendingParentLocked(storageHash)) {
             std::cout << "[HeadersManager] Pending parent " << storageHash.GetHex().substr(0, 16)
                       << " arrived at height " << height << " - fork resolving" << std::endl;
 
-            // If no more pending parents, fork is fully resolved
+            // The last pending parent has arrived. The header fork signal is a metrics
+            // gauge only (ForkManager::SetHeaderForkPending); it never pauses mining, so
+            // there is nothing to resume. Say what happened.
             if (m_pendingParentRequests.empty()) {
-                std::cout << "[HeadersManager] Fork resolved - all ancestors received, mining can resume" << std::endl;
-                g_node_context.fork_detected.store(false);
-                g_metrics.ClearForkDetected();  // Clear Prometheus metrics
+                std::cout << "[HeadersManager] All requested fork parents have arrived - header fork signal cleared" << std::endl;
             }
         }
 
@@ -1019,7 +1098,9 @@ bool CHeadersManager::ProcessHeadersWithDoSProtection(NodeId peer, const std::ve
             HeaderWithChainWork headerData(header, height);
             headerData.chainWork = chainWork;
 
-            mapHeaders[hash] = headerData;
+            if (!AdmitHeader(hash, headerData, "DoS-protected redownload")) {
+                return false;
+            }
             AddToHeightIndex(hash, height);
             UpdateChainTips(hash);
             UpdateBestHeader(hash);
@@ -1090,7 +1171,7 @@ bool CHeadersManager::InitializeDoSProtectedSync(NodeId peer, const uint256& min
     // constant branch (testnet today) neither checker is correct, and starting a
     // DoS-protected sync there would reject every honest header.
     if (!m_proof_checker_supports_network) {
-        // ⚠️ LOG ONCE PER PROCESS, NOT PER CALL (seat LOW, F4). The REFUSAL stays
+        // ⚠️ LOG ONCE PER PROCESS, NOT PER CALL. The REFUSAL stays
         // per-call and unconditional — only the log is deduplicated. On an armed
         // node every inbound peer would otherwise emit an identical WARN, turning a
         // configuration fact that cannot change for the life of the process into
@@ -1193,18 +1274,36 @@ bool CHeadersManager::InitializeDoSProtectedSync(NodeId peer, const uint256& min
     return true;
 }
 
-bool CHeadersManager::ValidateHeader(const CBlockHeader& header, const CBlockHeader* pprev)
+bool CHeadersManager::ValidateHeader(const CBlockHeader& header, const CBlockHeader* pprev, int height)
 {
-    // VDF blocks (version >= 4) skip RandomX PoW check.
-    // Their proof is validated during full block validation.
-    if (header.IsVDFBlock()) {
-        if (Dilithion::g_chainParams && Dilithion::g_chainParams->vdfActivationHeight >= 0) {
-            // VDF block - PoW check handled by VDF consensus validation
-            // Fall through to remaining checks (timestamp, etc.)
-        } else {
-            return false;
-        }
-    } else {
+    // v4.5.3 parity: the fixed-nBits header rule, first, ahead of every early
+    // `return true` below (an early refusal; AdmitHeader enforces it).
+    if (!FixedNBitsHeaderCheck(header, "ValidateHeader")) {
+        return false;
+    }
+
+    // Proof arm selected by CHAIN and HEIGHT, never by the header's version byte
+    // alone. The door (QuickValidateHeader /
+    // FullValidateHeader) already chooses its arm by chain and height; this is the
+    // same rule at the legacy site:
+    //   * VDF header where VDF is NOT active at this height -> invalid (version
+    //     rule, same verdict FullValidateHeader / IsBlockVersionValidAtHeight give).
+    //   * VDF header where VDF IS active -> RandomX skipped; the Wesolowski proof
+    //     is checked at block validation (CheckVDFProof).
+    //   * Non-VDF header -> RandomX hash must satisfy nBits, on every chain.
+    // Net effect on DIL (activation 999999999): EVERY header that survives this
+    // function satisfies CheckProofOfWork(hash, nBits), whatever its version byte.
+    const Dilithion::ChainParams* params = Dilithion::g_chainParams;
+    const bool vdfActive = params &&
+                           params->vdfActivationHeight >= 0 &&
+                           height >= params->vdfActivationHeight;
+    if (header.IsVDFBlock() && !vdfActive) {
+        std::cerr << "[HeadersManager] ValidateHeader FAILED: VDF-version header at height "
+                  << height << " but VDF is not active there (activation="
+                  << (params ? params->vdfActivationHeight : -1) << ")" << std::endl;
+        return false;
+    }
+    if (!header.IsVDFBlock() || !vdfActive) {
         uint256 hash = header.GetHash();
 
         // 1. Check Proof of Work
@@ -1278,10 +1377,130 @@ bool CHeadersManager::ValidateHeader(const CBlockHeader& header, const CBlockHea
     return true;
 }
 
-void CHeadersManager::RequestHeaders(NodeId peer, const uint256& hashStart)
+bool CHeadersManager::PrependLocatorStart(std::vector<uint256>& locator, const uint256& hashStart)
 {
-    // No throttle needed - SyncHeadersFromPeer handles dedup via m_headers_requested_height
-    // Build locator and send request
+    if (hashStart.IsNull() || (!locator.empty() && locator[0] == hashStart)) return false;
+    locator.insert(locator.begin(), hashStart);
+    return true;
+}
+
+#ifdef DILITHION_TEST_HOOKS
+// TEST-ONLY send seam (see headers_manager.h). File-static storage, so the class layout is the same in every
+// object that includes the header; defined only in test_dilithion's headers_manager object.
+static std::mutex g_getheaders_send_hook_mutex;
+static std::function<bool(NodeId, const std::vector<uint256>&)> g_getheaders_send_hook;
+void CHeadersManager::SetGetHeadersSendHookForTest(std::function<bool(NodeId, const std::vector<uint256>&)> hook)
+{
+    std::lock_guard<std::mutex> hl(g_getheaders_send_hook_mutex);
+    g_getheaders_send_hook = std::move(hook);
+}
+#endif
+
+uint64_t CHeadersManager::ReserveGetHeadersLocked(NodeId peer)
+{
+    const uint64_t token = ++m_getHeadersTokenNext;
+    m_getHeadersOutstanding[peer] = GetHeadersEntry{std::chrono::steady_clock::now(), token};
+    return token;
+}
+
+void CHeadersManager::ClearGetHeadersOutstandingLocked(NodeId peer)
+{
+    m_getHeadersOutstanding.erase(peer);
+}
+
+void CHeadersManager::ClearGetHeadersOutstanding(NodeId peer)
+{
+    std::lock_guard<std::mutex> lock(cs_headers);
+    ClearGetHeadersOutstandingLocked(peer);
+}
+
+void CHeadersManager::OnEmptyHeadersReply(NodeId peer)
+{
+    ClearGetHeadersOutstanding(peer);
+}
+
+size_t CHeadersManager::SweepGetHeadersOutstanding(int max_age_secs)
+{
+    std::lock_guard<std::mutex> lock(cs_headers);
+    const auto now = std::chrono::steady_clock::now();
+    size_t erased = 0;
+    for (auto it = m_getHeadersOutstanding.begin(); it != m_getHeadersOutstanding.end();) {
+        if (now - it->second.when > std::chrono::seconds(max_age_secs)) {
+            it = m_getHeadersOutstanding.erase(it);
+            ++erased;
+        } else {
+            ++it;
+        }
+    }
+    return erased;
+}
+
+bool CHeadersManager::MaybeSendGetHeaders(NodeId peer, const uint256& hashStart)
+{
+    // Port of Bitcoin Core MaybeSendGetHeaders (net_processing.cpp:2926-2943): a request to this peer that is
+    // outstanding and at most HEADERS_RESPONSE_TIME_SECS old refuses; an older entry is overwritten. Upstream's
+    // check-then-stamp is one critical section here (check-and-reserve under cs_headers); the push is outside it.
+    uint64_t token;
+    {
+        std::lock_guard<std::mutex> lock(cs_headers);
+        auto it = m_getHeadersOutstanding.find(peer);
+        if (it != m_getHeadersOutstanding.end()) {
+            const auto age = std::chrono::steady_clock::now() - it->second.when;
+            if (age <= std::chrono::seconds(HEADERS_RESPONSE_TIME_SECS)) {
+                if (g_verbose.load(std::memory_order_relaxed))
+                    std::cout << "[HeadersManager] GETHEADERS to peer " << peer << " not sent: a request is outstanding ("
+                              << std::chrono::duration_cast<std::chrono::seconds>(age).count() << "s old)" << std::endl;
+                return false;
+            }
+        }
+        token = ReserveGetHeadersLocked(peer);
+    }
+    return RequestHeadersReserved(peer, hashStart, token);
+}
+
+bool CHeadersManager::MaybeSendGetHeadersFromBestParent(NodeId peer)
+{
+    uint256 start;  // null = the ordinary locator from our tip (genesis: the best header has no parent)
+    CBlockHeader best;
+    if (GetHeader(GetBestHeaderHash(), best)) start = best.hashPrevBlock;
+    return MaybeSendGetHeaders(peer, start);
+}
+
+bool CHeadersManager::RequestHeaders(NodeId peer, const uint256& hashStart)
+{
+    // The pipeline's entry point: ungated (SyncHeadersFromPeer does its own dedup), but it reserves the
+    // peer's entry BEFORE the push so a discovery request to the same peer is refused while it is outstanding.
+    uint64_t token;
+    {
+        std::lock_guard<std::mutex> lock(cs_headers);
+        token = ReserveGetHeadersLocked(peer);
+    }
+    return RequestHeadersReserved(peer, hashStart, token);
+}
+
+std::optional<uint64_t> CHeadersManager::ReserveGetHeadersIfIdleLocked(NodeId peer)
+{
+    // The P1 check-and-reserve of MaybeSendGetHeaders as one locked helper: an entry for this peer that is at most
+    // HEADERS_RESPONSE_TIME_SECS old refuses; an absent or older one is overwritten. Touches no other state and does
+    // not push (the caller has to release cs_headers first).
+    auto it = m_getHeadersOutstanding.find(peer);
+    if (it != m_getHeadersOutstanding.end() &&
+        std::chrono::steady_clock::now() - it->second.when <= std::chrono::seconds(HEADERS_RESPONSE_TIME_SECS)) {
+        return std::nullopt;
+    }
+    return ReserveGetHeadersLocked(peer);
+}
+
+bool CHeadersManager::RequestHeadersReserved(NodeId peer, const uint256& hashStart, uint64_t token)
+{
+    // Build locator and send request. The entry for `peer` was written (with `token`) before this call and is
+    // never written here; on a refused push it is erased, but only if it is still ours.
+    auto erase_if_ours = [&]() {
+        std::lock_guard<std::mutex> lock(cs_headers);
+        auto it = m_getHeadersOutstanding.find(peer);
+        if (it != m_getHeadersOutstanding.end() && it->second.token == token)
+            m_getHeadersOutstanding.erase(it);
+    };
 
     // BUG #178 FIX (Part 2): Always use full exponential locator
     //
@@ -1295,8 +1514,7 @@ void CHeadersManager::RequestHeaders(NodeId peer, const uint256& hashStart)
     std::vector<uint256> locator = GetLocator(hashStart);
 
     // Prepend hashStart if it's not already first in locator
-    if (!hashStart.IsNull() && (locator.empty() || locator[0] != hashStart)) {
-        locator.insert(locator.begin(), hashStart);
+    if (PrependLocatorStart(locator, hashStart)) {
         if (g_verbose.load(std::memory_order_relaxed))
             std::cout << "[IBD] RequestHeaders: Prepended hashStart to exponential locator" << std::endl;
     } else {
@@ -1304,22 +1522,51 @@ void CHeadersManager::RequestHeaders(NodeId peer, const uint256& hashStart)
             std::cout << "[IBD] RequestHeaders: Using exponential locator (size=" << locator.size() << ")" << std::endl;
     }
 
+#ifdef DILITHION_TEST_HOOKS
+    {
+        std::function<bool(NodeId, const std::vector<uint256>&)> hook;
+        {
+            std::lock_guard<std::mutex> hl(g_getheaders_send_hook_mutex);
+            hook = g_getheaders_send_hook;
+        }
+        if (hook) {
+            const bool queued = hook(peer, locator);
+            if (!queued) erase_if_ours();
+            return queued;
+        }
+    }
+#endif
     auto* connman = g_node_context.connman.get();
     auto* msg_proc = g_message_processor.load();
     if (connman && msg_proc) {
         NetProtocol::CGetHeadersMessage msg(locator, uint256());
         CNetMessage getheaders = msg_proc->CreateGetHeadersMessage(msg);
-        connman->PushMessage(peer, getheaders);
-        {
-            std::lock_guard<std::mutex> lock(cs_headers);
-            m_last_header_request_time = std::chrono::steady_clock::now();
+        if (connman->PushMessage(peer, getheaders)) {
+            if (g_verbose.load(std::memory_order_relaxed))
+                std::cout << "[IBD] RequestHeaders: Sent GETHEADERS to peer " << peer << std::endl;
+            return true;
         }
-        if (g_verbose.load(std::memory_order_relaxed))
-            std::cout << "[IBD] RequestHeaders: Sent GETHEADERS to peer " << peer << std::endl;
     }
+    // A refused push (or no connection manager) sent nothing: it must not hold off a later request to this peer.
+    erase_if_ours();
+    return false;
+}
+
+bool CHeadersManager::RequestHeadersOnAnnouncement(NodeId peer, int peer_height)
+{
+    // POLLGAP D1-6: the INV-triggered request. Same locator and tracking as the forced SyncHeadersFromPeer it replaces
+    // (the dedup check is bypassed: an announcement means a block we have not asked for), but behind the per-peer
+    // check-and-reserve of MaybeSendGetHeaders (upstream sends this request through it): a peer with a request
+    // outstanding for at most HEADERS_RESPONSE_TIME_SECS is not asked again.
+    return SyncHeadersFromPeerImpl(peer, peer_height, /*force=*/true, /*gated=*/true);
 }
 
 bool CHeadersManager::SyncHeadersFromPeer(NodeId peer, int peer_height, bool force)
+{
+    return SyncHeadersFromPeerImpl(peer, peer_height, force, /*gated=*/false);
+}
+
+bool CHeadersManager::SyncHeadersFromPeerImpl(NodeId peer, int peer_height, bool force, bool gated)
 {
     // SSOT: Single entry point for all header requests
     // Handles dedup, correct locator hash, and tracking
@@ -1342,6 +1589,7 @@ bool CHeadersManager::SyncHeadersFromPeer(NodeId peer, int peer_height, bool for
         // Bug #181 Fix: Add dedup to prevent flooding peer with duplicate requests.
         // Only send a new request if the locator hash has CHANGED since last request.
         uint256 request_from;
+        std::optional<uint64_t> token;   // set only on the gated path: the reservation made before the push
         {
             std::lock_guard<std::mutex> lock(cs_headers);
             request_from = m_last_request_hash.IsNull() ? hashBestHeader : m_last_request_hash;
@@ -1349,6 +1597,17 @@ bool CHeadersManager::SyncHeadersFromPeer(NodeId peer, int peer_height, bool for
             // Dedup: Skip if we already sent a request with this same hash
             if (request_from == m_last_sent_locator_hash && !force) {
                 return false;  // Already requested from this point
+            }
+
+            // D1-6: a request to this peer that is still outstanding refuses, before any tracking is touched.
+            if (gated) {
+                token = ReserveGetHeadersIfIdleLocked(peer);
+                if (!token) {
+                    if (g_verbose.load(std::memory_order_relaxed))
+                        std::cout << "[HeadersManager] GETHEADERS to peer " << peer
+                                  << " not sent: a request is outstanding" << std::endl;
+                    return false;
+                }
             }
 
             // Update tracking BEFORE sending (prevents duplicate requests)
@@ -1360,6 +1619,7 @@ bool CHeadersManager::SyncHeadersFromPeer(NodeId peer, int peer_height, bool for
                       << " (peer_height=" << peer_height
                       << ", locator=" << request_from.GetHex().substr(0, 16) << "...)" << std::endl;
 
+        if (token) return RequestHeadersReserved(peer, request_from, *token);
         RequestHeaders(peer, request_from);
         return true;
     }
@@ -1367,6 +1627,17 @@ bool CHeadersManager::SyncHeadersFromPeer(NodeId peer, int peer_height, bool for
     // =========================================================================
     // IBD MODE: DEDUP LOGIC TO PREVENT REQUEST SPAM
     // =========================================================================
+
+    std::optional<uint64_t> token;   // set only on the gated path: the reservation made before the push
+    if (gated) {
+        std::lock_guard<std::mutex> lock(cs_headers);
+        token = ReserveGetHeadersIfIdleLocked(peer);
+        if (!token) {
+            if (g_verbose.load(std::memory_order_relaxed))
+                std::cout << "[HeadersManager] GETHEADERS to peer " << peer << " not sent: a request is outstanding" << std::endl;
+            return false;
+        }
+    }
 
     int requested = m_headers_requested_height.load();
 
@@ -1384,7 +1655,7 @@ bool CHeadersManager::SyncHeadersFromPeer(NodeId peer, int peer_height, bool for
     m_headers_requested_height.store(expected_new_height);
 
     // Use last request hash if we have one, otherwise validated tip
-    // m_last_request_hash is updated by QueueRawHeadersForProcessing when headers arrive
+    // m_last_request_hash moves after a received batch has been processed (it is set to the last stored hash, line ~4380, or the stored hash at the end height on the shared-history path), and is cleared on reset; queuing raw headers does not move it
     uint256 request_from;
     {
         std::lock_guard<std::mutex> lock(cs_headers);
@@ -1396,31 +1667,46 @@ bool CHeadersManager::SyncHeadersFromPeer(NodeId peer, int peer_height, bool for
                   << " -> " << expected_new_height << ", peer_height=" << peer_height
                   << ", locator=" << request_from.GetHex().substr(0, 16) << "...)" << std::endl;
 
+    if (token) return RequestHeadersReserved(peer, request_from, *token);
     RequestHeaders(peer, request_from);
     return true;
 }
 
-void CHeadersManager::OnBlockActivated(const CBlockHeader& header, const uint256& hash)
+void CHeadersManager::OnBlockActivated(const CBlockHeader& header, const uint256& hash,
+                                       int indexHeight, const uint256& indexChainWork)
 {
     std::lock_guard<std::mutex> lock(cs_headers);
 
+    // The block index is the record of an activated block's height and chainwork.
+    // A caller without a chainstate entry passes indexHeight < 0 or a null
+    // indexChainWork and gets the parent-derived behaviour.
+    const bool haveIndex = (indexHeight >= 0) && !indexChainWork.IsNull();
 
     // Check if we already have this header
     auto it = mapHeaders.find(hash);
     if (it != mapHeaders.end()) {
-        // BUG FIX: Recalculate chainwork if parent is now available.
-        // Headers stored from a previous sync may have pprev=NULL (tiny chainwork)
-        // because their parent wasn't in mapHeaders at the time. Now during chain
-        // loading, the parent IS available. Recalculate and update if higher.
+        // Recalculate chainwork if the parent is available. Headers stored from
+        // a previous sync may have pprev=NULL (tiny chainwork) because their
+        // parent wasn't in mapHeaders at the time.
         auto parentIt = mapHeaders.find(header.hashPrevBlock);
         if (parentIt != mapHeaders.end()) {
             uint256 newChainWork = CalculateChainWork(header, &parentIt->second);
             if (ChainWorkGreaterThan(newChainWork, it->second.chainWork)) {
                 it->second.chainWork = newChainWork;
-                int newHeight = parentIt->second.height + 1;
-                if (it->second.height != newHeight) {
-                    it->second.height = newHeight;
-                }
+                SetEntryHeight(it->second, hash, parentIt->second.height + 1);
+            }
+        }
+        // Monotone, from the block index: the stored chainwork never falls
+        // below the index value, and the stored height is the index height.
+        if (haveIndex) {
+            if (ChainWorkGreaterThan(indexChainWork, it->second.chainWork)) {
+                it->second.chainWork = indexChainWork;
+            }
+            if (it->second.height != indexHeight) {
+                std::cout << "[HeadersManager] WARNING: OnBlockActivated height mismatch for "
+                          << hash.GetHex().substr(0, 16) << ": stored " << it->second.height
+                          << ", index " << indexHeight << "; corrected" << std::endl;
+                SetEntryHeight(it->second, hash, indexHeight);
             }
         }
         UpdateBestHeader(hash);
@@ -1435,44 +1721,30 @@ void CHeadersManager::OnBlockActivated(const CBlockHeader& header, const uint256
     if (parentIt != mapHeaders.end()) {
         pprev = &parentIt->second;
         height = pprev->height + 1;
-    } else {
-        // Parent not in map - this could be genesis (height 0) or block 1 (height 1)
-        // If this is genesis block, height should be 0
-        if (header.hashPrevBlock.IsNull()) {
-            height = 0;  // Genesis block
-        } else {
-            // Parent not in mapHeaders (compact block arrived without header pipeline).
-            // Look up actual height from chainstate block index.
-            //
-            // P2P-14/15 §0.3-POST: this USED to read
-            //     CBlockIndex* pindex = g_chainstate.GetBlockIndex(hash);
-            //     if (pindex) { height = pindex->nHeight; }
-            // with the comment "Safe: cs_main is already held (called from
-            // ConnectTip→NotifyTipUpdate), and cs_main is a recursive_mutex."
-            //
-            // That guarantee is GONE. The tip callback now fires AFTER cs_main
-            // is released — that is the whole point of the fix — so this ran
-            // with a raw pointer from a function that takes and releases the
-            // lock, dereferenced outside it. That is exactly the race LP10
-            // measured under TSan at 6353bc33.
-            //
-            // Snapshotting the callback's own parameters did not cover this:
-            // it is a SECOND, internal pointer. Read the value under the lock
-            // instead, so nothing escapes the lock scope.
-            int lookedUpHeight = 0;
-            if (g_chainstate.GetBlockHeightByHash(hash, lookedUpHeight)) {
-                height = lookedUpHeight;
-            }
-        }
+    } else if (header.hashPrevBlock.IsNull()) {
+        height = 0;  // Genesis block
     }
 
-    // Calculate chain work
-    uint256 chainWork = CalculateChainWork(header, pprev);
+    // Chainwork and height: the block index when the caller has it, otherwise
+    // the map parent (the fallback for callers without a chainstate). The map
+    // parent can be absent when the block arrived as a body with no preceding
+    // headers message (compact block); deriving the work from it then gives one
+    // block's work and freezes the best header.
+    uint256 chainWork;
+    if (haveIndex) {
+        height = indexHeight;
+        chainWork = indexChainWork;
+    } else {
+        chainWork = CalculateChainWork(header, pprev);
+    }
 
-    // Store header
+    // Store header. If it fails the admission rule nothing is stored and the
+    // height index and best header are untouched.
     HeaderWithChainWork headerData(header, height);
     headerData.chainWork = chainWork;
-    mapHeaders[hash] = headerData;
+    if (!AdmitHeader(hash, headerData, "OnBlockActivated")) {
+        return;
+    }
 
     // Add to height index
     AddToHeightIndex(hash, height);
@@ -1487,6 +1759,51 @@ void CHeadersManager::OnBlockActivated(const CBlockHeader& header, const uint256
     }
 }
 
+void CHeadersManager::BackfillActivatedAncestors(const CChainState& chainstate, const CBlockHeader& tipHeader)
+{
+    const uint256 parentHash = tipHeader.hashPrevBlock;
+    if (parentHash.IsNull()) return;
+    {
+        std::lock_guard<std::mutex> lock(cs_headers);
+        if (mapHeaders.count(parentHash) > 0) return;   // the common case: nothing is missing
+    }
+    // cs_headers released: the index read takes cs_main alone.
+    const std::vector<ActivatedAncestor> ancestors =
+        chainstate.GetActivatedAncestors(parentHash, Consensus::MAX_REORG_DEPTH);
+    std::lock_guard<std::mutex> lock(cs_headers);
+    // Nearest first: the missing ones are those before the first entry the map already holds.
+    size_t missing = 0;
+    while (missing < ancestors.size() && mapHeaders.count(ancestors[missing].hash) == 0) ++missing;
+    for (size_t k = missing; k-- > 0;) {
+        const ActivatedAncestor& a = ancestors[k];
+        // Height and chainwork: the block index when it has both, otherwise the map parent. This is the same rule
+        // OnBlockActivated applies (its haveIndex test): a null index chainwork is never stored. The shape is
+        // DERIVE, not skip: skipping the ancestor would leave a gap under a present header, which the invariant
+        // stated on the declaration (headers_manager.h) forbids. Oldest first, so the parent of every ancestor
+        // handled here is in the map already, EXCEPT for the oldest fetched ancestor when the run was capped at
+        // the reorg depth and no fetched ancestor was present. If the index values are missing there and the map
+        // holds no parent, nothing can anchor the height or the work: stop (the refusal shape: nothing nearer is
+        // inserted), never store a made-up height or a work computed without a parent. A null parent hash
+        // (genesis) with missing index values is the same case: no map parent exists, so it also stops.
+        int height = a.height;
+        uint256 chainWork = a.chainWork;
+        if (!(a.height >= 0 && !a.chainWork.IsNull())) {
+            auto parentIt = mapHeaders.find(a.header.hashPrevBlock);
+            if (parentIt == mapHeaders.end()) break;
+            const HeaderWithChainWork* pprev = &parentIt->second;
+            height = pprev->height + 1;
+            chainWork = CalculateChainWork(a.header, pprev);
+        }
+        HeaderWithChainWork headerData(a.header, height);
+        headerData.chainWork = chainWork;
+        if (!AdmitHeader(a.hash, headerData, "OnBlockActivated.backfill")) break;
+        AddToHeightIndex(a.hash, height);
+        if (g_node_context.chain_selector) {
+            (void)g_node_context.chain_selector->ProcessNewHeader(a.header);
+        }
+    }
+}
+
 void CHeadersManager::BulkLoadHeaders(const std::vector<ActiveChainHeader>& chain)
 {
     std::lock_guard<std::mutex> lock(cs_headers);
@@ -1496,6 +1813,8 @@ void CHeadersManager::BulkLoadHeaders(const std::vector<ActiveChainHeader>& chai
     // skip logging, chain work comparison, and fork detection.
 
     const HeaderWithChainWork* pprev = nullptr;
+    const ActiveChainHeader* lastLoaded = nullptr;
+    size_t admitted = 0;
 
     // P2P-16 F2: values, not pointers. These used to be CBlockIndex* that the
     // caller walked from GetTip() with cs_main RELEASED and this function then
@@ -1510,10 +1829,24 @@ void CHeadersManager::BulkLoadHeaders(const std::vector<ActiveChainHeader>& chai
         // Calculate chain work from parent
         uint256 chainWork = CalculateChainWork(header, pprev);
 
-        // Insert directly — no duplicate check needed (chain is linear)
+        // Insert directly — no duplicate check needed (chain is linear).
+        // A persisted active-chain header that fails the admission rule can
+        // only be a block activated before the rule existed. Stop the replay
+        // there (its descendants would link to it), so the header chain ends at
+        // the last admitted header, and say so loudly.
         HeaderWithChainWork headerData(header, height);
         headerData.chainWork = chainWork;
-        mapHeaders[hash] = headerData;
+        if (!AdmitHeader(hash, headerData, "BulkLoadHeaders")) {
+            std::cerr << "[HeadersManager] CRITICAL: the persisted active chain holds a header"
+                      << " that fails the fixed-nBits rule at height " << height
+                      << " (" << hash.GetHex().substr(0, 16) << "...): header chain loaded only"
+                      << " to height " << (lastLoaded ? lastLoaded->height : -1)
+                      << ". This datadir activated a block that fails the header rule;"
+                      << " it needs operator recovery." << std::endl;
+            break;
+        }
+        lastLoaded = &entry;
+        ++admitted;
 
         // Height index for peer serving
         mapHeightIndex[height].insert(hash);
@@ -1532,17 +1865,22 @@ void CHeadersManager::BulkLoadHeaders(const std::vector<ActiveChainHeader>& chai
         // own population, add the wiring here.
     }
 
-    // Set best header to the tip (last element)
-    if (!chain.empty()) {
-        const ActiveChainHeader& tip = chain.back();
+    // Set best header to the tip: the LAST ADMITTED header, not chain.back().
+    if (lastLoaded != nullptr) {
+        const ActiveChainHeader& tip = *lastLoaded;
         hashBestHeader = tip.hash;
         nBestHeight = tip.height;
         InvalidateBestChainCache();
     }
 
+    // Report the count ADMITTED, not the count offered.
+    const bool complete = (admitted == chain.size());
     if (g_verbose.load(std::memory_order_relaxed))
-        std::cout << "  [OK] Bulk-loaded " << chain.size()
-                  << " headers (height 0 to " << nBestHeight << ")" << std::endl;
+        std::cout << "  [" << (complete ? "OK" : "INCOMPLETE") << "] Bulk-loaded " << admitted
+                  << (complete ? std::string() : " of " + std::to_string(chain.size()))
+                  << " headers (height 0 to " << nBestHeight << ")"
+                  << (complete ? "" : ": incomplete, stopped at the first header that fails the fixed-nBits rule")
+                  << std::endl;
 }
 
 // P2P-16 helper. The heights a locator walk visits, given a start height.
@@ -1706,8 +2044,9 @@ std::vector<uint256> CHeadersManager::GetLocator(const uint256& hashTip)
     // above (the "cs_main is already held" comment at the GetBlockIndex deref).
     //
     // The pre-fetch is still CORRECT and still wanted, for the surviving half:
-    // GetLocatorImpl holds cs_headers, and calling GetTip() under it would take
-    // cs_main beneath cs_headers. Hoisting it keeps that edge out.
+    // GetLocatorImpl holds cs_headers, and calling GetTip() under it would hand
+    // out a CBlockIndex* across a cs_main release; the nested acquisition itself
+    // is permitted (FORWARD = cs_headers -> cs_main).
     //
     // ✅ RESIDUAL NOW FIXED (register P2P-16). This block used to read "RESIDUAL,
     // NOT FIXED HERE" and describe the walk below dereferencing a released
@@ -1717,13 +2056,13 @@ std::vector<uint256> CHeadersManager::GetLocator(const uint256& hashTip)
     // rather than left disclosed. A comment saying "not audited-safe" is not a
     // mitigation; it is a note that the defect is known.
     //
-    // The fix is values, not a wider lock: taking cs_main under cs_headers is the
-    // exact inversion P2P-14/15 closed, so the DATA leaves the lock instead of the
-    // pointer. See ResolveChainstateHashes() above.
+    // The fix is values, not a wider lock: the hazard is a CBlockIndex* outliving
+    // its cs_main release (the nested acquisition itself is the permitted FORWARD
+    // direction, FORWARD = cs_headers -> cs_main), so the DATA leaves the lock
+    // instead of the pointer. See ResolveChainstateHashes() above.
     //
     // STILL TRUE, and still LP10 A-5's: the ~205-site released-pointer CLASS
-    // (dilithion-strategy 794e27b,
-    // missions/lp10-chainstate-pointer-api/CENSUS_both_producers.tsv), whose root
+    // (see the pointer-API census), whose root
     // cause is upstream — runtime eviction exists only because nMinimumChainWork
     // was zeroed. A-5 removes the trigger; this row removed one live instance.
     // P2P-16: resolve the chainstate side to VALUES before cs_headers is taken.
@@ -1778,7 +2117,7 @@ std::vector<uint256> CHeadersManager::GetLocatorImpl(const uint256& hashTip,
     (void)hashTip;
 
     std::vector<uint256> locator;
-    locator.reserve(32);  // Pre-allocate for efficiency
+    locator.reserve(NetProtocol::MAX_LOCATOR_HASHES);  // Pre-allocate for efficiency
 
     // BUG #150 FIX (Part 3): Build locator from MAX(chainstate, headers_manager)
     //
@@ -1839,7 +2178,9 @@ std::vector<uint256> CHeadersManager::GetLocatorImpl(const uint256& hashTip,
 
         if (!hashAtHeight.IsNull()) {
             locator.push_back(hashAtHeight);
-            if (locator.size() >= 32) break;
+            // NETH-1 R2e: stop one short of the wire bound; RequestHeaders may prepend
+            // hashStart, so the sent locator is at most MAX_LOCATOR_HASHES.
+            if (locator.size() >= NetProtocol::LOCATOR_BUILDER_MAX_HASHES) break;
         }
     }
 
@@ -2003,33 +2344,96 @@ std::vector<CHeadersManager::HeaderTipInfo> CHeadersManager::GetCompetingHeaderT
     return out;
 }
 
-bool CHeadersManager::IsHeaderSyncInProgress() const
+bool CHeadersManager::GetChainBreak(int& height, uint256& missing_parent) const
 {
     std::lock_guard<std::mutex> lock(cs_headers);
-    if (m_last_request_hash.IsNull()) return false;
-
-    // Check if the last header request is stale (no response in HEADER_SYNC_STALE_SECS)
-    auto now = std::chrono::steady_clock::now();
-    auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(now - m_last_header_request_time).count();
-    if (elapsed > HEADER_SYNC_STALE_SECS) {
-        return false;  // Stale - allow new requests
-    }
+    if (m_chainBreakHeight < 0) return false;
+    height = m_chainBreakHeight;
+    missing_parent = m_chainBreakMissing;
     return true;
 }
 
-void CHeadersManager::ClearPendingSync()
+void CHeadersManager::ClearPendingSync(const char* why)
 {
     std::lock_guard<std::mutex> lock(cs_headers);
+    ClearPendingSyncLocked(why);
+}
+
+CHeadersManager::GapRecoveryResult CHeadersManager::RecoverHeaderGap(NodeId peer, const uint256& hashStart)
+{
+    uint64_t token;
+    uint256 missing;
+    bool memo_erased = false;
+    {
+        std::lock_guard<std::mutex> lock(cs_headers);
+        // The one limiter rule: a request to this peer outstanding for at most HEADERS_RESPONSE_TIME_SECS refuses, and a
+        // refusal touches nothing (no pending-state clear, no memo work, no reply count).
+        const std::optional<uint64_t> reserved = ReserveGetHeadersIfIdleLocked(peer);
+        if (!reserved) return GapRecoveryResult::DEFERRED;
+        token = *reserved;
+        ClearPendingSyncLocked("header gap");
+        if (m_chainBreakHeight >= 0) {
+            missing = m_chainBreakMissing;
+            memo_erased = m_rejectedHashes.erase(missing) > 0;
+        }
+        m_gapRecoveryPeer = peer;
+        m_gapAwaitingReply = true;
+    }
+    if (memo_erased) {
+        // HOSTLOOP-LOG
+        std::cout << "[HeadersManager] header gap recovery: the missing parent " << missing.GetHex().substr(0, 16)
+                  << " was in the rejected-header memo and is erased, peer=" << peer << std::endl;
+    }
+    if (!RequestHeadersReserved(peer, hashStart, token)) {
+        std::lock_guard<std::mutex> lock(cs_headers);
+        m_gapAwaitingReply = false;
+        return GapRecoveryResult::PUSH_FAILED;
+    }
+    return GapRecoveryResult::SENT;
+}
+
+int CHeadersManager::GapRecoveryConnectedReplies() const
+{
+    std::lock_guard<std::mutex> lock(cs_headers);
+    return m_gapConnectedReplies;
+}
+
+void CHeadersManager::ResetGapRecoveryReplies()
+{
+    std::lock_guard<std::mutex> lock(cs_headers);
+    m_gapConnectedReplies = 0;
+    m_gapAwaitingReply = false;
+}
+
+void CHeadersManager::NoteConnectingReplyLocked(NodeId peer)
+{
+    if (m_gapAwaitingReply && peer == m_gapRecoveryPeer) {
+        m_gapAwaitingReply = false;
+        ++m_gapConnectedReplies;
+    }
+}
+
+void CHeadersManager::ClearPendingSyncLocked(const char* why)
+{
 
     // Bug #195 FIX: Clear request tracking state when switching peers after a stall.
     // This allows the next SyncHeadersFromPeer() call to:
     // 1. Use hashBestHeader (our validated tip) instead of stale m_last_request_hash
     // 2. Pass the dedup check (m_last_sent_locator_hash won't match the new locator)
-    // 3. Make IsHeaderSyncInProgress() return false until new headers arrive
+    // (The per-peer GETHEADERS entries are unaffected: they track what is outstanding to each peer.)
 
-    if (!m_last_request_hash.IsNull() && g_verbose.load(std::memory_order_relaxed)) {
-        std::cout << "[HeadersManager] Clearing pending sync state (was: "
-                  << m_last_request_hash.GetHex().substr(0, 16) << "...)" << std::endl;
+    // HOSTLOOP C1: prints on a default run, at most once per 60 s, and only when a request was pending.
+    const auto clearNow = std::chrono::steady_clock::now();
+    const bool somethingPending = !m_last_request_hash.IsNull() || !m_last_sent_locator_hash.IsNull();
+    if (somethingPending && (!m_clearPendingLogged ||
+        std::chrono::duration_cast<std::chrono::seconds>(clearNow - m_clearPendingLogTime).count() >= 60)) {
+        // HOSTLOOP-LOG
+        std::cout << "[HeadersManager] pending header request cleared: why=" << (why ? why : "unspecified")
+                  << " best=" << nBestHeight << " last_request="
+                  << (m_last_request_hash.IsNull() ? std::string("none") : m_last_request_hash.GetHex().substr(0, 16))
+                  << std::endl;
+        m_clearPendingLogged = true;
+        m_clearPendingLogTime = clearNow;
     }
 
     m_last_request_hash = uint256();
@@ -2114,6 +2518,7 @@ void CHeadersManager::OnPeerDisconnected(NodeId peer)
     mapHeadersSyncStates.erase(peer);  // Clean up DoS protection state
     m_peerHeaderRate.erase(peer);  // Phase 6 PR6.1 fix-up (subagent v1.5+ BLOCKER): prevent monotonic
                                    // memory leak under Bitcoin-level peer churn
+    m_getHeadersOutstanding.erase(peer);  // POLLGAP P1: by key; a push that succeeds after this leaves no entry
 }
 
 void CHeadersManager::SetPeerStartHeight(NodeId peer, int height)
@@ -2186,6 +2591,7 @@ void CHeadersManager::Clear()
     std::lock_guard<std::mutex> lock(cs_headers);
 
     mapHeaders.clear();
+    m_anc_chain.clear();
     mapHeightIndex.clear();
     mapPeerStates.clear();
     hashBestHeader = uint256();
@@ -2227,6 +2633,7 @@ void CHeadersManager::ClearAboveHeight(int keepHeight, const uint256& preferredH
     // Remove headers from mapHeaders
     for (const auto& hash : hashesToRemove) {
         mapHeaders.erase(hash);
+        m_anc_chain.clear();
     }
 
     if (g_verbose.load(std::memory_order_relaxed))
@@ -2285,7 +2692,7 @@ void CHeadersManager::ClearAboveHeight(int keepHeight, const uint256& preferredH
     InvalidateBestChainCache();
 
     // Reset request tracking to continue from the new best header
-    // Note: Do NOT update m_last_header_request_time here - this is initialization, not an active request
+    // Note: Do NOT reserve a per-peer GETHEADERS entry here - this is initialization, not an active request
     m_headers_requested_height.store(nBestHeight);
     m_last_request_hash = hashBestHeader;
 
@@ -2356,6 +2763,10 @@ bool CHeadersManager::BuildForkAncestryHashes(const uint256& tipHash, int32_t fo
             // Hash not found - broken chain
             std::cerr << "[HeadersManager] BuildForkAncestryHashes: hash not found "
                       << currentHash.GetHex().substr(0, 16) << "..." << std::endl;
+            // NETH-4 fold R3: all-or-nothing. A broken chain leaves NO partial
+            // map behind (a gap would give the fork candidate a mixed
+            // hash-mapped / unmapped range).
+            ancestryHashes.clear();
             return false;
         }
 
@@ -2386,6 +2797,70 @@ bool CHeadersManager::BuildForkAncestryHashes(const uint256& tipHash, int32_t fo
                   << " to " << ancestryHashes.rbegin()->first << std::endl;
 
     return true;
+}
+
+void CHeadersManager::InsertPendingParentLocked(const uint256& parent)
+{
+    if (m_pendingParentRequests.size() >= MAX_PENDING_PARENT_REQUESTS) {
+        auto oldest = m_pendingParentRequests.begin();
+        for (auto it = m_pendingParentRequests.begin(); it != m_pendingParentRequests.end(); ++it) {
+            if (it->second < oldest->second) oldest = it;
+        }
+        m_pendingParentRequests.erase(oldest);
+    }
+    m_pendingParentRequests[parent] = std::chrono::steady_clock::now();
+}
+
+bool CHeadersManager::ErasePendingParentLocked(const uint256& parent)
+{
+    if (m_pendingParentRequests.erase(parent) == 0) return false;
+    if (m_pendingParentRequests.empty()) {
+        ForkManager::GetInstance().SetHeaderForkPending(false);   // clears only the header bit
+    }
+    return true;
+}
+
+void CHeadersManager::RecordUnknownParentRequest(const uint256& parent)
+{
+    std::lock_guard<std::mutex> lock(cs_headers);
+    // The caller queues the GETHEADERS first and records afterwards, in a separate cs_headers
+    // section. The parent's header can arrive in between, and its arrival erase would then find
+    // nothing to erase. Recording it after that would leave an entry for a parent we already
+    // have: ProcessHeaders would skip its own request for that parent from every peer, and the
+    // header fork signal would stay raised until the entry expires. A stored parent is neither
+    // recorded nor signalled. (mapHeaders and this map are both keyed by the header hash.)
+    if (mapHeaders.find(parent) != mapHeaders.end()) {
+        return;
+    }
+    if (m_pendingParentRequests.find(parent) == m_pendingParentRequests.end()) {
+        InsertPendingParentLocked(parent);
+    }
+    ForkManager::GetInstance().SetHeaderForkPending(true);   // gauge only; the stage lock is never taken here
+}
+
+size_t CHeadersManager::ExpirePendingParentRequests()
+{
+    // NETH-4 fold R6 (F7). Lock order: cs_headers, then the leaf ForkManager publish mutex
+    // (SetHeaderForkPending), exactly as ProcessHeaders does. The stage lock is never taken here.
+    std::lock_guard<std::mutex> lock(cs_headers);
+    if (m_pendingParentRequests.empty()) return 0;
+    const auto now = std::chrono::steady_clock::now();
+    size_t expired = 0;
+    for (auto it = m_pendingParentRequests.begin(); it != m_pendingParentRequests.end();) {
+        const auto age = std::chrono::duration_cast<std::chrono::seconds>(now - it->second).count();
+        if (age >= FORK_PARENT_REQUEST_TIMEOUT_SECS) {
+            it = m_pendingParentRequests.erase(it);
+            ++expired;
+        } else {
+            ++it;
+        }
+    }
+    if (expired > 0 && m_pendingParentRequests.empty()) {
+        std::cout << "[HeadersManager] FORK: " << expired
+                  << " requested parent(s) never arrived - header-level fork signal cleared" << std::endl;
+        ForkManager::GetInstance().SetHeaderForkPending(false);   // gauge only; never unpauses a staged pause
+    }
+    return expired;
 }
 
 size_t CHeadersManager::PruneOrphanedHeaders()
@@ -2463,6 +2938,7 @@ size_t CHeadersManager::PruneOrphanedHeaders()
 
             // Remove the header itself
             mapHeaders.erase(it);
+            m_anc_chain.clear();
             pruned++;
         }
     }
@@ -2513,6 +2989,30 @@ size_t CHeadersManager::GetOrphanedHeaderCount() const
 size_t CHeadersManager::InvalidateHeader(const uint256& hash)
 {
     std::lock_guard<std::mutex> lock(cs_headers);
+    return InvalidateHeaderLocked(hash);
+}
+
+// v4.6.0 panel R2-1 (LF-1 action window): the premise and the invalidation
+// share ONE cs_headers hold, and the premise calls `commit` from inside its own
+// cs_main scope, so nothing that mutates under cs_main (ConnectTip, DisconnectTip
+// and their identity-DB callbacks) can land between the verdict and the action.
+// Order: cs_headers here, then cs_main inside the premise (chain.h "LOCK ORDER").
+bool CHeadersManager::InvalidateHeaderIf(
+    const uint256& hash, const std::function<void(const std::function<void()>& commit)>& premise)
+{
+    std::lock_guard<std::mutex> lock(cs_headers);
+    bool committed = false;
+    premise([&] {
+        if (committed) return;
+        committed = true;
+        InvalidateHeaderLocked(hash);
+    });
+    return committed;
+}
+
+size_t CHeadersManager::InvalidateHeaderLocked(const uint256& hash)
+{
+    // Caller holds cs_headers.
 
     // Already rejected?
     if (m_rejectedHashes.count(hash)) {
@@ -2571,6 +3071,7 @@ size_t CHeadersManager::InvalidateHeader(const uint256& hash)
 
                 // Remove from mapHeaders
                 mapHeaders.erase(headerIt);
+                m_anc_chain.clear();
                 removedCount++;
             }
 
@@ -2671,7 +3172,8 @@ void CHeadersManager::ClearRejectedHashes()
 // ============================================================================
 // Note: Orphan header storage was removed (KISS approach)
 // Fork handling now uses direct ancestor requests instead of storing orphans.
-// See ProcessHeaders() - when parent not found, we request ancestors immediately.
+// See QueueHeadersForValidation() - when the parent is not found, the ORPHAN return asks the sender for the
+// ancestors through the per-peer request limiter (POLLGAP P1/P2).
 // ============================================================================
 
 // ============================================================================
@@ -2802,16 +3304,26 @@ bool CHeadersManager::UpdateBestHeader(const uint256& hash)
     bool hasMoreWork = ChainWorkGreaterThan(it->second.chainWork, bestIt->second.chainWork);
 
     // Log chain work comparison only when relevant (competitive heights or verbose mode)
-    // Suppress log noise from obviously-stale headers (e.g. height 25 vs 3600)
-    bool isCompetitive = hasMoreWork || (newHeight > 0 && nBestHeight > 0 &&
+    // Suppress log noise from obviously-stale headers (e.g. height 25 vs 3600).
+    // OPS-5: the `hasMoreWork ||` disjunct made this fire on every IBD header (every
+    // header has more work than the current best during IBD, by construction --
+    // 92,388/92,388 measured) -- dropped. Dropping it does NOT by itself quiet the
+    // IBD stream: a header that extends the tip has newHeight > nBestHeight, so
+    // (nBestHeight - newHeight) < 200 is still true and the block still runs.
+    // The saving is the DEBUG demotion: the line is now routed through
+    // LogPrintNet(DEBUG, ...), so it is not emitted at the default log level, and
+    // it no longer goes to a raw std::cout, which also bypassed --quiet entirely.
+    bool isCompetitive = (newHeight > 0 && nBestHeight > 0 &&
                           (nBestHeight - newHeight) < 200);
     if (isCompetitive || g_verbose.load(std::memory_order_relaxed)) {
         std::string newWorkHex = it->second.chainWork.GetHex();
         std::string bestWorkHex = bestIt->second.chainWork.GetHex();
-        std::cout << "[UpdateBestHeader] Comparing heights: " << nBestHeight << " vs " << newHeight
-                  << " bestWork=" << bestWorkHex.substr(bestWorkHex.length() > 16 ? bestWorkHex.length() - 16 : 0)
-                  << " newWork=" << newWorkHex.substr(newWorkHex.length() > 16 ? newWorkHex.length() - 16 : 0)
-                  << " hasMoreWork=" << (hasMoreWork ? "YES" : "NO") << std::endl;
+        LogPrintNet(DEBUG,
+            "[UpdateBestHeader] Comparing heights: %d vs %d bestWork=%s newWork=%s hasMoreWork=%s\n",
+            nBestHeight, newHeight,
+            bestWorkHex.substr(bestWorkHex.length() > 16 ? bestWorkHex.length() - 16 : 0).c_str(),
+            newWorkHex.substr(newWorkHex.length() > 16 ? newWorkHex.length() - 16 : 0).c_str(),
+            hasMoreWork ? "YES" : "NO");
     }
 
     // FALLBACK: If both chainWork values are zero (IBD below checkpoint), use height comparison
@@ -2906,12 +3418,23 @@ uint256 CHeadersManager::GetBestChainHashAtHeight(int height) const
             // null as "header chain incomplete here" and stop building the batch
             // at this height — never substitute a same-height header from a
             // different branch.
-            static int chainBreakLogCount = 0;
-            if (chainBreakLogCount < 10) {
-                chainBreakLogCount++;
-                std::cerr << "[GetBestChainHashAtHeight] CHAIN BREAK at height " << currentHeight
-                          << " (target " << height << ") -- returning null. "
-                          << "Caller should pause IBD here and trigger header recovery." << std::endl;
+            // HOSTLOOP C1: record the break (read by the stall report) and print it at most once per 60 s,
+            // with the missing parent and the number of null returns since the last print.
+            m_chainBreakHeight = currentHeight;
+            m_chainBreakMissing = current;
+            ++m_chainBreakSinceLog;
+            const auto breakNow = std::chrono::steady_clock::now();
+            if (!m_chainBreakLogged ||
+                std::chrono::duration_cast<std::chrono::seconds>(breakNow - m_chainBreakLogTime).count() >= 60) {
+                // HOSTLOOP-LOG
+                std::cerr << "[HeadersManager] header chain break: height=" << currentHeight
+                          << " missing=" << current.GetHex().substr(0, 16) << " target=" << height
+                          << " returns=" << m_chainBreakSinceLog
+                          << " -- returning null; the caller pauses block requests here and asks for the missing headers"
+                          << std::endl;
+                m_chainBreakLogged = true;
+                m_chainBreakLogTime = breakNow;
+                m_chainBreakSinceLog = 0;
             }
             return uint256();
         }
@@ -2983,6 +3506,23 @@ void CHeadersManager::RemoveFromHeightIndex(const uint256& hash, int height)
         if (it->second.empty()) {
             mapHeightIndex.erase(it);
         }
+    }
+}
+
+void CHeadersManager::SetEntryHeight(HeaderWithChainWork& entry, const uint256& hash, int newHeight)
+{
+    // Caller holds cs_headers.
+    if (entry.height == newHeight) {
+        return;
+    }
+    RemoveFromHeightIndex(hash, entry.height);
+    entry.height = newHeight;
+    AddToHeightIndex(hash, newHeight);
+    // The best header's cached height and the best-chain cache walk from
+    // nBestHeight without reading entry heights; keep them in step.
+    if (hash == hashBestHeader) {
+        nBestHeight = newHeight;
+        InvalidateBestChainCache();
     }
 }
 
@@ -3130,25 +3670,163 @@ bool CHeadersManager::QuickValidateHeader(const CBlockHeader& header, const CBlo
         return false;
     }
 
-    // 2. Check bits are usable for WORK ACCOUNTING, not merely non-zero.
-    // SIBLING of the ValidateHeader check — same defect, same fix, and the pair
-    // is why the predicate lives in chain_work.h rather than being written twice.
-    if (!::dilithion::consensus::NBitsUsableForWork(header.nBits)) {
-        std::cerr << "[HeadersManager] Quick validate FAILED: nBits unusable for "
-                     "work accounting (zero mantissa saturates ComputeChainWork)"
-                  << std::endl;
-        return false;
-    }
+    // 2. nBits must be a CANONICAL compact target, judged by the same rule
+    //    consensus applies to every block (IsValidPoWTarget, consensus/pow.cpp):
+    //    non-zero mantissa, size in range, and target <= powLimit.
+    //
+    //    The previous check here was only `nBits != 0`. That admitted encodings
+    //    such as 0x01000000 — non-zero as a word, but with a ZERO mantissa — and
+    //    ComputeChainWork treats a zero mantissa as MAXIMUM work. So a header that
+    //    no block could ever satisfy was being admitted with more claimed work than
+    //    the entire honest chain, and promoted to best-work before any proof ran
+    //    (2026-09-02 audit, P2P-1 / CON-3). On DilV the async proof step never
+    //    verifies anything for VDF headers, so this door check is the only bound.
+    //
+    //    Reusing IsValidPoWTarget rather than re-deriving the rule keeps the header
+    //    layer and the block layer in agreement by construction: a header this
+    //    accepts is one CheckProofOfWork could in principle accept.
+    {
+        uint256 target;
+        if (!IsValidPoWTarget(header.nBits, target)) {
+            std::cerr << "[HeadersManager] Quick validate FAILED: nBits is not a canonical "
+                      << "compact target (0x" << HexU32(header.nBits) << ")"
+                      << std::endl;
+            return false;
+        }
 
-    // 2b. SIBLING of the ValidateHeader magnitude bound — a SECOND predicate, not a
-    // stronger form of the one above. The saturation guard passes 0x01000001 (mantissa
-    // 1) while ComputeChainWork returns ~2^248 for it. Inert on an unconfigured chain.
-    if (!::dilithion::consensus::SingleHeaderWorkIsWithinBound(header.nBits,
-                                                               nMinimumChainWork)) {
-        std::cerr << "[HeadersManager] Quick validate FAILED: single-header work "
-                     "reaches nMinimumChainWork on its own (nBits work inflation)"
-                  << std::endl;
-        return false;
+        // 2b. Bound the WORK a header may claim, not just the target's easiness.
+        //     IsValidPoWTarget bounds the target from ABOVE (no easier than powLimit);
+        //     it says nothing about a target that is absurdly HARD, and chain work is
+        //     the inverse of the target. `0x03000001` is canonical (target = 1) and
+        //     claims ~2^253 work in a single header — the same class as the zero-
+        //     mantissa case, just spelled differently (review F-3).
+        //
+        //     Both chains give a rule that no valid header can violate:
+        //       * VDF chains (DilV, and regtest which GetNextWorkRequired treats as
+        //         VDF) return genesisNBits for EVERY block, and nBits == expected is
+        //         enforced on the connect path (block_validation_queue.cpp). So a VDF
+        //         header's nBits must equal genesisNBits exactly. This makes work per
+        //         VDF header a constant and closes the class on DilV, where the async
+        //         proof step verifies nothing.
+        //       * PoW chains clamp every retarget to [MIN_DIFFICULTY_BITS,
+        //         MAX_DIFFICULTY_BITS] (pow.cpp), so no rule-conformant header above
+        //         the checkpoint carries a target harder than MIN_DIFFICULTY_BITS.
+        //         Verified 2026-09-02 against live DIL heights 84,932..92,403 (all
+        //         inside the clamp). Reject a harder target; work per PoW header is
+        //         then bounded by one honest block's worth.
+        //     This door only runs above the highest checkpoint, so pre-clamp history
+        //     never reaches it.
+        //     Review R2-2: the arm is chosen by CHAIN, not by the header's version
+        //     byte. A header can claim nVersion>=4 on any chain, and that claim must
+        //     not buy an exemption from the PoW work bound. `vdfChain` mirrors the
+        //     PRODUCER's constant-nBits branch in GetNextWorkRequired (pow.cpp:1245,
+        //     `IsDilV() || IsRegtest()` -> genesisNBits): only a chain whose producer
+        //     never retargets may hold VDF headers to nBits == genesisNBits.
+        //       * Testnet is NOT such a chain even though its vdfActivationHeight
+        //         is 0: its nBits retargets (legacy + EDA, edaActivationHeight 0;
+        //         ASERT is off, asertActivationHeight 999999999), so it takes the
+        //         PoW arm. Widening `vdfChain` to testnet would reject honest
+        //         retargeted testnet headers.
+        //       * Mainnet (DIL) is not a VDF chain at all (vdfActivationHeight
+        //         999999999), so a version-byte claim there is meaningless.
+        const bool vdfChain = Dilithion::g_chainParams &&
+            (Dilithion::g_chainParams->IsDilV() || Dilithion::g_chainParams->IsRegtest());
+        if (vdfChain && header.IsVDFBlock()) {
+            if (header.nBits != Dilithion::g_chainParams->genesisNBits) {
+                std::cerr << "[HeadersManager] Quick validate FAILED: VDF header nBits 0x"
+                          << HexU32(header.nBits) << " != fixed genesisNBits 0x"
+                          << HexU32(Dilithion::g_chainParams->genesisNBits) << std::endl;
+                return false;
+            }
+        } else {
+            // Tier G9 (v4.6.0 activation discipline, D-DIL-2026-09-24-7): this
+            // floor is a TIGHTENING against the deployed v4.5.2 / v4.5.3 doors
+            // (neither has it; v4.5.3 names it as deliberately not ported), and
+            // refusing a header decides what headers-first downloads. So it
+            // applies from the activation height, judged at THIS header's
+            // height, in all three states of the seam:
+            //   ACTIVE   -> the floor is a verdict: refuse.
+            //   INACTIVE -> not judged (v4.5.x parity). Below the activation
+            //               height the door's over-hard bound is the ungated
+            //               single-header work bound (2c, tier U5).
+            //   UNKNOWN  -> (no chain parameters, or no known height while the
+            //               activation height is above genesis) FAIL CLOSED and
+            //               RETRYABLE: a header the floor would refuse is refused
+            //               now, with nothing recorded (the door is stateless: no
+            //               rejected-hash entry, no invalidation, no peer score),
+            //               so the same header is judged again when it arrives
+            //               with a known height. A header the floor passes is not
+            //               affected.
+            // DilV and regtest never reach this arm for a VDF header, and every
+            // header they admit must carry genesisNBits (AdmitHeader, ungated).
+            const V460RuleState g9 = V460RulesStateAtSeam(Dilithion::g_chainParams, headerHeight);
+            if (V460RulesMayApply(g9)) {
+                static const uint256 hardestAllowed = CompactToBig(MIN_DIFFICULTY_BITS);
+                if (HashLessThan(target, hardestAllowed)) {   // target harder than the clamp floor
+                    if (g9 == V460RuleState::UNKNOWN) {
+                        std::cerr << "[HeadersManager] Quick validate REFUSED (not judged): nBits 0x"
+                                  << HexU32(header.nBits) << " is harder than the "
+                                  << "retarget floor and the floor's activation state is unknown at "
+                                  << "header height " << headerHeight
+                                  << " - refused for now, nothing recorded" << std::endl;
+                    } else {
+                        std::cerr << "[HeadersManager] Quick validate FAILED: nBits 0x"
+                                  << HexU32(header.nBits) << " is harder than the retarget floor "
+                                  << "(MIN_DIFFICULTY_BITS); no rule-conformant header can carry it"
+                                  << std::endl;
+                    }
+                    return false;
+                }
+            }
+        }
+
+        // 2c. DEFENCE IN DEPTH, per D-DIL-2026-09-13-1: main
+        //     fixed this same class with two predicates in chain_work.h. They are
+        //     kept ALONGSIDE the rules above rather than instead of them.
+        //
+        //     ⛔ MEASURED 2026-09-13, AND THE ANSWER IS STRONGER THAN "SECOND
+        //     OPINION": BOTH PREDICATES ARE CURRENTLY UNREACHABLE HERE.
+        //     Probe (chain_work.h + the nMinimumChainWork literals from
+        //     chainparams.cpp), with a control that FIRES so the measurement
+        //     discriminates:
+        //         DIL  @ hardest nBits 2b permits (0x1d00ffff) -> both PASS
+        //         DilV @ hardest nBits 2b permits (0x1d00ffff) -> both PASS
+        //         CONTROL 0x01000001 (mantissa-1 inflation)    -> SingleHeader...
+        //                                                        REJECTS (fires)
+        //     Rule 2 (IsValidPoWTarget) already rejects a zero mantissa, which is
+        //     the only thing NBitsUsableForWork rejects. Rule 2b already rejects
+        //     an absurdly HARD target (0x03000001 / 0x01000001) by chain-derived
+        //     rules, before SingleHeaderWorkIsWithinBound is reached. And on
+        //     testnet/regtest nMinimumChainWork is ZERO (D-DIL-2026-09-10-5), so
+        //     that predicate returns true unconditionally there.
+        //
+        //     KEPT DELIBERATELY ANYWAY: they are cheap, they
+        //     cost nothing while unreachable, and they stop being unreachable the
+        //     moment 2b is ever loosened or a chain ships without it. But they are
+        //     NOT what closes the class today, and this comment says so rather
+        //     than letting a future reader infer protection that is not load-
+        //     bearing.
+        //     ⚠️ An earlier summary stated the OPPOSITE — that
+        //     IsValidPoWTarget admits 0x01000001 and only main's bound closes it.
+        //     That was wrong: 2b names that exact case.
+        //     ⚠️ UPDATE (v4.6.0 activation discipline): 2b's PoW-chain floor is
+        //     now tier G9 and applies only from the activation height, so BELOW
+        //     it on DIL (non-zero nMinimumChainWork) SingleHeaderWorkIsWithinBound
+        //     (tier U5, ungated) is the door's bound on an over-hard nBits again,
+        //     as in v4.5.x: load-bearing below that height.
+        if (!::dilithion::consensus::NBitsUsableForWork(header.nBits)) {
+            std::cerr << "[HeadersManager] Quick validate FAILED: nBits unusable for "
+                         "work accounting (zero mantissa saturates ComputeChainWork)"
+                      << std::endl;
+            return false;
+        }
+        if (!::dilithion::consensus::SingleHeaderWorkIsWithinBound(header.nBits,
+                                                                   nMinimumChainWork)) {
+            std::cerr << "[HeadersManager] Quick validate FAILED: single-header work "
+                         "reaches nMinimumChainWork on its own (nBits work inflation)"
+                      << std::endl;
+            return false;
+        }
     }
 
     // 3. If we have a parent, check timestamp validity
@@ -3200,7 +3878,8 @@ bool CHeadersManager::FullValidateHeader(const CBlockHeader& header, int height)
     return CheckProofOfWork(hash, header.nBits);
 }
 
-bool CHeadersManager::QueueHeadersForValidation(NodeId peer, const std::vector<CBlockHeader>& headers)
+bool CHeadersManager::QueueHeadersForValidation(NodeId peer, const std::vector<CBlockHeader>& headers, bool budget_charged,
+                                                 HeadersMessageFacts* facts, bool from_headers_message)
 {
     // Phase 6 PR6.1: per-peer rate limit. Same policy as ProcessHeaders.
     // v4.1: added log message — previously silent return false here hid the
@@ -3208,7 +3887,7 @@ bool CHeadersManager::QueueHeadersForValidation(NodeId peer, const std::vector<C
     // making IBD failures untraceable. Always log the rate-limit reject.
     {
         std::lock_guard<std::mutex> lock(cs_headers);
-        if (!headers.empty() && !CheckPeerHeaderRateLimit(peer, headers.size())) {
+        if (!budget_charged && !headers.empty() && !CheckPeerHeaderRateLimit(peer, headers.size())) {
             LogPrintf(NET, WARN,
                 "[HeadersManager] Rate-limit reject (Queue): peer=%d batch=%zu "
                 "(window limit = %d/%ds)\n",
@@ -3222,7 +3901,7 @@ bool CHeadersManager::QueueHeadersForValidation(NodeId peer, const std::vector<C
 
     if (!m_validation_running.load()) {
         std::cerr << "[HeadersManager] Validation thread not running, falling back to sync" << std::endl;
-        return ProcessHeaders(peer, headers);
+        return ProcessHeaders(peer, headers, budget_charged);
     }
 
     if (g_verbose.load(std::memory_order_relaxed))
@@ -3260,11 +3939,16 @@ bool CHeadersManager::QueueHeadersForValidation(NodeId peer, const std::vector<C
     // Get initial parent info (brief lock)
     uint256 prevHash;
     int startHeight = 1;
+    bool orphan_exit = false;
+    std::optional<uint64_t> orphan_token;
     {
         std::lock_guard<std::mutex> lock(cs_headers);
         uint256 genesisHash = Genesis::GetGenesisHash();
 
         if (headers[0].hashPrevBlock == genesisHash || headers[0].hashPrevBlock.IsNull()) {
+            // POLLGAP P1: a CONNECTING HEADERS message is the peer's reply to our request. Clear that peer's entry
+            // here, before validation and before either continuation reserves again (upstream :3142 order).
+            if (from_headers_message) { ClearGetHeadersOutstandingLocked(peer); NoteConnectingReplyLocked(peer); }
             startHeight = 1;
 
             // BUG #178 FIX: REMOVED early "duplicate batch" optimization
@@ -3304,6 +3988,9 @@ bool CHeadersManager::QueueHeadersForValidation(NodeId peer, const std::vector<C
 
             auto parentIt = mapHeaders.find(headers[0].hashPrevBlock);
             if (parentIt != mapHeaders.end()) {
+                // POLLGAP P1: the connecting reply clears here (see the genesis arm), before the below-checkpoint
+                // return, the FAST PATH decision and both continuations (SyncHeadersFromPeer re-reserves later).
+                if (from_headers_message) { ClearGetHeadersOutstandingLocked(peer); NoteConnectingReplyLocked(peer); }
                 startHeight = parentIt->second.height + 1;
                 prevHash = headers[0].hashPrevBlock;
                 if (g_verbose.load(std::memory_order_relaxed))
@@ -3326,9 +4013,28 @@ bool CHeadersManager::QueueHeadersForValidation(NodeId peer, const std::vector<C
             } else {
                 std::cerr << "[HeadersManager] ORPHAN: Parent " << headers[0].hashPrevBlock.GetHex().substr(0, 16)
                           << " not found (best=" << nBestHeight << ")" << std::endl;
-                return false;
+                if (facts) facts->kind = HeadersMessageFacts::Kind::ORPHAN;   // D5 E4: a non-connecting message
+                // POLLGAP P2: the one ORPHAN exit. Only the sender's own P1 check-and-reserve happens under this
+                // critical section (as upstream HandleUnconnectingHeaders); nothing is recorded in the pending-parent
+                // set and no fork signal is raised, because the batch has passed no header check yet. The push
+                // happens after the lock is released.
+                orphan_exit = true;
+                orphan_token = ReserveGetHeadersIfIdleLocked(peer);
             }
         }
+    }
+    if (orphan_exit) {
+        const char* refused = nullptr;
+        if (!orphan_token) {
+            refused = "limiter outstanding";
+        } else if (!RequestHeadersReserved(peer, uint256(), *orphan_token)) {
+            refused = "push refused";
+        }
+        if (refused) {
+            // Not verbose-gated: every ORPHAN line is accounted for by a GETHEADERS to that peer or this line.
+            std::cerr << "[HeadersManager] ORPHAN: request to peer " << peer << " not sent (" << refused << ")" << std::endl;
+        }
+        return false;
     }
 
     auto total_start = std::chrono::steady_clock::now();
@@ -3352,6 +4058,7 @@ bool CHeadersManager::QueueHeadersForValidation(NodeId peer, const std::vector<C
 
     // Track the stored hash at endHeight for FAST PATH m_last_request_hash update
     uint256 storedHashAtEndHeight;
+    std::vector<uint256> storedHashes;   // D5 E4: the shared-history path's per-header hashes (used only if the path is taken)
 
     if (endHeight <= nBestHeight && startHeight > 0) {
         std::lock_guard<std::mutex> lock(cs_headers);
@@ -3406,6 +4113,7 @@ bool CHeadersManager::QueueHeadersForValidation(NodeId peer, const std::vector<C
 
             // Track the last (endHeight) stored hash for FAST PATH
             storedHashAtEndHeight = storedHashAtHeight;
+            if (facts) storedHashes.push_back(storedHashAtHeight);
         }
 
         if (allMatch) {
@@ -3425,7 +4133,6 @@ bool CHeadersManager::QueueHeadersForValidation(NodeId peer, const std::vector<C
         {
             std::lock_guard<std::mutex> lock(cs_headers);
             m_last_request_hash = storedHashAtEndHeight;
-            m_last_header_request_time = std::chrono::steady_clock::now();
             if (g_verbose.load(std::memory_order_relaxed))
                 std::cout << "[HeadersManager] FAST PATH: Updated m_last_request_hash to stored hash at height "
                           << endHeight << " (" << storedHashAtEndHeight.GetHex().substr(0, 16) << "...)" << std::endl;
@@ -3448,6 +4155,7 @@ bool CHeadersManager::QueueHeadersForValidation(NodeId peer, const std::vector<C
             SyncHeadersFromPeer(peer, peer_height, true);  // force=true to bypass dedup
         }
 
+        if (facts) { facts->kind = HeadersMessageFacts::Kind::CONNECTED; facts->hashes = std::move(storedHashes); }
         return true;
     }
 
@@ -3596,7 +4304,9 @@ bool CHeadersManager::QueueHeadersForValidation(NodeId peer, const std::vector<C
                     uint256 chainWork = CalculateChainWork(header, pprev);
                     HeaderWithChainWork headerData(header, height);
                     headerData.chainWork = chainWork;
-                    mapHeaders[storageHash] = headerData;
+                    if (!AdmitHeader(storageHash, headerData, "Queue below-checkpoint")) {
+                        return false;
+                    }
                     AddToHeightIndex(storageHash, height);
                     UpdateChainTips(storageHash);   // register competing tip
                     UpdateBestHeader(storageHash);  // re-evaluate active chain
@@ -3629,10 +4339,7 @@ bool CHeadersManager::QueueHeadersForValidation(NodeId peer, const std::vector<C
                         uint256 newChainWork = CalculateChainWork(headers[batchStart + i], pprev);
                         if (ChainWorkGreaterThan(newChainWork, stored.chainWork)) {
                             stored.chainWork = newChainWork;
-                            int newHeight = pprev->height + 1;
-                            if (stored.height != newHeight) {
-                                stored.height = newHeight;
-                            }
+                            SetEntryHeight(stored, storageHash, pprev->height + 1);
                         }
                     }
                     UpdateBestHeader(storageHash);
@@ -3664,10 +4371,29 @@ bool CHeadersManager::QueueHeadersForValidation(NodeId peer, const std::vector<C
                     return false;
                 }
 
+                // 2026-09-02 (review F-4): a header this node has already REJECTED —
+                // failed proof, invalidated with its descendants — must not be
+                // re-admitted here. m_rejectedHashes was consulted only on the
+                // synchronous ProcessHeaders fallback (:396), never on this wired
+                // path, so "cannot be re-admitted" was untrue for every header that
+                // actually arrives from the network. Same hash => same verdict.
+                if (m_rejectedHashes.count(storageHash)) {
+                    if (g_verbose.load(std::memory_order_relaxed))
+                        std::cout << "[HeadersManager] Refusing previously-rejected header at height "
+                                  << height << " hash=" << storageHash.GetHex().substr(0, 16)
+                                  << "... from peer " << peer << std::endl;
+                    if (g_node_context.peer_manager) {
+                        g_node_context.peer_manager->Misbehaving(peer, 20, MisbehaviorType::INVALID_BLOCK_HEADER);
+                    }
+                    return false;
+                }
+
                 // Store header
                 HeaderWithChainWork headerData(header, height);
                 headerData.chainWork = chainWork;
-                mapHeaders[storageHash] = headerData;
+                if (!AdmitHeader(storageHash, headerData, "Queue above-checkpoint")) {
+                    return false;
+                }
                 AddToHeightIndex(storageHash, height);
                 UpdateChainTips(storageHash);
                 UpdateBestHeader(storageHash);
@@ -3721,6 +4447,9 @@ bool CHeadersManager::QueueHeadersForValidation(NodeId peer, const std::vector<C
         }
     }
 
+    // D5 E4: the message connected and was stored; every header's hash, in message order
+    if (facts) { facts->kind = HeadersMessageFacts::Kind::CONNECTED; facts->hashes = allHashes; }
+
     // Wake up validation thread (only if we queued any for validation)
     m_validation_cv.notify_one();
 
@@ -3741,7 +4470,6 @@ bool CHeadersManager::QueueHeadersForValidation(NodeId peer, const std::vector<C
     if (!prevHash.IsNull()) {
         std::lock_guard<std::mutex> lock(cs_headers);
         m_last_request_hash = prevHash;
-        m_last_header_request_time = std::chrono::steady_clock::now();
         if (g_verbose.load(std::memory_order_relaxed))
             std::cout << "[HeadersManager] Updated m_last_request_hash to last stored hash: "
                       << prevHash.GetHex().substr(0, 16) << "..." << std::endl;
@@ -3792,18 +4520,21 @@ bool CHeadersManager::StartValidationThread()
 
     m_validation_running.store(true);
     m_processor_running.store(true);
+    m_spawned_threads.store(0);
 
     try {
         // Start hash worker threads
         m_hash_workers.reserve(m_hash_worker_count);
         for (size_t i = 0; i < m_hash_worker_count; ++i) {
             m_hash_workers.emplace_back(&CHeadersManager::ValidationWorkerThread, this);
+            m_spawned_threads.fetch_add(1);  // observability: counted at launch
         }
         if (g_verbose.load(std::memory_order_relaxed))
             std::cout << "[HeadersManager] " << m_hash_worker_count << " hash workers started" << std::endl;
 
         // Start header processor thread (offloads P2P thread)
         m_header_processor_thread = std::thread(&CHeadersManager::HeaderProcessorThread, this);
+        m_spawned_threads.fetch_add(1);  // observability: counted at launch
         if (g_verbose.load(std::memory_order_relaxed))
             std::cout << "[HeadersManager] Header processor thread started" << std::endl;
 
@@ -3845,21 +4576,41 @@ void CHeadersManager::StopValidationThread()
     if (!m_validation_running.load() && !m_processor_running.load()) {
         return;
     }
+    // v4.6.0 lane E: how many of these threads were still running when this
+    // stop began (read BEFORE the flags are cleared), for the marker below.
+    const int running_at_stop = m_live_threads.load();
 
     if (g_verbose.load(std::memory_order_relaxed))
         std::cout << "[HeadersManager] Stopping " << m_hash_workers.size()
                   << " hash worker threads and header processor..." << std::endl;
 
-    // Stop all threads
-    m_validation_running.store(false);
-    m_processor_running.store(false);
+    // Stop all threads. v4.6.0 lane E (lost wakeup): each flag is written
+    // under the mutex its waiters hold while they check their predicate
+    // (m_validation_mutex for the hash workers, m_raw_queue_mutex for the
+    // header processor), and the notify follows the release. Both waits are
+    // UNTIMED, so a store + notify landing between a waiter's check and its
+    // wait was lost and the join below never returned.
+    {
+        std::lock_guard<std::mutex> lock(m_validation_mutex);
+        m_validation_running.store(false);
+    }
+    {
+        std::lock_guard<std::mutex> lock(m_raw_queue_mutex);
+        m_processor_running.store(false);
+    }
     m_validation_cv.notify_all();  // Wake all validation workers
     m_raw_queue_cv.notify_all();   // Wake header processor
 
+    // VEU fold R1: N, the number of threads spawned (hash workers plus the
+    // processor), is the LAUNCH-time counter, not a stop-time read of the
+    // vector / joinable(): an earlier detach or removal lowers J but not N.
+    const int spawned = m_spawned_threads.load();
     // Join hash worker threads
+    int joined = 0;
     for (auto& thread : m_hash_workers) {
         if (thread.joinable()) {
             thread.join();
+            ++joined;
         }
     }
     m_hash_workers.clear();
@@ -3867,6 +4618,19 @@ void CHeadersManager::StopValidationThread()
     // Join header processor thread
     if (m_header_processor_thread.joinable()) {
         m_header_processor_thread.join();
+        ++joined;
+    }
+    // v4.6.0 lane E: a COMPLETION marker -- every headers-manager thread (the
+    // hash workers and the header processor, CNode* holders) has exited.
+    // Logged only when threads were spawned (spawned > 0), with the live
+    // count read at the start.
+    // The unwind-order arm (scripts/shutdown_unwind_order_test.sh) asserts
+    // it precedes the CNode free and that the live count is at least 1.
+    if (spawned > 0) {
+        try {
+            LogPrintf(ALL, INFO, "[Shutdown] joined: headers-manager threads (%d joined, %d spawned, %d running when the stop began)",
+                      joined, spawned, running_at_stop);
+        } catch (...) {}
     }
 
     // Clear remaining queues
@@ -3944,6 +4708,7 @@ size_t CHeadersManager::GetValidationQueueDepth() const
 
 void CHeadersManager::ValidationWorkerThread()
 {
+    LiveThreadScope live_scope(m_live_threads);  // v4.6.0 lane E: see StopValidationThread()
     // IBD Redesign Phase 2: This runs in N parallel threads
     // Each thread has its own RandomX VM via thread-local storage in randomx_hash_thread()
 
@@ -4015,6 +4780,32 @@ void CHeadersManager::ValidationWorkerThread()
         // Validate PoW (expensive - runs outside lock, unless checkpointed)
         bool valid = FullValidateHeader(pending.header, pending.height);
 
+        // 2026-09-02 (review F-5/F-7): act on a FAILED proof BEFORE signalling this
+        // worker idle. The decrement below is what a pause-waiter observes; if the
+        // mutation ran after it, a paused caller could proceed while this worker
+        // was still removing headers underneath it (F-7). And the score depends on
+        // WHY FullValidateHeader failed (F-5): a non-VDF header can only fail on
+        // the proof itself, which no honest peer can relay -> ban threshold. A
+        // VDF-version header below vdfActivationHeight (on DIL that height is
+        // 999999999, so ANY nVersion>=4 header) fails for a version/activation
+        // reason, not a forged proof -> remove it, score it, do not ban.
+        if (!valid) {
+            m_validation_failures++;
+            const bool proofFailure = !pending.header.IsVDFBlock();
+            std::cerr << "[HeadersManager] " << (proofFailure ? "PoW FAILED" : "VDF header below activation")
+                      << " for header at height " << pending.height
+                      << " hash=" << pending.header.GetHash().GetHex().substr(0, 16) << "..."
+                      << " from peer " << pending.peer << std::endl;
+            // Remove the header and every descendant, record the hash as rejected
+            // (consulted at admission since F-4), re-select best. mapHeaders is
+            // keyed by header.GetHash() at both store sites, so this is exact.
+            InvalidateHeader(pending.header.GetHash());
+            if (g_node_context.peer_manager && pending.peer >= 0) {
+                g_node_context.peer_manager->Misbehaving(
+                    pending.peer, proofFailure ? 100 : 20, MisbehaviorType::INVALID_BLOCK_HEADER);
+            }
+        }
+
         // Decrement active workers and notify pause waiter if needed
         if (--m_active_workers == 0 && m_processing_paused.load()) {
             std::lock_guard<std::mutex> lock(m_pause_mutex);
@@ -4030,14 +4821,8 @@ void CHeadersManager::ValidationWorkerThread()
                 std::cout << "[HeadersManager] Validated " << count << " headers (height "
                           << pending.height << ")" << std::endl;
             }
-        } else {
-            m_validation_failures++;
-            std::cerr << "[HeadersManager] PoW FAILED for header at height "
-                      << pending.height << " from peer " << pending.peer << std::endl;
-
-            // TODO: Could disconnect peer or mark header as invalid
-            // For now, just log the failure
         }
+        // (failure handling moved ABOVE the idle-signal decrement — see F-5/F-7 note)
     }
 
     if (g_verbose.load(std::memory_order_relaxed))
@@ -4081,8 +4866,132 @@ bool CHeadersManager::QueueRawHeadersForProcessing(NodeId peer, std::vector<CBlo
     return true;
 }
 
+bool CHeadersManager::IsAncestorAt(const uint256& best_known, int h, const uint256& hash)
+{
+    std::lock_guard<std::mutex> lock(cs_headers);
+    // E1 domain: the requested hash is in the tree at exactly h, best_known at or above h.
+    auto hit = mapHeaders.find(hash);
+    if (hit == mapHeaders.end() || hit->second.height != h) return false;
+    auto tit = mapHeaders.find(best_known);
+    if (tit == mapHeaders.end() || tit->second.height < h) return false;
+    if (best_known == hash) return true;
+
+    const auto in_cache = [&](const uint256& x, int xh) {
+        const long i = static_cast<long>(m_anc_top_h) - xh;
+        return i >= 0 && static_cast<size_t>(i) < m_anc_chain.size() && m_anc_chain[static_cast<size_t>(i)] == x;
+    };
+    // Walk down from best_known until height h, or until a node the cached path already holds.
+    std::vector<uint256> walked;
+    uint256 cur = best_known;
+    int ch = tit->second.height;
+    bool hit_cache = false;
+    while (ch > h) {
+        if (in_cache(cur, ch)) { hit_cache = true; break; }
+        auto it = mapHeaders.find(cur);
+        if (it == mapHeaders.end() || it->second.height != ch) return false;
+        walked.push_back(cur);
+        cur = it->second.hashPrevBlock;
+        --ch;
+    }
+    if (hit_cache) {
+        // cur is on the cached path at height ch > h: extend the path downward to h if it stops short.
+        while (m_anc_top_h - static_cast<int>(m_anc_chain.size()) + 1 > h) {
+            const int bottom_h = m_anc_top_h - static_cast<int>(m_anc_chain.size()) + 1;
+            auto it = mapHeaders.find(m_anc_chain.back());
+            if (it == mapHeaders.end() || it->second.height != bottom_h) { m_anc_chain.clear(); return false; }
+            if (m_anc_chain.size() >= kAncestryCacheMax) return false;   // too long to keep: answer "not announced"
+            m_anc_chain.push_back(it->second.hashPrevBlock);
+        }
+        return m_anc_chain[static_cast<size_t>(m_anc_top_h - h)] == hash;
+    }
+    // ch == h: cur must be the tree node at h.
+    auto it = mapHeaders.find(cur);
+    if (it == mapHeaders.end() || it->second.height != h) return false;
+    if (walked.size() >= kAncestryCacheMinWalk && walked.size() < kAncestryCacheMax) {
+        walked.push_back(cur);
+        m_anc_top_h = tit->second.height;
+        m_anc_chain = std::move(walked);
+    }
+    return cur == hash;
+}
+
+void CHeadersManager::CommitHeadersEvidence(CBlockTracker* tracker, NodeId peer, const std::vector<CBlockHeader>& headers,
+                                            const HeadersMessageFacts& facts,
+                                            const std::function<void(bool)>& between_sections)
+{
+    if (!tracker || headers.empty() || facts.kind == HeadersMessageFacts::Kind::NONE) return;
+    std::lock_guard<std::mutex> commit_lock(m_evidence_commit_mutex);   // held across the walk, the cs_headers section and the commit
+    bool repeat = false;
+    if (facts.kind == HeadersMessageFacts::Kind::ORPHAN) {
+        // A9b: a non-connecting message writes ONE `unknown` ring entry (its last header) and nothing else.
+        const uint256 last = headers.back().GetHash();
+        tracker->CommitHeaders(peer, CPeerDownloadClock::Watch{}, last, /*connects=*/false, /*more_work=*/false,
+                               {{last, false}}, {}, {}, repeat);
+        return;
+    }
+    if (facts.hashes.empty()) return;
+    const uint256 last = facts.hashes.back();
+    CPeerDownloadClock::Watch w = tracker->BeginWalk(peer);   // first clock section (P6); the clock is released here
+    bool first = true;
+    for (;;) {
+        bool more_work = false;
+        int last_height = -1;
+        std::vector<std::pair<uint256, bool>> ancestry;
+        {
+            // The tree facts, under cs_headers and with the clock released; cs_headers is released before the commit.
+            std::lock_guard<std::mutex> lock(cs_headers);
+            uint256 bk;
+            bool have_bk = false;
+            if (first) {
+                auto lit = mapHeaders.find(last);
+                if (lit != mapHeaders.end()) {
+                    last_height = lit->second.height;
+                    auto bit = w.has_best_known ? mapHeaders.find(w.best_known) : mapHeaders.end();
+                    more_work = bit == mapHeaders.end() || ChainWorkGreaterThan(lit->second.chainWork, bit->second.chainWork);
+                }
+            }
+            if (more_work) { bk = last; have_bk = true; }
+            else if (w.has_best_known) { bk = w.best_known; have_bk = true; }
+            if (have_bk && !w.u_slots.empty()) {
+                // ancestor_at(best_known, h) for each unannounced slot: ONE walk down from best_known
+                int min_h = w.u_slots.front().height;
+                for (const auto& u : w.u_slots) min_h = std::min(min_h, u.height);
+                std::map<int, uint256> at;
+                uint256 cur = bk;
+                for (;;) {
+                    auto it = mapHeaders.find(cur);
+                    if (it == mapHeaders.end() || it->second.height < min_h) break;
+                    at[it->second.height] = cur;
+                    if (it->second.height == 0 || it->second.hashPrevBlock.IsNull()) break;
+                    cur = it->second.hashPrevBlock;
+                }
+                for (const auto& u : w.u_slots) {
+                    auto a = at.find(u.height);
+                    ancestry.emplace_back(u.hash, a != at.end() && a->second == u.hash);
+                }
+            }
+        }   // cs_headers released
+        if (between_sections) between_sections(first);   // the P6 seam between the two clock sections (tests only)
+        std::vector<std::pair<uint256, bool>> recorded;
+        std::vector<uint256> refresh;
+        if (first) {
+            if (more_work) recorded.emplace_back(last, true);                   // A4: the last header only
+            else for (const uint256& h : facts.hashes) recorded.emplace_back(h, true);   // P1-3: every header
+            refresh = facts.hashes;                                             // step 4: ring flags -> known
+        }
+        const bool advanced = tracker->CommitHeaders(peer, w, last, /*connects=*/first, /*more_work=*/more_work,
+                                                     recorded, refresh, ancestry, repeat);
+        if (advanced && g_node_context.peer_manager && last_height >= 0)
+            g_node_context.peer_manager->UpdatePeerBestKnownTip(peer, last_height, last);   // the peer's own last header
+        if (!repeat) break;
+        w = tracker->BeginWalk(peer);   // P1-4: slots admitted during the walk; their ancestry against the new best_known
+        first = false;
+    }
+}
+
 void CHeadersManager::HeaderProcessorThread()
 {
+    LiveThreadScope live_scope(m_live_threads);  // v4.6.0 lane E: see StopValidationThread()
     if (g_verbose.load(std::memory_order_relaxed))
         std::cout << "[HeadersManager] Header processor thread started" << std::endl;
 
@@ -4172,7 +5081,12 @@ void CHeadersManager::HeaderProcessorThread()
             std::cout << "[HeadersManager] Processing " << pending.headers.size()
                       << " headers from peer " << pending.peer_id << std::endl;
 
-        bool success = QueueHeadersForValidation(pending.peer_id, pending.headers);
+        HeadersMessageFacts facts;
+        bool success = QueueHeadersForValidation(pending.peer_id, pending.headers, /*budget_charged=*/false, &facts,
+                                                /*from_headers_message=*/true);
+
+        // D5 E4: the headers-evidence commit, once per message, with cs_headers released (it is not held here).
+        CommitHeadersEvidence(g_node_context.block_tracker.get(), pending.peer_id, pending.headers, facts);
 
         // Decrement active workers and notify pause waiter if needed
         if (--m_active_workers == 0 && m_processing_paused.load()) {
@@ -4182,15 +5096,10 @@ void CHeadersManager::HeaderProcessorThread()
 
         if (success) {
             // Update peer's best known tip (height + hash) for fork divergence detection
-            int bestHeight = GetBestHeight();
-            uint256 bestHash = GetBestHash();
+            // D5 W1 retired: this site used to credit the PEER with OUR best tip on a successful queue step. The peer's
+            // best_known is now the last header the PEER named, advanced only by CommitHeadersEvidence (strictly more work).
             if (g_verbose.load(std::memory_order_relaxed))
-                std::cout << "[HeadersManager] Headers processed. Best height: " << bestHeight << std::endl;
-
-            // Update peer tip tracking for FetchBlocks and fork detection
-            if (g_node_context.peer_manager) {
-                g_node_context.peer_manager->UpdatePeerBestKnownTip(pending.peer_id, bestHeight, bestHash);
-            }
+                std::cout << "[HeadersManager] Headers processed. Best height: " << GetBestHeight() << std::endl;
         } else {
             std::cerr << "[HeadersManager] Failed to process headers from peer "
                       << pending.peer_id << std::endl;

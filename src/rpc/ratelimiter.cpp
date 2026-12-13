@@ -9,6 +9,9 @@
 const std::chrono::seconds CRateLimiter::WINDOW_DURATION(60);  // 1 minute
 const std::chrono::seconds CRateLimiter::AUTH_LOCKOUT_BASE(60);  // 1 minute base
 const std::chrono::seconds CRateLimiter::AUTH_LOCKOUT_MAX(900);  // 15 minutes max
+// C-13: quiet period after which prior auth failures are forgiven. Deliberately
+// > AUTH_LOCKOUT_MAX so decay can never cut an ACTIVE lockout short.
+const std::chrono::seconds CRateLimiter::AUTH_FAILURE_DECAY_WINDOW(3600);  // 1 hour
 
 // FIX-013 (RPC-002): Default rate limit for unconfigured methods
 // 1000/min = 16.67 tokens/sec, capacity 10 for burst
@@ -55,6 +58,28 @@ const std::map<std::string, CRateLimiter::MethodRateLimit> CRateLimiter::METHOD_
     {"getaddresses",           {200.0, 3.33, 1.0}},  // 200/min
     {"listhdaddresses",        {200.0, 3.33, 1.0}},  // 200/min
 
+    // === C-17 (2026-08-20): EXPENSIVE PUBLIC READ — gettopholders (60/min) ===
+    // C-16 mapped gettopholders to READ_BLOCKCHAIN so the block explorer's
+    // holders/rich-list pages work again under the demoted published
+    // credential. But RPC_GetTopHolders does an UNCACHED full UTXO-set scan
+    // with a std::map aggregation on EVERY call, so it is expensive and gets
+    // a dedicated per-method limit (60/min) instead of DEFAULT_METHOD_LIMIT
+    // (1000/min).
+    //
+    // 60/min is chosen against the REAL consumer, not as a round number:
+    // explorer/api/holders.php caches its result for 30s (so ~2/min), while
+    // explorer/api/search.php:79 calls it UNCACHED on every address-prefix
+    // search. Rate limits are per-IP and the node only ever sees the
+    // explorer's single IP, so 60/min leaves ~58 uncached searches/min of
+    // headroom above realistic use while keeping the scan cost bounded.
+    // Deliberately NOT tighter: throttling the explorer would repeat the
+    // exact fix-breaks-a-consumer mistake C-16 exists to correct.
+    //
+    // getholdercount (tip-hash cached) and getmikdistribution (in-memory heat
+    // tracker) were widened by C-16 too but are cheap, so they intentionally
+    // stay on the default limit — see docs/RPC-CONSUMER-INVENTORY.md.
+    {"gettopholders",          {10.0,  1.0,  1.0}},  // 60/min - uncached full UTXO scan
+
     // === MEDIUM: testmempoolaccept (100/min) ===
     // T1.B-2 (BC v28.0 port). Validation is non-trivial (CTransactionValidator
     // + mempool checks) and the request can include up to 25 raw txs per call,
@@ -65,14 +90,25 @@ const std::map<std::string, CRateLimiter::MethodRateLimit> CRateLimiter::METHOD_
 
     // === MEDIUM: Blockchain Queries (500/min) ===
     {"getblock",               {500.0, 8.33, 1.0}},  // 500/min - I/O intensive
-    {"getrawtransaction",      {500.0, 8.33, 1.0}},  // 500/min
+    // RPCH PR-1 (L353): getrawtransaction is mempool/txindex/one-block only now
+    // (no chain walk), but it is still a disk read per call for a confirmed txid.
+    // Same class as gettopholders: burst 10, 1.0/s = 60/min. Only loopback
+    // (127.0.0.1, ::1) is exempt from per-method limits. Seed-mesh IPs are
+    // NOT exempt here (F-03: the exemption covers the per-IP bucket only), so
+    // cross-host callers, seeds included, are limited on this method; an
+    // explorer on the node's own host is not.
+    {"getrawtransaction",      {10.0,  1.0,  1.0}},  // 60/min
     {"decoderawtransaction",   {500.0, 8.33, 1.0}},  // 500/min
 
     // === REST API Endpoints (Light Wallet API) ===
     // These are public endpoints for light wallet clients
-    {"api_balance",            {500.0, 8.33, 1.0}},   // 500/min - address balance lookup
-    {"api_utxos",              {200.0, 3.33, 1.0}},   // 200/min - UTXO iteration (CPU intensive)
-    {"api_tx",                 {500.0, 8.33, 1.0}},   // 500/min - transaction lookup
+    // RPCH PR-1 (RPC-2/RPC-3): balance and utxos are O(UTXO set) scans that hold
+    // cs_utxo for the whole iteration (see CRestAPI single-flight gate + cache);
+    // burst 10, 0.5/s = 30/min per IP. api_tx is O(1) now (mempool/txindex only):
+    // burst 10, 1.0/s = 60/min.
+    {"api_balance",            {10.0,  0.5,  1.0}},   // 30/min - UTXO-set scan (cached 15s)
+    {"api_utxos",              {10.0,  0.5,  1.0}},   // 30/min - UTXO-set scan (cached 15s)
+    {"api_tx",                 {10.0,  1.0,  1.0}},   // 60/min - transaction lookup
     {"api_broadcast",          {10.0,  0.167, 1.0}},  // 10/min - CRITICAL (same as sendrawtransaction)
     {"api_info",               {1000.0, 16.67, 1.0}}, // 1000/min - lightweight read
     {"api_fee",                {1000.0, 16.67, 1.0}}, // 1000/min - lightweight read
@@ -201,11 +237,11 @@ bool CRateLimiter::AllowMethodRequest(const std::string& ipAddress, const std::s
     // Initialize if first request for this method from this IP
     if (methodTokens.find(method) == methodTokens.end()) {
         methodTokens[method] = limit.capacity;
-        methodRefillTimes[method] = std::chrono::steady_clock::now();
+        methodRefillTimes[method] = Now();
     }
 
     // Calculate elapsed time and refill tokens
-    auto now = std::chrono::steady_clock::now();
+    auto now = Now();
     double elapsed = std::chrono::duration<double>(now - methodRefillTimes[method]).count();
 
     methodTokens[method] += elapsed * limit.refillRate;
@@ -227,13 +263,47 @@ bool CRateLimiter::AllowMethodRequest(const std::string& ipAddress, const std::s
     return true;
 }
 
+// C-13 FIX (2026-08-16): a loopback client must never be able to lock out the
+// node's OWN local clients. The explorer, the monitor and the forensic
+// scanners all share 127.0.0.1, so a lockout keyed on that address would
+// affect every local client at once, and correct credentials cannot clear it
+// because the gate is checked BEFORE authentication. Loopback is therefore
+// exempt from auth lockout; failures decay.
+//
+// Why exempting loopback does not weaken security: a process that can open a
+// loopback socket to this node is already ON the machine and can simply READ
+// the credential out of dilithion.conf / the cookie file, so a lockout adds
+// nothing for loopback. Non-loopback IPs keep the full lockout, DNS-rebinding is handled
+// separately by the Host allowlist. Note that 127.0.0.1 and ::1 are ALSO exempt
+// from the token buckets (AllowRequest / AllowMethodRequest above), so for those
+// two addresses this IS an un-throttled path; the argument above is why that is
+// acceptable. (An earlier version of this comment said loopback stayed
+// rate-limited; the code above says otherwise.)
+bool CRateLimiter::IsLoopbackAddress(const std::string& ipAddress) {
+    return ipAddress == "127.0.0.1" || ipAddress == "::1" ||
+           ipAddress == "0:0:0:0:0:0:0:1" || ipAddress == "localhost" ||
+           ipAddress.rfind("127.", 0) == 0;  // the whole 127.0.0.0/8 loopback range
+}
+
 void CRateLimiter::RecordAuthFailure(const std::string& ipAddress) {
     std::lock_guard<std::mutex> lock(m_mutex);
 
     RequestRecord& record = GetRecord(ipAddress);
 
+    // C-13 FIX: DECAY. Without this, failedAttempts only ever grows, so an IP
+    // that failed 5 times months ago is one stale request away from a 15-minute
+    // lockout forever. A quiet period means the earlier failures are no longer
+    // evidence of an attack in progress.
+    const auto now = std::chrono::steady_clock::now();
+    if (record.failedAttempts > 0 &&
+        std::chrono::duration_cast<std::chrono::seconds>(now - record.lastFailedTime) >=
+            AUTH_FAILURE_DECAY_WINDOW) {
+        record.failedAttempts = 0;
+        record.lockoutCount = 0;  // the backoff escalation decays with it
+    }
+
     record.failedAttempts++;
-    record.lastFailedTime = std::chrono::steady_clock::now();
+    record.lastFailedTime = now;
 
     // RPC-006 FIX: Increment lockout count when reaching threshold
     // This tracks how many times this IP has been locked out for exponential backoff
@@ -254,6 +324,13 @@ void CRateLimiter::RecordAuthSuccess(const std::string& ipAddress) {
 }
 
 bool CRateLimiter::IsLockedOut(const std::string& ipAddress) const {
+    // C-13 FIX: loopback is NEVER locked out (rationale at IsLoopbackAddress).
+    // Checked BEFORE taking the lock and before any record lookup so a local
+    // client cannot be starved by a peer sharing its address.
+    if (IsLoopbackAddress(ipAddress)) {
+        return false;
+    }
+
     std::lock_guard<std::mutex> lock(m_mutex);
 
     auto it = m_records.find(ipAddress);
@@ -265,6 +342,16 @@ bool CRateLimiter::IsLockedOut(const std::string& ipAddress) const {
 
     // Check if exceeded max failed attempts
     if (record.failedAttempts < MAX_FAILED_AUTH_ATTEMPTS) {
+        return false;
+    }
+
+    // C-13 FIX: DECAY on the read path too — a lockout whose failures are older
+    // than the decay window is stale and must not still be gating. (The write
+    // path decays on the next failure; without this, an IP that stopped failing
+    // stays locked for the full exponential backoff even after going quiet.)
+    if (std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::steady_clock::now() - record.lastFailedTime) >=
+        AUTH_FAILURE_DECAY_WINDOW) {
         return false;
     }
 
@@ -317,6 +404,17 @@ size_t CRateLimiter::GetRequestCount(const std::string& ipAddress) const {
     }
 
     return record.count;
+}
+
+size_t CRateLimiter::GetMethodTokenCount(const std::string& ipAddress) const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+
+    auto it = m_records.find(ipAddress);
+    if (it == m_records.end()) {
+        return 0;
+    }
+
+    return it->second.methodTokens.size();
 }
 
 void CRateLimiter::CleanupOldRecords() {

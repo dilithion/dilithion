@@ -8,6 +8,8 @@
 #include <core/chainparams.h>
 #include <util/logging.h>
 #include <util/time.h>        // GetTime() for grace period timestamp
+#include <node/utxo_set.h>     // IsUndoRangeTxid (the finalised coinbase id stays out of the reserved range)
+#include <dfmp/mik.h>         // kMIKVerifyBackwardWindowSeconds (re-sign when the stamp leaves it)
 
 #include <cstring>
 #include <iostream>
@@ -16,6 +18,7 @@
 // callbacks, so it checkpoints. g_chainstate is defined in src/core/globals.cpp
 // and declared per-TU (the idiom used by headers_manager.cpp / tx_index.cpp).
 #include <consensus/chain.h>
+#include <consensus/vdf_window_rules.h>  // DilV production policy (miner = validator)
 extern CChainState g_chainstate;
 
 CVDFMiner::CVDFMiner() = default;
@@ -132,7 +135,7 @@ void CVDFMiner::MiningLoop()
         //
         // ⚠️ THIS COMMENT USED TO SAY "Pin bound: one VDF round", AND THAT WAS
         // FALSE (round-8 F46). The bound is one VDF round PLUS EVERY WAIT IN THAT
-        // ROUND, and this loop contains EIGHT of them — two at 120 SECONDS. A DilV
+        // ROUND, and this loop then contained EIGHT of them — two at 120 SECONDS. A DilV
         // miner in cooldown after winning a block is a normal operating state, and
         // it sat here ONLINE for up to two minutes at a time, freezing
         // DrainGraveyard's minimum at this thread's last checkpoint for the whole
@@ -141,7 +144,7 @@ void CVDFMiner::MiningLoop()
         //
         // ⚠️ AND THE FALSE BOUND IS WHY NOBODY LOOKED: the comment answered the
         // question. That is the third time in this PR that a wrong bound in a
-        // comment concealed the thing it described — see lessons_learned.md, "THE
+        // comment concealed the thing it described — see the project's lessons-learned log, "THE
         // POPULATION ERROR" and "A LEAK WHOSE BOUND IS STATED WRONGLY".
         //
         // MEASURED BOUND, now that every wait below is bracketed by an
@@ -149,7 +152,7 @@ void CVDFMiner::MiningLoop()
         // included, because a waiting miner has left the quiescent-state
         // calculation entirely. Each scope is braced to its own wait — not to the
         // enclosing block — so the thread is back online before anything resolves.
-        // Every one of the eight predicates reads only `m_epochChanged` and
+        // Every wait predicate in this loop reads only `m_epochChanged` and
         // `m_running`; none resolves a CBlockIndex*, so the plain offline scope is
         // correct here and no EpochOnlineWindow is needed.
         g_chainstate.EpochCheckpoint("vdf-miner");
@@ -241,7 +244,43 @@ void CVDFMiner::MiningLoop()
         // Use candidate block's nTime for time-based cooldown expiry (consensus-consistent)
         int64_t candidateTimestamp = static_cast<int64_t>(templateOpt->block.nTime);
 
-        if (m_cooldownTracker && m_cooldownTracker->IsInCooldown(cooldownId, height, candidateTimestamp)) {
+        // DilV / regtest: the chain-derived rules decide, through the SAME
+        // function the validator runs (CChainState::EvaluateVDFProductionPolicy
+        // -> EvaluateVDFWindowRules), in PRODUCTION mode — today's direct view,
+        // so every not-yet-upgraded node accepts what this miner produces —
+        // and in CONSENSUS mode. Judged on the template's OWN parent
+        // (hashPrevBlock) with the template's coinbase MIK. This early check
+        // uses the current time: the rules only loosen as time passes, so a
+        // pass now is a pass at the final nTime; the authoritative check runs
+        // again at the final nTime just before submission (step 7e).
+        const bool windowRules = VDFWindowRulesEnabled(Dilithion::g_chainParams);
+        if (windowRules) {
+            CBlock probe = templateOpt->block;
+            const int64_t nowTs = GetTime();
+            if (nowTs > static_cast<int64_t>(probe.nTime)) {
+                probe.nTime = static_cast<uint32_t>(nowTs);
+                probe.InvalidateCache();
+            }
+            std::string policyWhy;
+            const VDFWindowVerdict pv = g_chainstate.EvaluateVDFProductionPolicy(probe, policyWhy);
+            if (pv != VDFWindowVerdict::PASS) {
+                if (g_verbose.load(std::memory_order_relaxed))
+                    std::cout << "[VDF Miner] Not producing at height " << height << " yet ("
+                              << VDFWindowVerdictName(pv) << ": " << policyWhy << ")" << std::endl;
+                // Re-check soon: cooldown decays and the escape opens with time.
+                std::unique_lock<std::mutex> lock(m_epochMutex);
+                {
+                    // OFFLINE ACROSS THE WAIT (round-8 F46) -- see the loop-top note.
+                    EpochOfflineScope offline(&g_chainstate);
+                    m_epochCV.wait_for(lock, std::chrono::seconds(10),
+                                       [this] { return m_epochChanged || !m_running; });
+                }
+                m_epochChanged = false;
+                continue;
+            }
+        }
+
+        if (!windowRules && m_cooldownTracker && m_cooldownTracker->IsInCooldown(cooldownId, height, candidateTimestamp)) {
             // Chain stall detection: if no block has been produced for a long
             // time, bypass cooldown so the chain can recover.  Without this,
             // a stall is permanent — height never advances so cooldowns never
@@ -369,6 +408,20 @@ void CVDFMiner::MiningLoop()
             std::cerr << "[VDF Miner] ERROR: Failed to finalize VDF block" << std::endl;
             continue;
         }
+        // The proof changed the coinbase scriptSig, so the id that is mined is not the id the
+        // template builder tested: test it here, and take a fresh template while it is in the range.
+        {
+            std::optional<CBlock> kept = VDFMinerKeepCoinbaseOutOfRange(
+                block, m_templateProvider, prevHash, height, minerAddr,
+                [&](CBlock& b) { return FinalizeVDFBlock(b, result, minerAddr, height); },
+                VDFMinerCoinbaseIdInRange);
+            if (!kept) {
+                std::cerr << "[VDF Miner] Block " << height
+                          << ": coinbase id is in the reserved range -- dropping this round" << std::endl;
+                continue;
+            }
+            block = *kept;
+        }
 
         // ---------------------------------------------------------------
         // 7. Final epoch check (block may have arrived during finalization)
@@ -430,7 +483,7 @@ void CVDFMiner::MiningLoop()
         // Exception: if we bypassed cooldown due to a chain stall, honour
         // that decision — otherwise we create a deadlock where the stall
         // bypass computes the VDF but the re-check always blocks submission.
-        if (!stallBypassed && m_cooldownTracker && m_cooldownTracker->IsInCooldown(cooldownId, height, candidateTimestamp)) {
+        if (!windowRules && !stallBypassed && m_cooldownTracker && m_cooldownTracker->IsInCooldown(cooldownId, height, candidateTimestamp)) {
             int cd = m_cooldownTracker->GetCooldownBlocks();
             int lastWin = m_cooldownTracker->GetLastWinHeight(cooldownId);
             if (g_verbose.load(std::memory_order_relaxed))
@@ -460,7 +513,43 @@ void CVDFMiner::MiningLoop()
             auto now = std::chrono::steady_clock::now();
             auto sinceHeight = std::chrono::duration_cast<std::chrono::seconds>(
                 now - m_lastHeightChangeTime).count();
-            int graceRemaining = minGap - static_cast<int>(sinceHeight);
+            // Time the block from the PARENT's timestamp, not only from local
+            // receipt (activation proposal section 3.6): a miner whose clock
+            // lags, or whose parent arrived late, otherwise stamps a block every
+            // synced peer rejects. VDFMinerGraceSeconds / VDFMinerStampTime.
+            uint32_t prevTime = 0;
+            bool havePrevTime = false;
+            {
+                // The index entry is only guaranteed alive while cs_main is
+                // held (chain.h, GetBlockIndex): read nTime inside the guard
+                // and copy it out.
+                CChainState::MainLockGuard lock(g_chainstate);
+                if (const CBlockIndex* pprevIdx = g_chainstate.GetBlockIndex(block.hashPrevBlock)) {
+                    prevTime = pprevIdx->nTime;
+                    havePrevTime = true;
+                }
+            }
+            // Fold round 3 (P6): no parent in the index = no gap to time the
+            // block from. The validator judges nTime >= prev.nTime + minGap, so
+            // a stamp guessed from the local clock can be a block every synced
+            // peer rejects. Drop the round (VDFMinerStampTime refuses too).
+            if (!havePrevTime) {
+                std::cerr << "[VDF Miner] Block " << height << ": parent "
+                          << block.hashPrevBlock.GetHex().substr(0, 16)
+                          << "... is not in the block index -- not mining without its timestamp"
+                          << std::endl;
+                std::unique_lock<std::mutex> lk(m_epochMutex);
+                {
+                    // OFFLINE ACROSS THE WAIT (round-8 F46) -- see the loop-top note.
+                    EpochOfflineScope offline(&g_chainstate);
+                    m_epochCV.wait_for(lk, std::chrono::seconds(10),
+                                       [this] { return m_epochChanged || !m_running; });
+                }
+                m_epochChanged = false;
+                continue;
+            }
+            int graceRemaining = VDFMinerGraceSeconds(static_cast<int64_t>(sinceHeight), GetTime(),
+                                                      havePrevTime, prevTime, minGap);
 
             std::cout << std::endl;
             std::cout << "======================================" << std::endl;
@@ -489,8 +578,86 @@ void CVDFMiner::MiningLoop()
                 }
             }
 
-            // Update block timestamp to now (must be >= prevBlock.nTime + minGap)
-            block.nTime = static_cast<uint32_t>(GetTime());
+            // Stamp max(now, prevBlock.nTime + minGap): never below the gap the
+            // consensus rule demands, even on a lagging clock. No stamp (no
+            // parent time, or out of the uint32 range): drop the round, and
+            // wait for a new tip as the no-parent drop does (fold round 4): the
+            // same parent and clock give no stamp next round either, so an
+            // immediate `continue` re-ran a VDF only to drop it again.
+            const std::optional<uint32_t> stampTime = VDFMinerStampTime(GetTime(), havePrevTime, prevTime, minGap);
+            if (!stampTime) {
+                std::cerr << "[VDF Miner] Block " << height << ": no valid timestamp (parent time "
+                          << prevTime << ", gap " << minGap << ") -- dropping this round" << std::endl;
+                std::unique_lock<std::mutex> lk(m_epochMutex);
+                {
+                    // OFFLINE ACROSS THE WAIT (round-8 F46) -- see the loop-top note.
+                    EpochOfflineScope offline(&g_chainstate);
+                    m_epochCV.wait_for(lk, std::chrono::seconds(10),
+                                       [this] { return m_epochChanged || !m_running; });
+                }
+                m_epochChanged = false;
+                continue;
+            }
+            uint32_t stamp = *stampTime;
+
+            // The coinbase's MIK signature was made over the TEMPLATE's nTime
+            // and verifies only when 0 <= stamp - templateTime <=
+            // kMIKVerifyBackwardWindowSeconds (DFMP::VerifyMIKSignature). The
+            // wait above (a parent stamped ahead of our clock) can push the
+            // stamp past that window. Re-sign instead of producing a block
+            // fork staging refuses: take a fresh template (signed now) for the
+            // SAME parent, height and payout address, and finalise it with the
+            // SAME VDF result (the challenge binds only prevHash, height and
+            // miner address). Anything else changed: drop this round.
+            const uint32_t firstStamp = stamp;
+            std::optional<CBlock> stamped = VDFMinerBlockForStamp(
+                block, stamp, DFMP::kMIKVerifyBackwardWindowSeconds, m_templateProvider,
+                prevHash, height, minerAddr,
+                [&](CBlock& b) {
+                    if (!FinalizeVDFBlock(b, result, minerAddr, height)) return false;
+                    std::optional<CBlock> kept = VDFMinerKeepCoinbaseOutOfRange(
+                        b, m_templateProvider, prevHash, height, minerAddr,
+                        [&](CBlock& r) { return FinalizeVDFBlock(r, result, minerAddr, height); },
+                        VDFMinerCoinbaseIdInRange);
+                    if (!kept) return false;
+                    b = *kept;
+                    return true;
+                });
+            if (!stamped) {
+                std::cerr << "[VDF Miner] Block " << height << ": stamp " << firstStamp
+                          << " is outside the MIK signature window of template time "
+                          << block.nTime << " and no same-work template could re-sign it"
+                          << " -- dropping this round" << std::endl;
+                continue;
+            }
+            block = *stamped;
+            block.nTime = stamp;
+            // CON-19: nTime is part of the hashed header and this block was
+            // finalised (and may have been hashed) above - drop the memo.
+            block.InvalidateCache();
+        }
+
+        // ---------------------------------------------------------------
+        // 7e. DilV / regtest: the authoritative production check, on the
+        //     FINAL block — its own parent, its final nTime, its coinbase MIK.
+        // ---------------------------------------------------------------
+        if (windowRules) {
+            std::string policyWhy;
+            const VDFWindowVerdict fv = g_chainstate.EvaluateVDFProductionPolicy(block, policyWhy);
+            if (fv != VDFWindowVerdict::PASS) {
+                if (g_verbose.load(std::memory_order_relaxed))
+                    std::cout << "[VDF Miner] Block " << height << " withheld at its final nTime ("
+                              << VDFWindowVerdictName(fv) << ": " << policyWhy << ")" << std::endl;
+                std::unique_lock<std::mutex> lk(m_epochMutex);
+                {
+                    // OFFLINE ACROSS THE WAIT (round-8 F46) -- see the loop-top note.
+                    EpochOfflineScope offline(&g_chainstate);
+                    m_epochCV.wait_for(lk, std::chrono::seconds(10),
+                                       [this] { return m_epochChanged || !m_running; });
+                }
+                m_epochChanged = false;
+                continue;
+            }
         }
 
         // ---------------------------------------------------------------
@@ -525,6 +692,101 @@ void CVDFMiner::MiningLoop()
 
     std::cout << "[VDF Miner] Stopped" << std::endl;
     m_currentHeight = 0;
+}
+
+// ---------------------------------------------------------------------------
+// VDFMinerBlockForStamp (see vdf_miner.h)
+// ---------------------------------------------------------------------------
+std::optional<CBlock> VDFMinerBlockForStamp(
+    const CBlock& finalized, uint32_t& stamp, uint32_t window,
+    const std::function<std::optional<CBlockTemplate>()>& provider,
+    const uint256& prevHash, uint32_t height, const std::array<uint8_t, 20>& minerAddr,
+    const std::function<bool(CBlock&)>& finalize)
+{
+    if (VDFMinerSignatureCovers(finalized.nTime, stamp, window)) {
+        return finalized;
+    }
+    if (!provider) {
+        return std::nullopt;
+    }
+    std::optional<CBlockTemplate> fresh = provider();
+    if (!fresh || fresh->block.hashPrevBlock != prevHash || fresh->nHeight != height) {
+        return std::nullopt;
+    }
+    std::array<uint8_t, 20> freshAddr{};
+    if (!ExtractCoinbaseAddress(fresh->block, freshAddr) || freshAddr != minerAddr) {
+        return std::nullopt;
+    }
+    CBlock resigned = fresh->block;
+    if (!finalize || !finalize(resigned)) {
+        return std::nullopt;
+    }
+    const uint32_t raised = std::max(stamp, resigned.nTime);
+    if (!VDFMinerSignatureCovers(resigned.nTime, raised, window)) {
+        return std::nullopt;
+    }
+    stamp = raised;
+    return resigned;
+}
+
+// ---------------------------------------------------------------------------
+// VDFMinerCoinbaseIdInRange / VDFMinerKeepCoinbaseOutOfRange (see vdf_miner.h)
+// ---------------------------------------------------------------------------
+bool VDFMinerCoinbaseIdInRange(const CBlock& block)
+{
+    // Fail closed: a block whose coinbase cannot be read is treated as in the range, so the
+    // caller takes a fresh template or drops the round and never submits an unread block.
+    const uint8_t* data = block.vtx.data();
+    const size_t dataSize = block.vtx.size();
+    if (dataSize == 0) return true;
+    // The transaction count is decoded as the block validator decodes it (the shared decoder):
+    // a truncated or non-minimal count, or a count of 0 (no coinbase to read), reads as in the range.
+    const uint8_t* p = data;
+    uint64_t txCount = 0;
+    std::string countError;
+    if (!DeserializeCompactSize(p, data + dataSize, txCount, &countError)) return true;
+    if (txCount == 0) return true;
+    const size_t txCountSize = static_cast<size_t>(p - data);
+    CTransaction coinbase;
+    size_t consumed = 0;   // the coinbase is followed by the block's other transactions
+    if (!coinbase.Deserialize(data + txCountSize, dataSize - txCountSize, nullptr, &consumed)) return true;
+    return IsUndoRangeTxid(coinbase.ComputeHash());
+}
+
+std::optional<CBlock> VDFMinerKeepCoinbaseOutOfRange(
+    const CBlock& finalized,
+    const std::function<std::optional<CBlockTemplate>()>& provider,
+    const uint256& prevHash, uint32_t height, const std::array<uint8_t, 20>& minerAddr,
+    const std::function<bool(CBlock&)>& finalize,
+    const std::function<bool(const CBlock&)>& inRange)
+{
+    if (!inRange) {
+        return std::nullopt;
+    }
+    if (!inRange(finalized)) {
+        return finalized;
+    }
+    for (int turn = 0; turn < 3; ++turn) {
+        if (!provider || !finalize) {
+            return std::nullopt;
+        }
+        std::optional<CBlockTemplate> fresh = provider();
+        if (!fresh || fresh->block.hashPrevBlock != prevHash || fresh->nHeight != height) {
+            return std::nullopt;
+        }
+        std::array<uint8_t, 20> freshAddr{};
+        if (!ExtractCoinbaseAddress(fresh->block, freshAddr) || freshAddr != minerAddr) {
+            return std::nullopt;
+        }
+        CBlock again = fresh->block;
+        if (!finalize(again)) {
+            return std::nullopt;
+        }
+        if (!inRange(again)) {
+            return again;
+        }
+    }
+    return std::nullopt;
 }
 
 // ---------------------------------------------------------------------------

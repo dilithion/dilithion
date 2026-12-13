@@ -6,6 +6,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <thread>
 #include <string>
 #include <functional>
@@ -147,6 +148,10 @@ private:
     std::thread m_thread;
     std::atomic<bool> m_running{false};
     std::atomic<bool> m_shutdown{false};
+    // Interruptible sleep: Stop() sets m_shutdown under m_wait_mutex and notifies.
+    // INVARIANT: every writer that sets m_shutdown holds m_wait_mutex and notifies m_wait_cv.
+    std::mutex m_wait_mutex;
+    std::condition_variable m_wait_cv;
 
     // Current validation state (atomically updated)
     std::atomic<int64_t> m_validation_start_time{0};  // Unix timestamp when validation started

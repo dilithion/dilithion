@@ -46,7 +46,7 @@ You'll need:
 3. Click "Quickconnect"
 
 **Upload Files:**
-1. Left side: Navigate to `C:\Users\will\dilithion\website\`
+1. Left side: Navigate to `<repo>\website\`
 2. Right side: Navigate to `public_html` or `www` directory
 3. Select all files in website folder
 4. Drag to right side to upload
@@ -55,7 +55,7 @@ You'll need:
 ### Option B: Windows Command Line (FTP)
 
 ```cmd
-cd C:\Users\will\dilithion\website
+cd <repo>\website
 ftp ftp.dilithion.org
 # Enter username when prompted
 # Enter password when prompted
@@ -69,7 +69,7 @@ quit
 1. Log in to Webcentral control panel
 2. Open "File Manager"
 3. Navigate to `public_html` or `www`
-4. Upload all files from `C:\Users\will\dilithion\website\`
+4. Upload all files from `<repo>\website\`
 
 ---
 

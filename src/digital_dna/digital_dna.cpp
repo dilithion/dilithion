@@ -13,6 +13,7 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <mutex>
 
 namespace digital_dna {
 
@@ -373,17 +374,49 @@ DigitalDNACollector::DigitalDNACollector(const std::array<uint8_t, 20>& address,
 }
 
 DigitalDNACollector::~DigitalDNACollector() {
-    collecting_ = false;
+    request_stop();  // cancel the children too, so the join below is prompt
+    std::lock_guard<std::mutex> lock(lifecycle_mu_);
     if (collection_thread_.joinable()) {
         collection_thread_.join();
     }
 }
 
-void DigitalDNACollector::start_collection() {
-    collecting_ = true;
+bool DigitalDNACollector::start_collection() {
+    std::lock_guard<std::mutex> lock(lifecycle_mu_);
+    if (stop_latched_) return false;  // shutdown already requested
 
-    // Run collection in background thread to avoid blocking node startup
-    collection_thread_ = std::thread([this]() {
+    // Serialized start boundary: retire any previous worker, then clear the
+    // child cancel flags that request_stop()/stop requests left set, BEFORE the
+    // new worker launches. (Not reset inside collect(): that could erase a stop
+    // request received before entry.)
+    if (collection_thread_.joinable()) {
+        collecting_ = false;
+        latency_collector_.request_cancel();
+        timing_collector_.request_cancel();
+        memory_collector_.request_cancel();
+        collection_thread_.join();
+    }
+    latency_collector_.reset_cancel();
+    timing_collector_.reset_cancel();
+    memory_collector_.reset_cancel();
+    collecting_ = true;
+    // Re-check AFTER the reset: a request_stop() that latched between the check
+    // above and reset_cancel() had its cancels erased; one that latches after
+    // this point stores its cancels after the reset and they stand.
+    if (stop_latched_) {
+        collecting_ = false;
+        latency_collector_.request_cancel();
+        timing_collector_.request_cancel();
+        memory_collector_.request_cancel();
+        return false;
+    }
+
+    // Run collection in background thread to avoid blocking node startup.
+    // If the thread cannot be created, collecting_ must not stay set (nothing
+    // would ever clear it). collecting_ = true above is still stored before the
+    // latch re-check; only the failure path undoes it.
+    try {
+        collection_thread_ = std::thread([this]() {
         // 1. Collect latency fingerprint (~30 seconds)
         LatencyFingerprint latency;
         latency.measurement_timestamp = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -403,24 +436,39 @@ void DigitalDNACollector::start_collection() {
         } else {
             measure_seeds(MAINNET_SEEDS);
         }
-        latency_result_ = latency;
+        if (!collecting_) return;  // stop requested after the gate: the latency result is discarded, complete or not
+        {
+            std::lock_guard<std::mutex> rl(results_mu_);
+            latency_result_ = latency;
+        }
 
         // 2. Collect timing signature (seconds to minutes)
         std::array<uint8_t, 32> challenge = {};
         for (int i = 0; i < 20; i++) {
             challenge[i] = address_[i];
         }
-        timing_result_ = timing_collector_.collect(challenge);
-        if (!collecting_) return;
-
-        // 3. Derive thermal profile from timing checkpoints (zero extra cost)
-        if (config_.collect_thermal && timing_result_) {
-            thermal_result_ = derive_thermal_profile(*timing_result_, 60);
+        auto timing = timing_collector_.collect(challenge);
+        if (!collecting_) return;  // stop requested after the gate: the timing result is discarded, complete or not
+        // 3. Derive thermal profile from the local timing (zero extra cost),
+        // outside the lock; both results are then published under it.
+        std::optional<ThermalProfile> thermal;
+        if (config_.collect_thermal) {
+            thermal = derive_thermal_profile(timing, 60);
+        }
+        {
+            std::lock_guard<std::mutex> rl(results_mu_);
+            timing_result_ = timing;
+            if (thermal) {
+                thermal_result_ = std::move(thermal);
+            }
         }
 
         // 4. Collect memory fingerprint (~5 seconds)
         if (config_.collect_memory && collecting_) {
-            memory_result_ = memory_collector_.collect();
+            auto memory = memory_collector_.collect();
+            if (!collecting_) return;  // stop requested after the gate: the memory result is discarded, complete or not
+            std::lock_guard<std::mutex> rl(results_mu_);
+            memory_result_ = memory;
         }
 
         // 5. Perspective snapshots: take periodic snapshots while waiting for
@@ -430,17 +478,29 @@ void DigitalDNACollector::start_collection() {
         uint32_t snapshot_height = 0;
         while (collecting_ && !perspective_collector_.is_complete()) {
             perspective_collector_.take_snapshot(snapshot_height++);
-            // Sleep 60 seconds between snapshots (interruptible via collecting_ flag)
-            for (int i = 0; i < 60 && collecting_; i++) {
-                std::this_thread::sleep_for(std::chrono::seconds(1));
+            // Sleep 60 seconds between snapshots (interruptible via collecting_ flag,
+            // polled every 50 ms so a stop is honoured promptly)
+            for (int i = 0; i < 1200 && collecting_; i++) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
             }
         }
         // Behavioral collection is ongoing via on_block_* hooks
-    });
+        });
+    } catch (...) {
+        collecting_ = false;
+        throw;
+    }
+    return true;
 }
 
 void DigitalDNACollector::stop_collection() {
+    std::lock_guard<std::mutex> lock(lifecycle_mu_);
+    // Cancel BEFORE joining so the join does not wait out a measurement step.
+    // (Not request_stop(): a stop_collection() is not a shutdown latch.)
     collecting_ = false;
+    latency_collector_.request_cancel();
+    timing_collector_.request_cancel();
+    memory_collector_.request_cancel();
 
     // Wait for background collection thread to finish
     if (collection_thread_.joinable()) {
@@ -451,15 +511,24 @@ void DigitalDNACollector::stop_collection() {
     perspective_collector_.take_snapshot(0);
 
     // Finalize perspective
-    perspective_result_ = perspective_collector_.get_proof();
+    auto proof = perspective_collector_.get_proof();
+    std::lock_guard<std::mutex> rl(results_mu_);
+    perspective_result_ = std::move(proof);
 }
 
 double DigitalDNACollector::get_progress() const {
+    bool have_latency = false;
+    bool have_all = false;
+    {
+        std::lock_guard<std::mutex> rl(results_mu_);
+        have_latency = latency_result_.has_value();
+        have_all = latency_result_ && timing_result_ && perspective_result_;
+    }
     if (!collecting_) {
-        return latency_result_ && timing_result_ && perspective_result_ ? 1.0 : 0.0;
+        return have_all ? 1.0 : 0.0;
     }
 
-    double latency_progress = latency_result_ ? 1.0 : 0.0;
+    double latency_progress = have_latency ? 1.0 : 0.0;
     double timing_progress = timing_collector_.get_progress();
     double perspective_progress = perspective_collector_.get_progress();
 
@@ -468,23 +537,38 @@ double DigitalDNACollector::get_progress() const {
 }
 
 std::optional<DigitalDNA> DigitalDNACollector::get_dna() const {
-    if (!latency_result_ || !timing_result_) {
+    // One consistent snapshot of all five result fields under a single lock;
+    // released before the DNA is built or any child collector is called.
+    std::optional<LatencyFingerprint> latency_snap;
+    std::optional<TimingSignature> timing_snap;
+    std::optional<PerspectiveProof> perspective_snap;
+    std::optional<MemoryFingerprint> memory_snap;
+    std::optional<ThermalProfile> thermal_snap;
+    {
+        std::lock_guard<std::mutex> rl(results_mu_);
+        latency_snap = latency_result_;
+        timing_snap = timing_result_;
+        perspective_snap = perspective_result_;
+        memory_snap = memory_result_;
+        thermal_snap = thermal_result_;
+    }
+    if (!latency_snap || !timing_snap) {
         return std::nullopt;
     }
 
     DigitalDNA dna;
     dna.address = address_;
     dna.mik_identity = mik_identity_;
-    dna.latency = *latency_result_;
-    dna.timing = *timing_result_;
-    dna.perspective = perspective_result_.value_or(perspective_collector_.get_proof());
+    dna.latency = std::move(*latency_snap);
+    dna.timing = std::move(*timing_snap);
+    dna.perspective = perspective_snap.value_or(perspective_collector_.get_proof());
     dna.registration_time = std::chrono::duration_cast<std::chrono::seconds>(
         std::chrono::system_clock::now().time_since_epoch()
     ).count();
 
     // v3.0 local dimensions (populated if collection completed)
-    dna.memory = memory_result_;
-    dna.thermal = thermal_result_;
+    dna.memory = std::move(memory_snap);
+    dna.thermal = std::move(thermal_snap);
 
     // Behavioral profile (populated over time via on_block/on_tx hooks)
     auto bp = behavioral_collector_.get_profile();
@@ -507,8 +591,11 @@ std::optional<DigitalDNA> DigitalDNACollector::get_dna() const {
 std::optional<std::array<uint8_t, 20>> DigitalDNACollector::get_address_if_ready() const {
     // Mirror get_dna()'s readiness guard, but return ONLY the cheap 20-byte address
     // — no full-DNA build/deep-copy (see header: hot-path allocator-churn / OOM fix).
-    if (!latency_result_ || !timing_result_) {
-        return std::nullopt;
+    {
+        std::lock_guard<std::mutex> rl(results_mu_);
+        if (!latency_result_ || !timing_result_) {
+            return std::nullopt;
+        }
     }
     return address_;
 }

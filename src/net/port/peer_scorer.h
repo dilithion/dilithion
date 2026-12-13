@@ -16,7 +16,7 @@
 //     bounded by MAX_TOTAL_CONNECTIONS; map is fine, no need for unordered)
 //   * int64_t Unix seconds (no NodeSeconds wrapper)
 //
-// Phase 2 scope decisions (per port_phase_2_implementation_plan.md §10):
+// Phase 2 scope decisions (per the port's Phase 2 implementation plan, §10):
 //   * Q1=C — transient-only score store, no persistence
 //   * Q2=A — caller (CPeerManager forwarder) calls CBanManager::Ban; this
 //            class only reports threshold cross

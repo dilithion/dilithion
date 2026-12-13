@@ -2,6 +2,7 @@
 // Distributed under the MIT software license
 
 #include <x402/facilitator.h>
+#include <rpc/json_util.h>
 #include <core/node_context.h>
 #include <digital_dna/trust_score.h>
 #include <digital_dna/dna_registry_db.h>
@@ -127,8 +128,29 @@ std::string CFacilitator::HandleRequest(const std::string& method,
 }
 
 // ============================================================================
-// Core Endpoint Handlers (unchanged)
+// Core Endpoint Handlers
 // ============================================================================
+
+// Reads the top-level "amount" of a verify/settle body, in whole ions, by value.
+// Returns nullptr on success, else the 400 message. The body must be valid JSON; a
+// body with more than one top-level "amount" key is refused (which of the two would
+// be read is not defined); an "amount" key nested inside another object is ignored.
+static const char* ReadBodyAmount(const std::string& body, int64_t& amount) {
+    size_t count = 0;
+    if (!RPCUtil::CountMembersAtPath(body, {}, "amount", count)) {
+        return "Invalid JSON body";
+    }
+    if (count != 1) {
+        return "Missing or invalid amount field";
+    }
+    try {
+        const nlohmann::json obj = nlohmann::json::parse(body);
+        amount = RPCUtil::IonsFromJson(obj["amount"], "amount");
+    } catch (const std::exception&) {
+        return "Missing or invalid amount field";
+    }
+    return nullptr;
+}
 
 std::string CFacilitator::HandleVerify(const std::string& body, const std::string& clientIP) {
     std::string rawTx, recipient;
@@ -140,8 +162,9 @@ std::string CFacilitator::HandleVerify(const std::string& body, const std::strin
     if (!ExtractString(body, "recipient", recipient)) {
         return BuildErrorResponse(400, "Missing recipient field");
     }
-    if (!ExtractInt(body, "amount", amount)) {
-        return BuildErrorResponse(400, "Missing or invalid amount field");
+    const char* amount_error = ReadBodyAmount(body, amount);
+    if (amount_error) {
+        return BuildErrorResponse(400, amount_error);
     }
     if (amount <= 0) {
         return BuildErrorResponse(400, "Amount must be positive");
@@ -175,8 +198,9 @@ std::string CFacilitator::HandleSettle(const std::string& body, const std::strin
     if (!ExtractString(body, "recipient", recipient)) {
         return BuildErrorResponse(400, "Missing recipient field");
     }
-    if (!ExtractInt(body, "amount", amount)) {
-        return BuildErrorResponse(400, "Missing or invalid amount field");
+    const char* amount_error = ReadBodyAmount(body, amount);
+    if (amount_error) {
+        return BuildErrorResponse(400, amount_error);
     }
     if (amount <= 0) {
         return BuildErrorResponse(400, "Amount must be positive");
@@ -715,7 +739,7 @@ bool CFacilitator::ExtractInt(const std::string& json, const std::string& key, i
     if (numStart == std::string::npos) return false;
 
     try {
-        value = std::stoll(json.substr(numStart));
+        value = std::stoll(json.substr(numStart)); // amount-guard: not-an-amount: integer fields such as iterations; amounts are read by ReadBodyAmount
         return true;
     } catch (...) {
         return false;

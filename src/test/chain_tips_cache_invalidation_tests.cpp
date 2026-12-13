@@ -61,6 +61,7 @@
 
 extern CChainState g_chainstate;   // defined in src/core/globals.cpp
 #include <core/chainparams.h>
+#include <test/scoped_chain_params.h>
 
 #include <algorithm>
 #include <cstring>
@@ -558,10 +559,12 @@ BOOST_AUTO_TEST_CASE(p2p16_locator_pattern_is_one_walk_not_two)
     // the walk consumes a DIFFERENT start — which is what the bug did, by
     // re-deriving it under cs_headers — it looks up heights the map never
     // resolved, those lookups miss, and the entries are silently dropped.
-    // CHeadersManager reaches chainparams during construction/use.
-    if (!Dilithion::g_chainParams) {
-        Dilithion::g_chainParams = new Dilithion::ChainParams(Dilithion::ChainParams::Regtest());
-    }
+    // CHeadersManager reaches chainparams during construction/use. Scoped:
+    // this used to `new` Regtest into g_chainParams "if not already set" and
+    // never restore it -- a leak into every later suite, and a read of whatever
+    // an earlier suite had left whenever it WAS already set (register row
+    // FULL-BOOST-SUITE-CRASHES-ON-WINDOWS-DANGLING-G-CHAINPARAMS).
+    dilithion_test::ScopedChainParams params(Dilithion::ChainParams::Regtest());
     CHeadersManager mgr;
     const int kStart = 1000;
     const int kChainstateHeight = 1000;
@@ -782,9 +785,8 @@ BOOST_AUTO_TEST_CASE(p2p16_resolver_distinguishes_no_tip_from_genesis_only)
 // ============================================================================
 BOOST_AUTO_TEST_CASE(p2p16_rejected_batch_never_walks_the_chain)
 {
-    if (!Dilithion::g_chainParams) {
-        Dilithion::g_chainParams = new Dilithion::ChainParams(Dilithion::ChainParams::Regtest());
-    }
+    // Scoped Regtest params (see p2p16_locator_pattern_is_one_walk_not_two).
+    dilithion_test::ScopedChainParams params(Dilithion::ChainParams::Regtest());
     CHeadersManager mgr;
 
     // POSITIVE CONTROL FIRST. Without it this whole case passes if the counter
@@ -831,7 +833,7 @@ BOOST_AUTO_TEST_CASE(p2p16_rejected_batch_never_walks_the_chain)
 
     // RATE-LIMITED: the expensive case, and the one this arm originally missed
     // (in-house read of the round-3 fold, LOW 4). Size and emptiness are cheap
-    // to re-check; a peer over its header budget is the attacker-controlled path
+    // to re-check; a peer over its header budget is the peer-controlled path
     // the reorder exists for, so it is the one that most needs pinning.
     //
     // The limit is read from chainparams rather than hard-coded - a literal here
@@ -895,9 +897,8 @@ BOOST_AUTO_TEST_CASE(p2p16_rejected_batch_never_walks_the_chain)
 // ============================================================================
 BOOST_AUTO_TEST_CASE(p2p16_wrapper_agrees_with_one_resolver_snapshot)
 {
-    if (!Dilithion::g_chainParams) {
-        Dilithion::g_chainParams = new Dilithion::ChainParams(Dilithion::ChainParams::Regtest());
-    }
+    // Scoped Regtest params (see p2p16_locator_pattern_is_one_walk_not_two).
+    dilithion_test::ScopedChainParams params(Dilithion::ChainParams::Regtest());
     CHeadersManager mgr;
 
     for (int headersHeight : {0, 5, 1000}) {

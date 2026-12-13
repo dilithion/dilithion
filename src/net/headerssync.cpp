@@ -10,9 +10,23 @@
 #include <util/time.h>
 
 #include <algorithm>
+#include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <iostream>
 #include <random>
+#include <string>
+
+// Format a 32-bit value as lower-case hex into a LOCAL buffer. Streaming the
+// hex / dec manipulators into the shared std::cerr changes the stream's global
+// format state, which races with every other thread writing to it; these
+// refusal lines are reachable from several threads at once. "%x" with no
+// padding prints exactly what the manipulator printed, so the text is unchanged.
+static std::string HexU32(uint32_t v) {
+    char buf[16];
+    std::snprintf(buf, sizeof buf, "%x", static_cast<unsigned int>(v));
+    return buf;
+}
 
 namespace {
 
@@ -212,12 +226,12 @@ HeadersSyncState::ProcessingResult HeadersSyncState::ProcessNextHeaders(
     // the REDOWNLOAD completion. That was invented, not ported. Its consequence
     // was found TWICE by earlier reviews on this mission and fixed neither time:
     //
-    //   REVIEW_grill_substitute_r2.md:143 — the below-threshold rejection "is
+    //   the round-2 red-team review — the below-threshold rejection "is
     //     reached ONLY when headers.empty()", and the non-empty PRESYNC branch
     //     "does nothing at all" on failure, so "a test that feeds a
     //     below-threshold chain and then stops observes NO REJECTION EVER — it
     //     just keeps being asked for more."
-    //   REVIEW_port_189.md:29 — the gate "fires only on an empty headers batch".
+    //   the PR #189 upstream-equivalence review — the gate "fires only on an empty headers batch".
     //
     // Both described it as a hazard for whoever writes the tests. It was a port
     // defect, and the tests had been shaped around it: every arm in this mission
@@ -239,7 +253,7 @@ HeadersSyncState::ProcessingResult HeadersSyncState::ProcessNextHeaders(
     // `m_download_state != State::FINAL` on entry (:54, :77); ours does not, and a
     // call after Finalize() silently returns success = false, so a caller bug
     // reads as a peer failure. That is a separate divergence, tracked in
-    // FINDING_F5_state_machine_divergences.md, and it gets its own change rather
+    // finding F5 (state-machine divergences), and it gets its own change rather
     // than riding along in this one.
     if (headers.empty()) return result;
 
@@ -515,12 +529,12 @@ bool HeadersSyncState::ValidateAndProcessSingleHeader(const CBlockHeader& header
             header.nBits, m_minimum_required_work)) {
         std::cerr << "[HeadersSyncState] PRESYNC: single-header work reaches the "
                      "minimum-chain-work gate on its own, nBits 0x"
-                  << std::hex << header.nBits << std::dec << std::endl;
+                  << HexU32(header.nBits) << std::endl;
         return false;
     }
     if (!::dilithion::consensus::NBitsUsableForWork(header.nBits)) {
         std::cerr << "[HeadersSyncState] Rejecting header with unusable nBits 0x"
-                  << std::hex << header.nBits << std::dec << std::endl;
+                  << HexU32(header.nBits) << std::endl;
         return false;
     }
 
@@ -548,12 +562,12 @@ bool HeadersSyncState::ValidateAndStoreRedownloadedHeader(const CBlockHeader& he
             header.nBits, m_minimum_required_work)) {
         std::cerr << "[HeadersSyncState] REDOWNLOAD: single-header work reaches the "
                      "minimum-chain-work gate on its own, nBits 0x"
-                  << std::hex << header.nBits << std::dec << std::endl;
+                  << HexU32(header.nBits) << std::endl;
         return false;
     }
     if (!::dilithion::consensus::NBitsUsableForWork(header.nBits)) {
         std::cerr << "[HeadersSyncState] REDOWNLOAD: unusable nBits 0x"
-                  << std::hex << header.nBits << std::dec << std::endl;
+                  << HexU32(header.nBits) << std::endl;
         return false;
     }
 

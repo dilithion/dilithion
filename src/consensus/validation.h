@@ -93,6 +93,37 @@ public:
     static uint64_t CalculateBlockSubsidy(uint32_t nHeight);
 
     /**
+     * PinnedDevFundScript / PinnedDevRewardScript — the EXACT 25-byte P2PKH
+     * scriptPubKeys the mining development contribution must be paid to
+     * (OP_DUP OP_HASH160 0x14 <Consensus::DEV_*_PUBKEY_HASH> OP_EQUALVERIFY
+     * OP_CHECKSIG). The tax outputs are
+     * recognised by BYTE-EQUALITY against these, never by "some script from
+     * which a 20-byte hash can be extracted equals the pinned hash".
+     */
+    static const std::vector<uint8_t>& PinnedDevFundScript();
+    static const std::vector<uint8_t>& PinnedDevRewardScript();
+
+    /**
+     * RequiredDevTax — the Dev Fund / Dev Reward amounts a coinbase at nHeight
+     * must carry (2% of subsidy, split by DEV_FUND_SHARE). Single-sourced so
+     * the connect seam and the history-replay tool use the same arithmetic.
+     */
+    static void RequiredDevTax(uint32_t nHeight, uint64_t& requiredDevFund,
+                               uint64_t& requiredDevReward);
+
+    /**
+     * CoinbaseHasPinnedDevOutputs — the X6 tax predicate: the coinbase carries
+     * an output whose scriptPubKey byte-equals PinnedDevFundScript() with
+     * nValue >= requiredDevFund, and one byte-equal to PinnedDevRewardScript()
+     * with nValue >= requiredDevReward. Height 0 (genesis) is exempt; the
+     * caller decides whether the chain enforces the tax (testnet does not).
+     * Pure (coinbase + height + chainparams subsidy); used by CheckCoinbase and
+     * replayed over both stored chains by tools/check_tx_rules_history.
+     */
+    static bool CoinbaseHasPinnedDevOutputs(const CTransaction& coinbase, uint32_t nHeight,
+                                            std::string& error);
+
+    /**
      * CheckNoDuplicateTransactions - Verify no duplicate TXs in block
      *
      * @param transactions Vector of all transactions in block

@@ -1,10 +1,10 @@
 # CONFIRMATION READ #2 — fix/p2p14-15-cs-headers-lock-order @ 0f4ab449
-Seat: fresh-context confirmation (first seat WITH bash). Worktree C:/tmp/a8-p2p15. Read-only wrt source.
+Seat: fresh-context confirmation (first seat WITH bash). Worktree <worktree>. Read-only wrt source.
 Started: (see git log below). Findings appended incrementally as settled.
 
 ---
 ## Verified head
-`git log --oneline -1` in C:/tmp/a8-p2p15 => `0f4ab449 fix(p2p14/15): the TSan harness runner could not FAIL — unconditional green`.
+`git log --oneline -1` in <worktree> => `0f4ab449 fix(p2p14/15): the TSan harness runner could not FAIL — unconditional green`.
 Diffstat vs origin/main: 28 files, +3261/-93. Working tree clean except untracked `build-tsan/`.
 
 ---
@@ -95,7 +95,7 @@ each body for `headers_manager|CHeadersManager|cs_headers|connman|peer_manager|M
 
 **Result: exactly TWO bodies hit — `dilithion-node.cpp:3555` and `dilv-node.cpp:3375`, both the
 TipUpdate callback.** All 37 connect/disconnect registrants: zero hits. §5a's headline is correct.
-(Script: `C:/tmp/redteam/_extract.py`.)
+(Script: `<scratch>/_extract.py`.)
 
 Three registrants resolved past depth-1, as asked:
 1. `dilithion-node.cpp:7288` → `CRPCServer::NotifyBlockTipChanged()`. Body at `src/rpc/server.cpp:10033-10039`
@@ -192,7 +192,7 @@ regression test that no pipeline runs.
 a prerequisite of both `tests-fast` and `tests-full`.
 
 **Mutation testing was done on an ISOLATED COPY of `src/` + `scripts/`** (in the session scratchpad,
-`.../scratchpad/drainmut`), never in the shared worktree — `git -C C:/tmp/a8-p2p15 status --porcelain`
+`.../scratchpad/drainmut`), never in the shared worktree — `git -C <worktree> status --porcelain`
 showed only the pre-existing untracked `build-tsan/` throughout and no tracked file was ever
 modified. Baseline in the copy: PASS/0. After restore: PASS/0.
 
@@ -389,7 +389,7 @@ overstated its scope.
 ---
 
 ## SIDE EFFECTS ON THE SHARED CHECKOUT (disclosure)
-- No tracked file was modified at any point. `git status --porcelain` in `C:/tmp/a8-p2p15` reads
+- No tracked file was modified at any point. `git status --porcelain` in `<worktree>` reads
   `?? build-tsan/` at start and at end — identical to the state I found.
 - I ran `make -j8` (relinked `genesis_gen` + `check-wallet-balance`, which were stale) and
   `rm -f build/obj/net/connman.o && make build/obj/net/connman.o`. Both rebuilt cleanly.

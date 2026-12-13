@@ -11,6 +11,7 @@
 #include <cstring>
 #include <sstream>
 #include <chrono>
+#include <mutex>
 #ifndef _WIN32
 #include <errno.h>
 #endif
@@ -178,7 +179,11 @@ bool CHttpServer::Start() {
         std::cout << "[HttpServer] Started on port " << m_port << " with " << m_num_threads << " workers" << std::endl;
         return true;
     } catch (const std::exception& e) {
-        m_running.store(false);
+        {
+            std::lock_guard<std::mutex> lock(m_cleanup_mutex);
+            m_running.store(false);
+        }
+        m_cleanup_cv.notify_all();
         m_work_queue.Shutdown();
 
         // Wait for any started workers
@@ -206,8 +211,12 @@ void CHttpServer::Stop() {
 
     std::cout << "[HttpServer] Stopping..." << std::endl;
 
-    // Signal server to stop
-    m_running.store(false);
+    // Signal server to stop (the cleanup thread waits on m_cleanup_cv)
+    {
+        std::lock_guard<std::mutex> lock(m_cleanup_mutex);
+        m_running.store(false);
+    }
+    m_cleanup_cv.notify_all();
 
     // Signal work queue to wake up blocked workers
     m_work_queue.Shutdown();
@@ -451,12 +460,13 @@ void CHttpServer::WorkerThread() {
 void CHttpServer::CleanupThread() {
     try {
         const std::chrono::minutes CLEANUP_INTERVAL(5);
-        (void)CLEANUP_INTERVAL;  // documented cadence; loop below counts seconds
 
         while (m_running.load()) {
-            // Sleep up to 5 minutes, waking each second to honor shutdown.
-            for (int i = 0; i < 300 && m_running.load(); i++) {
-                std::this_thread::sleep_for(std::chrono::seconds(1));
+            // Wait up to 5 minutes; Stop() wakes this wait at once.
+            {
+                std::unique_lock<std::mutex> lock(m_cleanup_mutex);
+                m_cleanup_cv.wait_for(lock, CLEANUP_INTERVAL,
+                                      [this] { return !m_running.load(); });
             }
 
             if (!m_running.load()) {

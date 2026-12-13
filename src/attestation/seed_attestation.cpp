@@ -14,6 +14,7 @@
 #include <filesystem>  // LP-13 (extreview HIGH): presence test, not readability
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <sstream>
 
 #ifdef _WIN32
@@ -184,8 +185,22 @@ SeedIdentityResult ResolveSeedIdentity(
     const std::vector<uint8_t>& loadedPubkey,
     bool asnLoaded,
     bool datacenterBanChain,
-    bool datacenterListLoaded) {
+    bool datacenterListLoaded,
+    SeedIntent intent,
+    bool keyPresent,
+    bool keyIsV1Plaintext) {
     SeedIdentityResult r;
+
+    // RPCH L288, absent-key path: nothing to validate or register. An explicit
+    // --attestation-seed=1 with no usable key is a misconfigured seed (fail
+    // loud); otherwise the node is simply a relay.
+    if (!keyPresent) {
+        r.decision = (intent == SeedIntent::DECLARED_SEED)
+                         ? SeedIdentityDecision::FATAL_DECLARED_UNRESOLVED
+                         : SeedIdentityDecision::SKIP_NOT_A_SEED;
+        r.seedId = -1;
+        return r;
+    }
 
     // Final disposition for a would-be REGISTER (valid identity). Folds the
     // availability dependencies LAST and in the documented order: a down ASN DB
@@ -220,6 +235,17 @@ SeedIdentityResult ResolveSeedIdentity(
         }
     }
 
+    // RPCH L288: an explicit --attestation-seed=0 wins over everything below,
+    // including a --externalip that resolves to a configured slot. The operator
+    // said this node is not a seed, so it never registers and never aborts on identity grounds. A
+    // present-but-unusable key still aborts earlier, at key load.
+    // seedId is returned (-1 if unresolved) so the caller can say what resolved.
+    if (intent == SeedIntent::DECLARED_NOT_SEED) {
+        r.decision = SeedIdentityDecision::SKIP_NOT_A_SEED;
+        r.seedId = seedId;
+        return r;
+    }
+
     if (seedPubkeys.empty()) {
         // Testnet: no consensus pubkey to enforce. Preserve the prior lenient
         // behavior — register under the resolved index, or default 0 with a
@@ -240,13 +266,28 @@ SeedIdentityResult ResolveSeedIdentity(
 
     // Mainnet (configured seed set present).
     if (seedId < 0) {
-        // HIGH-1 fix: externalip matches no configured seed slot. This node is
-        // NOT one of the seeds (even if a key file is on disk). Skip
-        // registration rather than abort: consensus rejects a non-seed's
-        // attestations anyway, so aborting is a pure availability regression
-        // with zero security gain. This still fixes the original M-2 bug — a
-        // non-seed never silently registers under wrong-index-0.
-        r.decision = SeedIdentityDecision::SKIP_NOT_A_SEED;
+        // RPCH L288 (D4): a key is loaded (or the operator declared a seed) but
+        // --externalip matches no configured slot. Default is FATAL so a real
+        // seed with a drifted/mistyped IP cannot silently leave the quorum;
+        // --attestation-seed=0 (handled above, before this point) is the
+        // explicit opt-out and yields SKIP_NOT_A_SEED.
+        // D-DIL-2026-10-27-2: the one softening. An old v4.4.x relay minted a v1
+        // plaintext key automatically; such a key that is NOT any configured seed's
+        // consensus key, on an undeclared node, is a non-seed relay: WARN and run.
+        // A real seed key is recognisable by its pubkey, so it still exits.
+        if (intent == SeedIntent::UNDECLARED && keyIsV1Plaintext) {
+            bool matchesAnySeed = false;
+            for (const auto& pk : seedPubkeys) {
+                if (loadedPubkey == pk) { matchesAnySeed = true; break; }
+            }
+            if (!matchesAnySeed) {
+                r.decision = SeedIdentityDecision::SKIP_NOT_A_SEED;
+                r.legacyKeyNotSeed = true;
+                r.seedId = -1;
+                return r;
+            }
+        }
+        r.decision = SeedIdentityDecision::FATAL_DECLARED_UNRESOLVED;
         r.seedId = -1;
         return r;
     }
@@ -522,8 +563,8 @@ bool CSeedAttestationKey::Save(const std::string& dataDir, bool allowPlaintext) 
     std::string passphrase = GetSeedKeyPassphrase();
     bool encrypt = !passphrase.empty();
 
-    // LP-13 (exception-safety fold, convergent across red-team + extreview grok/
-    // qwen3/nemotron): the finish() lambda below + the inline memory_cleanse calls
+    // LP-13 (exception-safety fold, convergent across red-team + the external
+    // panel): the finish() lambda below + the inline memory_cleanse calls
     // only run on EXPLICIT returns. A std::bad_alloc thrown mid-assembly (e.g. an
     // out.insert / DeriveKey allocation) would unwind PAST them, leaving the
     // plaintext private key (v1 `out`) or the passphrase in freed heap. This RAII
@@ -627,7 +668,7 @@ bool CSeedAttestationKey::Save(const std::string& dataDir, bool allowPlaintext) 
 
 #ifndef _WIN32
     // Create the temp with 0600 from the outset (no world-readable window).
-    // LP-13 (PARTIAL symlink-hardening, nemotron extreview finding): O_NOFOLLOW
+    // LP-13 (PARTIAL symlink-hardening, an external seat's finding): O_NOFOLLOW
     // refuses to open the temp if its final path component is ALREADY a symlink at
     // open() time — closing the pre-open half of the symlink-swap vector (an
     // attacker pre-planting "<file>.tmp" as a symlink to redirect the key write).
@@ -915,16 +956,19 @@ bool CSeedAttestationKey::LoadOrGenerate(const std::string& dataDir, bool allowG
     // stat), so an unstattable-but-genuine key is also protected from overwrite.
     const bool keyFilePresent = SeedKeyFilePresent(dataDir);
     if (!allowGenerate || keyFilePresent) {
+        if (!keyFilePresent) {
+            // RPCH L288: no key file and no mint requested is the normal
+            // relay-only configuration, not a failure, and it is silent here: the
+            // caller decides whether the operator's --attestation-seed=1 makes it
+            // fatal, and prints the single INFO line only when it is not.
+            return false;
+        }
         std::cerr << "[Attestation] FATAL: no usable seed attestation key at "
                   << dataDir << "/" << SEED_KEY_FILENAME
-                  << (keyFilePresent
-                         ? " (file PRESENT but unreadable/corrupt/wrong-passphrase; NOT"
-                           " auto-minting over a present key)."
-                         : " and --generate-seed-key was NOT given.")
-                  << " Refusing to mint a new consensus signing key. If this is a"
-                     " first-time provision, restart with --generate-seed-key; if the"
-                     " key was expected to exist, investigate (wrong data dir,"
-                     " missing/encrypted file, or unset "
+                  << " (file PRESENT but unreadable/corrupt/wrong-passphrase; NOT"
+                     " auto-minting over a present key)."
+                  << " Refusing to mint a new consensus signing key. Investigate"
+                     " (wrong data dir, missing/encrypted file, or unset "
                   << SEED_KEY_PASSPHRASE_ENV << ")." << std::endl;
         return false;
     }
@@ -1332,24 +1376,29 @@ static std::string ExtractJsonNumber(const std::string& json, const std::string&
     return json.substr(pos, endPos - pos);
 }
 
-bool RequestAttestation(
+// See the declaration in seed_attestation.h for the full
+// contract. Digits-only, length-bounded, range-checked — never throws.
+bool ParseUint(const std::string& str, uint64_t maxValue, uint64_t& out) {
+    if (str.empty() || str.size() > 10) return false;  // 10 digits >= any uint32_t
+    uint64_t value = 0;
+    for (char c : str) {
+        if (c < '0' || c > '9') return false;
+        value = value * 10 + static_cast<uint64_t>(c - '0');
+    }
+    // value fits comfortably in uint64_t: at most 10 digits <= 9,999,999,999.
+    if (value > maxValue) return false;
+    out = value;
+    return true;
+}
+
+// See the declaration in seed_attestation.h for the full
+// contract. Pure string processing; must never throw for any `response`.
+bool ParseAttestationResponse(
     const std::string& seedIP,
-    uint16_t rpcPort,
-    const std::string& mikPubkeyHex,
-    const std::string& dnaHashHex,
+    const std::string& response,
     CAttestation& attestation,
     std::string& error)
 {
-    // Build JSON-RPC request
-    std::string jsonBody = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getmikattestation\","
-                           "\"params\":{\"mik_pubkey\":\"" + mikPubkeyHex + "\","
-                           "\"dna_hash\":\"" + dnaHashHex + "\"}}";
-
-    std::string response;
-    if (!HttpJsonRpcCall(seedIP, rpcPort, jsonBody, response, error)) {
-        return false;
-    }
-
     // Check for error in response
     if (response.find("\"error\"") != std::string::npos &&
         response.find("\"error\":null") == std::string::npos) {
@@ -1373,8 +1422,16 @@ bool RequestAttestation(
         return false;
     }
 
-    attestation.seedId = static_cast<uint8_t>(std::stoi(seedIdStr));
-    attestation.timestamp = static_cast<uint32_t>(std::stoul(timestampStr));
+    uint64_t seedIdVal = 0;
+    uint64_t timestampVal = 0;
+    if (!ParseUint(seedIdStr, static_cast<uint64_t>(NUM_SEEDS - 1), seedIdVal) ||
+        !ParseUint(timestampStr, std::numeric_limits<uint32_t>::max(), timestampVal)) {
+        error = "Malformed field from " + seedIP;
+        return false;
+    }
+
+    attestation.seedId = static_cast<uint8_t>(seedIdVal);
+    attestation.timestamp = static_cast<uint32_t>(timestampVal);
     attestation.signature = ParseHex(signatureHex);
 
     if (attestation.signature.size() != DFMP::MIK_SIGNATURE_SIZE) {
@@ -1385,6 +1442,27 @@ bool RequestAttestation(
     }
 
     return true;
+}
+
+bool RequestAttestation(
+    const std::string& seedIP,
+    uint16_t rpcPort,
+    const std::string& mikPubkeyHex,
+    const std::string& dnaHashHex,
+    CAttestation& attestation,
+    std::string& error)
+{
+    // Build JSON-RPC request
+    std::string jsonBody = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getmikattestation\","
+                           "\"params\":{\"mik_pubkey\":\"" + mikPubkeyHex + "\","
+                           "\"dna_hash\":\"" + dnaHashHex + "\"}}";
+
+    std::string response;
+    if (!HttpJsonRpcCall(seedIP, rpcPort, jsonBody, response, error)) {
+        return false;
+    }
+
+    return ParseAttestationResponse(seedIP, response, attestation, error);
 }
 
 bool CollectAttestations(

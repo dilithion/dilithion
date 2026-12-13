@@ -1,0 +1,17 @@
+# expect: 
+name: fixture
+on: [push]
+permissions:
+  contents: read
+jobs:
+  b:
+    runs-on: ubuntu-24.04
+    steps:
+    - name: s
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+    - name: d
+      run: |
+        docker run --rm -v "$PWD/r:/r:ro" ubuntu:22.04@sha256:b000e69a50ff940390233025e7a337fb8469b509e2334fa4d018ac30f3e18cdb bash -c 'true'
+        python3 -m pip install --quiet pyyaml==6.0.3
+        pip install -r requirements.txt
+        echo docker run is mentioned in prose only

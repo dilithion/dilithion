@@ -178,9 +178,16 @@ public:
      * Returns the union of: queued hashes, the in-flight hash, and the PARENT
      * hash of each — the parents matter because a queued block that is not yet
      * in mapBlockIndex pins nothing via the child, which is exactly the
-     * create-path case (external panel round 2).
+     * create-path case.
      */
     std::set<uint256> GetPendingBlockHashes() const;
+
+    // Read-only observability: the number of this object's worker threads that
+    // are currently inside their loop (a trivial const getter over the existing
+    // atomic). UNCONDITIONAL -- never under a macro -- so the class layout is
+    // identical in every translation unit (no ODR split); the unwind test
+    // seam in main reads it for its startup barrier.
+    int LiveThreadCount() const { return m_live_threads.load(); }
 
 private:
     /**
@@ -225,8 +232,7 @@ private:
     uint256 m_inflight_hash;                     // hash mid-ProcessBlock (or null)
     bool m_has_inflight{false};                  // whether m_inflight_hash is valid
 
-    // PR #129 round-2 (external panel: gpt6 HIGH, kimi MEDIUM, found
-    // independently) — PARENT HASHES, and this closes a hole the clause-(d)
+    // PARENT HASHES, and this closes a hole the clause-(d)
     // comment claimed was already closed.
     //
     // Clause (d) in EvictLowestWorkLeafNotPinned pins a pending block AND walks
@@ -255,6 +261,9 @@ private:
 
     // Worker thread
     std::thread m_worker;
+    // v4.6.0 lane E: ValidationWorker() holds a LiveThreadScope on this
+    // (util/live_thread_count.h); Stop() logs the count it saw.
+    std::atomic<int> m_live_threads{0};
     std::atomic<bool> m_running{false};
     std::atomic<int> m_last_validated_height{-1};
 

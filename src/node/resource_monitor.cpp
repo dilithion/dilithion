@@ -54,7 +54,11 @@ void CResourceMonitor::Stop() {
         return;  // Already stopped
     }
 
-    m_shutdown.store(true);
+    {
+        std::lock_guard<std::mutex> lock(m_wait_mutex);
+        m_shutdown.store(true);
+    }
+    m_wait_cv.notify_all();
     m_running.store(false);
 
     if (m_thread.joinable()) {
@@ -209,8 +213,12 @@ void CResourceMonitor::CheckMemoryPressure() {
 
 void CResourceMonitor::MonitorThread() {
     while (!m_shutdown.load()) {
-        // Sleep for check interval
-        std::this_thread::sleep_for(std::chrono::milliseconds(CHECK_INTERVAL_MS));
+        // Wait for the check interval, or until Stop() wakes us
+        {
+            std::unique_lock<std::mutex> lock(m_wait_mutex);
+            m_wait_cv.wait_for(lock, std::chrono::milliseconds(CHECK_INTERVAL_MS),
+                               [this] { return m_shutdown.load(); });
+        }
 
         if (m_shutdown.load()) {
             break;

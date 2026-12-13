@@ -91,6 +91,18 @@ static const size_t MAX_REQUEST_SIZE = 1024 * 1024;
 static const size_t MAX_BLOCK_SIZE = 4 * 1024 * 1024;
 
 /**
+ * Coinbase scriptSig size bounds (bytes). Single source of truth for
+ * CBlockValidator::CheckCoinbase (arrival) AND ConnectBlockChecks (connect):
+ * the connect seam must cap the coinbase scriptSig BEFORE the MIK /
+ * attestation / VDF-proof parsers and the Wesolowski verify touch it, so a
+ * peer cannot drive unbounded parse/verify CPU with an oversize coinbase.
+ * 20000 accommodates ML-DSA MIK + 3-4 attestation signatures + VDF proof
+ * (largest canonical coinbase scriptSig observed: 15,488 bytes, DilV h=83,550).
+ */
+static const size_t COINBASE_SCRIPTSIG_MIN_SIZE = 2;
+static const size_t COINBASE_SCRIPTSIG_MAX_SIZE = 20000;
+
+/**
  * Safety margin (16 KB) subtracted from MAX_BLOCK_SIZE when building mining
  * templates. Size estimates during transaction selection have small jitter;
  * budgeting against MAX_BLOCK_SIZE - BLOCK_SIZE_SAFETY_MARGIN guarantees the
@@ -265,14 +277,16 @@ static const int MEDIAN_TIME_SPAN = 11;
  * deeper than coinbase maturity, i.e. MAX_REORG_DEPTH <= COINBASE_MATURITY.
  *
  * SCOPE (do NOT over-read this): the static_assert below guards only the
- * COMPILE-TIME constant (DIL: COINBASE_MATURITY = 100). The check that actually
- * enforces maturity at runtime reads the PER-CHAIN value
- * g_chainParams->coinbaseMaturity (e.g. DilV = 6, utxo_set.cpp), which this
- * assert does NOT cover. On a chain whose runtime maturity is below
- * MAX_REORG_DEPTH (DilV: 6 < 60), a reorg in the (maturity, cap] window can
- * still un-spend a matured coinbase — a separate live-chain finding, not caught
- * here. This assert protects DIL's compile-time invariant only.
- * (See the DilV coinbase-maturity item.)
+ * COMPILE-TIME constant (COINBASE_MATURITY = 100). At runtime maturity is read
+ * per coin through CoinbaseMaturityForCoin() (consensus/activation.h), and
+ * ChainParams::ValidateActivationHeights checks that the post-activation value
+ * coinbaseMaturityV460 is at least MAX_REORG_DEPTH on every chain. DilV's
+ * legacy value (6, below the cap) applies only to coins created below
+ * v460ActivationHeight. The bound covers automatic reorgs: an operator
+ * invalidateblock deeper than the cap (allowDeep) is not bounded by maturity.
+ * It guarantees a coin cannot be spent before it is deeper than the cap; it
+ * does not guarantee that a matured coin cannot become immature again after a
+ * rollback.
  */
 static_assert(MAX_REORG_DEPTH <= COINBASE_MATURITY,
               "F-08 violated: MAX_REORG_DEPTH must be <= COINBASE_MATURITY — "

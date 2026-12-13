@@ -27,6 +27,7 @@
 #include <atomic>
 #include <cassert>
 #include <iostream>
+#include <optional>
 
 namespace dilithion::consensus::port {
 
@@ -128,77 +129,70 @@ bool ChainSelectorAdapter::ProcessNewBlock(std::shared_ptr<const CBlock> block,
     // that intentionally bypass staging.
     // ========================================================================
     if (m_fork_manager != nullptr && m_db != nullptr && m_fork_manager->HasActiveFork()) {
+        // NETH-4 fold R3: LOCK FIRST, THEN read the active fork (see
+        // ForkManager::StageMutex for the rule). The lock is released on every
+        // path out of this block (and explicitly before the chain-switch decision).
+        // NETH-4 fold R5 (F5): the pure own-work verdict is computed BEFORE the
+        // stage lock, from (block, hash, height) alone, and passed bound to the hash.
+        std::optional<bool> ownWorkVerdict;
+        if (auto preFork = m_fork_manager->GetActiveFork()) {
+            if (pindex->nHeight > preFork->GetForkPointHeight() &&
+                pindex->nHeight <= preFork->GetExpectedTipHeight()) {
+                ownWorkVerdict = ForkManager::OwnWorkVerdict(*block, hash, pindex->nHeight);
+            }
+        }
+        std::unique_lock<ForkStageMutex> stageLock(m_fork_manager->StageMutex());
         auto fork = m_fork_manager->GetActiveFork();
         if (fork) {
             const int32_t height = pindex->nHeight;
             if (fork->IsExpectedBlock(hash, height)) {
-                // Stage the block (idempotent on duplicate height).
-                if (!m_fork_manager->AddBlockToFork(*block, hash, height)) {
+                // Stage the block (idempotent on duplicate height). Checked.
+                if (!fork->AddBlock(*block, hash, height)) {
                     // Out-of-range or other refusal — do NOT mutate chain.
                     return false;
                 }
 
                 // Pre-validate (PoW + nBits + MIK) — only if not already done.
-                ForkBlock* forkBlock = fork->GetBlockAtHeight(height);
-                if (forkBlock && forkBlock->status == ForkBlockStatus::PENDING) {
-                    if (!m_fork_manager->PreValidateBlock(*forkBlock, *m_db)) {
-                        // Pre-validation failed — cancel fork, leave chain untouched.
-                        // Mirrors block_processing.cpp:507. We do NOT invalidate
-                        // headers or ban peers from inside the chain-selector
-                        // adapter — those are PeerManager concerns.
-                        const std::string reason =
-                            "Fork block failed pre-validation: " + forkBlock->invalidReason;
-                        m_fork_manager->CancelFork(reason);
-                        std::cerr << "[ChainSelectorAdapter] " << reason << std::endl;
+                const auto stagedStatus = fork->GetBlockStatus(height);
+                if (stagedStatus && *stagedStatus == ForkBlockStatus::PENDING) {
+                    uint256 stagedHash;
+                    std::string stagedReason;
+                    std::optional<std::pair<uint256, bool>> boundVerdict;
+                    if (ownWorkVerdict.has_value()) boundVerdict = std::make_pair(hash, *ownWorkVerdict);
+                    const StagedVerdict sv = m_fork_manager->PreValidateStagedBlock(
+                        fork, height, *m_db, stagedHash, stagedReason, boundVerdict);
+                    if (sv == StagedVerdict::RejectedTransient || sv == StagedVerdict::Rejected) {
+                        // NETH-4 fold R6 (seats B and C): the SAME classifier and transition as
+                        // ProcessNewBlock PHASE 1.5 and the later-phase hook. A transient
+                        // rejection (COORD A-2) drops the block and keeps the fork; a definitive
+                        // one cancels the fork ONLY if the block is the EXPECTED hash at its
+                        // height (HashMatchesExpected), else it is junk and only the slot goes.
+                        // We do NOT invalidate headers or ban peers from inside the
+                        // chain-selector adapter; those are PeerManager concerns.
+                        const std::string reason = "Fork block failed pre-validation: " + stagedReason;
+                        const ForkTransition rej = m_fork_manager->ApplyStagedRejection(
+                            g_node_context, fork, height, stagedHash, ForkManager::ClassifyStagedVerdict(sv), reason);
+                        std::cerr << "[ChainSelectorAdapter] " << reason
+                                  << (rej.Cancelled() ? " (fork cancelled)" : " (fork kept)") << std::endl;
                         return false;
                     }
                 }
 
-                // Decide whether to trigger chain switch. Mirrors the
-                // block_processing.cpp:1343-1374 gate:
-                //   * all received fork blocks must be PREVALIDATED
-                //   * fork tip must have MORE chainwork than current tip
-                // Otherwise stage and wait for more blocks.
-                if (!fork->AllReceivedBlocksPrevalidated()) {
-                    return true;  // Staged successfully; chainstate unchanged.
+                // NETH-4 fold R6 (F3): no adapter-side gate. TriggerChainSwitch decides readiness
+                // (all received blocks prevalidated, an indexed prevalidated tip) and the chainwork
+                // go/no-go in one hold. It must not run under the stage lock (it refuses in
+                // release mode and ActivateBestChain must never run under it), so release first.
+                stageLock.unlock();
+                const ForkTransition sw = m_fork_manager->TriggerChainSwitch(g_node_context, *m_db, fork);
+                // F3 mirror: a superseded-but-activated switch IS a real reorg.
+                if (triggered_reorg) *triggered_reorg = sw.activated;
+                if (sw.outcome == ForkOutcome::Switched || sw.outcome == ForkOutcome::Superseded ||
+                    sw.outcome == ForkOutcome::Failed) {
+                    // NETH-4 fold R6 (F4): `ok` means ACTIVATED. A Superseded switch whose
+                    // ActivateBestChain failed is a failure, not a success.
+                    return sw.activated;
                 }
-
-                const int32_t highestPrevalidated = fork->GetHighestPrevalidatedHeight();
-                if (highestPrevalidated < 0) {
-                    return true;  // Nothing prevalidated yet — keep staging.
-                }
-
-                ForkBlock* highestBlock = fork->GetBlockAtHeight(highestPrevalidated);
-                if (!highestBlock) {
-                    return true;
-                }
-                CBlockIndex* forkIndex = m_chainstate.GetBlockIndex(highestBlock->hash);
-                CBlockIndex* currentTip = m_chainstate.GetTip();
-                bool forkHasMoreWork = false;
-                if (forkIndex && currentTip) {
-                    // v4.3.3 F13 (Layer-3 v4.3.1 I1, deferred until now):
-                    // raw uint256 op< is little-endian (memcmp-based) and
-                    // is NOT a consensus-safe comparison for chainwork.
-                    // ChainWorkGreaterThan is the canonical big-endian
-                    // comparator (declared at consensus/pow.h:149); both
-                    // legacy and port paths use it elsewhere. Switching
-                    // here ensures fork-staging's "fork has more work"
-                    // decision matches the comparator's verdict.
-                    forkHasMoreWork = ChainWorkGreaterThan(
-                        forkIndex->nChainWork, currentTip->nChainWork);
-                }
-                if (!forkHasMoreWork) {
-                    return true;  // Wait for more fork work; chainstate unchanged.
-                }
-
-                // Trigger chain switch. TriggerChainSwitch re-acquires the
-                // ForkManager mutex briefly to read m_activeFork, then
-                // releases it before calling g_chainstate.ActivateBestChain.
-                // ActivateBestChain owns its own cs_main locking. Lock order
-                // matches the legacy path at block_processing.cpp:1374.
-                bool ok = m_fork_manager->TriggerChainSwitch(g_node_context, *m_db);
-                if (triggered_reorg) *triggered_reorg = ok;  // chain switch == reorg
-                return ok;
+                return true;  // NotReady / Stale / Refused: staged successfully; chainstate unchanged.
             }
             // Block is not in fork range. Fall through to ActivateBestChain.
             // (block_processing.cpp's hash-mismatch + RecordHashMismatch
@@ -313,7 +307,7 @@ bool ChainSelectorAdapter::ProcessNewHeader(const CBlockHeader& header)
             // incremental in-degree or an evictable-leaf side index, which is a
             // #193 deliverable with its own contract, not a fold-time change.
             const size_t target_max = static_cast<size_t>(cap) - 1;
-            // TEST THE OUTCOME, NOT THE RETURN VALUE (external panel, kimi).
+            // TEST THE OUTCOME, NOT THE RETURN VALUE.
             //
             // This used to be `if (!EvictLowestWorkLeafNotPinned(target_max))`.
             // That function returns `evicted_any` — TRUE if it freed at least one

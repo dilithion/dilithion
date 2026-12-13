@@ -1,0 +1,16 @@
+# expect: on.create fires on the rehearsal tag
+name: sneaky
+on:
+  create:
+permissions:
+  contents: read
+jobs:
+  rel:
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+    - name: Upload to release
+      uses: softprops/action-gh-release@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa # v1.0.0
+      with:
+        files: x

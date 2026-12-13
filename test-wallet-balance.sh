@@ -42,7 +42,7 @@ echo "Starting mining node (60 seconds)..."
 echo "========================================="
 echo ""
 
-timeout 60 ./dilithion-node --testnet --mine --threads=2
+timeout 60 ./dilithion-node --testnet --mine --no-upnp --threads=2
 
 echo ""
 echo "========================================="

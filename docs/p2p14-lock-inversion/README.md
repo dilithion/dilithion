@@ -15,7 +15,7 @@ Measured against `origin/main` **`f47b9b24`**, 2026-09-07 12:57 UTC, WSL Ubuntu-
 | `unregistered` | 0 — clean, 200 rounds | 0 | 200/200 | 0 |
 
 The two arms differ by **one line**: the `RegisterTipUpdateCallback` copied verbatim in shape from
-`src/node/dilithion-node.cpp:3551` (and `dilv-node.cpp:3371`). Adding it turns a clean 200-round
+`src/node/dilithion-node.cpp:4199` (and `dilv-node.cpp:4051`). Adding it turns a clean 200-round
 run into a hang.
 
 `EXIT=124` is a real deadlock, not merely an observed inversion.
@@ -91,3 +91,28 @@ as a suite whose tests BROKE).
 `cs_headers <-> cs_main` is CONSTRUCTED. The separate `cs_headers -> g_validation_mutex` edge
 (via `header.GetHash()` -> `randomx_hash_fast`) is **not** constructed and remains labelled
 inspection-plus-argument.
+
+## L5 R3 six-arm record (v4.6.0 FOLD_R3)
+
+Two arms added (`invalidate-if`, `inverted-control`), one process each. `invalidate-if` drives the production
+`DFMPIdentityFailIsActionable` -> `CHeadersManager::InvalidateHeaderIf` chain (cs_headers -> cs_main -> identity leaf) on a
+third thread against `ProcessHeaders` and tip activation; it must be CLEAN with `C_committed == 200`.
+`inverted-control` re-creates the removed REVERSE edge (cs_main -> `InvalidateHeader`) in the test binary only; it must be
+REPORTED or hang, otherwise the clean arms are vacuous. Full record: `tsan_R3_six_arms.err`.
+
+```
+arm                EXIT  inversions  data-races  reach
+registered            0           0           0  A=200 B=200
+unregistered          0           0           0  A=200 B=0
+accessor-unsafe      66           0           1  reads>0 writes=4000   (evidence arm: pre-fix pattern races; TSan exit 66)
+accessor-safe         0           0           0  reads>0 writes=4000
+invalidate-if         0           0           0  A=200 B=200 C_committed=200
+inverted-control    124           2           0  (hung: real deadlock + 2 inversion reports)
+RESULT: PASS - clean arms clean, evidence arm exited 0/66, control fired
+```
+
+Mutation M-TSAN-1: thread C takes `MainLockGuard` BEFORE calling `DFMPIdentityFailIsActionable` (cs_main -> cs_headers) ->
+`invalidate-if` hangs (exit 124) with 2 `lock-order-inversion` reports; restored (sha256 identical) -> exit 0, 0/0.
+
+Note: the target links `TEST_HOOKS_CORE_OBJECTS` (the harness needs `SetTestConnectTipOverride`, compiled out of production
+`chain.o` by dc84d6ba); before this fold the target did not link.

@@ -8,7 +8,8 @@
 #include <consensus/pow.h>
 #include <consensus/reorg_wal.h>  // P1-4: WAL for atomic reorgs
 #include <consensus/validation.h> // BUG #109 FIX: DeserializeBlockTransactions
-#include <consensus/vdf_validation.h> // CheckVDFCooldown, CheckConsecutiveMiner
+#include <consensus/connect_checks.h> // C-R3: unified connect-path block validator
+#include <consensus/vdf_validation.h> // LegacyTrackerCheckVDFCooldown, LegacyTrackerCheckConsecutiveMiner
 #include <vdf/cooldown_tracker.h>  // CCooldownTracker full definition
 #include <core/chainparams.h>     // MAINNET: Checkpoint validation
 #include <core/node_context.h>    // g_node_context.cooldown_tracker
@@ -21,6 +22,7 @@
 #include <util/logging.h>
 #include <iostream>
 #include <algorithm>
+#include <limits>         // std::numeric_limits (CASE25-P rewind bound)
 #include <cstring>      // std::strcmp (env-var check)
 #include <mutex>        // std::once_flag (chain selector path startup log)
 #include <sstream>      // std::ostringstream (unregistered-resolver diagnostic)
@@ -29,15 +31,154 @@
 #include <type_traits>
 #include <thread>
 #include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <string>
+
+// v4.5.3 fold 4: format a 32-bit value as lower-case hex into a LOCAL buffer.
+// Streaming the hex / dec manipulators into the shared std::cerr changes its GLOBAL
+// format state, which races with every other thread writing to the stream.
+// "%x" with no padding prints exactly what the hex manipulator printed.
+static std::string HexU32(uint32_t v) {
+    char buf[16];
+    std::snprintf(buf, sizeof buf, "%x", static_cast<unsigned int>(v));
+    return buf;
+}
+
+// TEST-ONLY opt-in for UTXO-less ConnectTip (see chain.h). Default false =>
+// ConnectTip fails closed when pUTXOSet == nullptr.
+bool CChainState::s_testAllowConnectWithoutUTXOSet = false;
 
 CChainState::CChainState() : pindexTip(nullptr), pdb(nullptr), pUTXOSet(nullptr) {
+    // DilV window-cap facts: derived on demand from this chainstate's stored
+    // bytes, repaired through this chainstate (see OnVDFFactFault).
+    m_vdfFacts.SetReader([this](const uint256& hash, CBlock& out) {
+        return ReadBlockForVDFFacts(hash, out);
+    });
+    m_vdfFacts.SetFaultHook([this](const CBlockIndex* p, VDFFactStatus st, const std::string& why) {
+        OnVDFFactFault(p, st, why);
+    });
+    // The store's eviction reference is the ACTIVE chain's height (A4): an
+    // atomic read, no lock, so it is safe under the store's own mutex.
+    m_vdfFacts.SetActiveHeightSource([this]() {
+        return m_cachedHeight.load(std::memory_order_acquire);
+    });
 }
 
 CChainState::~CChainState() {
     Cleanup();
 }
 
+// ---------------------------------------------------------------------------
+// TEST-ONLY override setters (see chain.h). Defined ONLY when this TU is
+// compiled with -DDILITHION_TEST_HOOKS ($(OBJ_DIR)/consensus/chain_testhooks.o,
+// linked by test_dilithion + the two standalone harnesses). The production
+// chain.o has NO definition, so dilithion-node / dilv-node cannot contain the
+// symbol and any in-tree caller fails to link. `make check-no-test-hooks`
+// proves it on the shipped binary.
+// ---------------------------------------------------------------------------
+#ifdef DILITHION_TEST_HOOKS
+void CChainState::SetTestConnectTipOverride(ConnectTipOverride h) { m_testConnectTipOverride = std::move(h); }
+void CChainState::SetTestConnectSkipObserver(ConnectSkipObserver h) { m_testConnectSkipObserver = std::move(h); }
+void CChainState::SetTestSkipReplacementProofGate(bool skip) { m_testSkipReplacementProofGate = skip; }
+void CChainState::SetTestOverrideReportsFactUnavailable(bool on) { m_testOverrideReportsFactUnavailable = on; }
+void CChainState::SetTestProofGateUnavailable(bool on) { m_testProofGateUnavailable = on; }
+void CChainState::SetTestDisconnectTipOverride(DisconnectTipOverride h) { m_testDisconnectTipOverride = std::move(h); }
+void CChainState::SetTestWriteBestBlockOverride(WriteBestBlockOverride h) { m_testWriteBestBlockOverride = std::move(h); }
+void CChainState::SetTestReadBlockOverride(ReadBlockOverride h) { m_testReadBlockOverride = std::move(h); }
+// v4.6.0 merge hardening: 35c17fcd shipped this setter INLINE in chain.h, which
+// would have put it in the production binary and re-opened the hole dc84d6ba
+// closed. Gated here with the other four. NOTE the READER
+// (TestAllowConnectWithoutUTXOSet) and the flag itself stay unconditional — the
+// flag is read on the production connect path and must always be defined and
+// default-false (fail closed).
+void CChainState::SetTestAllowConnectWithoutUTXOSet(bool allow) { s_testAllowConnectWithoutUTXOSet = allow; }
+// Veto seam for MarkBlockAsValid's single batched index write. A false
+// return fails the write WITHOUT touching the DB (the DB stays open).
+void CChainState::SetTestBlockIndexWriteVeto(BlockIndexWriteVeto v) { m_testBlockIndexWriteVeto = std::move(v); }
+// Seam for the reorg record's second write (EnterReorgWALDisconnectPhase).
+void CChainState::SetTestEnterDisconnectPhaseOverride(EnterDisconnectPhaseOverride h) { m_testEnterDisconnectPhaseOverride = std::move(h); }
+#endif
+
 // P1-4 FIX: Initialize Write-Ahead Log for atomic reorganizations
+// CON-11 (2026-09-09): the SINGLE terminal policy for an unjudged UTXO-layer
+// failure. See chain.h for why this is hoisted rather than duplicated.
+//
+// What this used to do, at TWO byte-identical sites: set m_utxo_needs_rebuild,
+// which MaybeTriggerChainRebuild polls alongside NeedsChainRebuild and answers
+// -- on EITHER -- by writing the datadir-wipe marker. Three failures on paths
+// the code itself labels "not a block verdict" therefore destroyed the
+// operator's chain. That is the harm CON-11 exists to remove, reached through
+// the other half of the same ||.
+//
+// It now FAILS STOP: halt activation, say so loudly, write no marker. A halted
+// node is loud and recoverable; a wiped chain is neither. Rebuilding stays an
+// explicit operator action.
+// CON-11 (2026-09-09): THE single terminal action for a LOCAL fault.
+// See chain.h. Halts activation, says what happened and what to do, and
+// deliberately writes NOTHING durable -- no rebuild flag, no marker.
+void CChainState::HaltActivation(const char* cause, int nHeight) {
+    // ACTIVATION-HALT-INVISIBLE-TO-RPC (2026-09-18): claim FIRST, so exactly
+    // one caller writes the reason; publish the LATCH last, with release, so
+    // any reader that acquires halted==true sees a complete reason. The
+    // reason is built from the same (cause, nHeight) the banner below prints,
+    // in the same function, so the RPC field and the log cannot describe
+    // two different events.
+    if (m_activation_halt_claimed.exchange(true)) {
+        return;   // already halted; one banner, not one per fault
+    }
+    // The height suffix only when the caller HAS one (red-team M3). Four
+    // production sites pass -1 (ibd_coordinator x3, and the integrity monitor,
+    // whose cause already embeds its own height), and every site in this file
+    // degrades to -1 when pindexTip is null. "at height -1" reads to an
+    // operator, or to a monitoring regex, as a real height.
+    // `cause` is PUBLIC over RPC: no paths, credentials, peer addresses or raw
+    // e.what() here (see chain.h).
+    m_activation_halt_reason = std::string(cause ? cause : "unspecified local fault");
+    if (nHeight >= 0) {
+        m_activation_halt_reason += " at height " + std::to_string(nHeight);
+    }
+    m_activation_halted.store(true, std::memory_order_release);
+    std::cerr << "[CRITICAL] ACTIVATION HALTED at height " << nHeight
+              << " -- " << cause << "." << std::endl;
+    std::cerr << "[CRITICAL] This is a fault on THIS NODE (disk, I/O, or local "
+              << "database), NOT a verdict on any block. The chain has NOT been "
+              << "rebuilt and NOTHING has been deleted." << std::endl;
+    std::cerr << "[CRITICAL] RECOVERY REQUIRED: investigate the disk/filesystem, then "
+              << "restart. If you conclude the local chain data really is damaged, "
+              << "resync deliberately with -reindex (or the forcerebuild RPC). This "
+              << "node will not destroy its own chain on your behalf." << std::endl;
+}
+
+void CChainState::RecordUTXOFailure(int nHeight) {
+    const int failures = ++m_consecutive_utxo_failures;
+    std::cerr << "[Chain] UTXO failure #" << failures << " at height " << nHeight
+              << " (threshold=" << MAX_UTXO_FAILURES_BEFORE_REBUILD << ")" << std::endl;
+
+    if (failures < MAX_UTXO_FAILURES_BEFORE_REBUILD) {
+        return;
+    }
+
+    // Terminal action delegated to the ONE helper, so the counter path and the
+    // ten direct local-fault routes cannot drift apart.
+    HaltActivation("repeated UTXO-layer failures", nHeight);
+    if (false) {
+        std::cerr << "[CRITICAL] " << failures << " consecutive UTXO failures at height "
+                  << nHeight << ". ACTIVATION HALTED." << std::endl;
+        std::cerr << "[CRITICAL] These failures were NOT verdicts on any block -- they are "
+                  << "statements about THIS NODE (disk, I/O, or a corrupt UTXO database). "
+                  << "The chain is NOT being rebuilt and NOTHING has been deleted."
+                  << std::endl;
+        std::cerr << "[CRITICAL] RECOVERY REQUIRED — restart this node after fixing the "
+                  << "underlying fault; the halt does not survive a restart. If it halts again, "
+                  << "the fault is still present. "
+                  << "And it is your choice: investigate the "
+                  << "disk/filesystem first. If you conclude the UTXO set really is corrupt, "
+                  << "start the node with the rebuild option to resync deliberately. This "
+                  << "node will not destroy its own chain on your behalf." << std::endl;
+    }
+}
+
 bool CChainState::InitializeWAL(const std::string& dataDir) {
     m_reorgWAL = std::make_unique<CReorgWAL>(dataDir);
 
@@ -104,6 +245,14 @@ void CChainState::Cleanup() {
     // a stale callback after Cleanup would be use-after-free. The Shutdown
     // sequence in node_context.cpp resets HeadersManager BEFORE chainstate
     // tears down — but defense-in-depth says clear them anyway.
+    // This also unhooks the tx/coinstats indexes (CTxIndex::RegisterChainCallbacks
+    // and the coinstats twin register here exactly once per process). Both
+    // node mains call Cleanup during chainstate LOAD, before the index wiring;
+    // keep that order. A Cleanup AFTER registration no longer goes silent: each
+    // index's registered lambdas own liveness tokens, and the index refuses to
+    // latch synced (fails closed, persisted) and reads not-synced / corrupted
+    // once they are gone (tx_index.cpp, "Chain-callback wiring guard"; panel
+    // pack 2 finding 3). (Comment-only; fold r1 LOW-10.)
     m_tipCallbacks.clear();
     m_blockConnectCallbacks.clear();
     m_blockDisconnectCallbacks.clear();
@@ -171,7 +320,7 @@ bool CChainState::AddBlockIndex(const uint256& hash, std::unique_ptr<CBlockIndex
             uint256 parentHash = pindex->pprev->GetBlockHash();
             ConsensusInvariant(mapBlockIndex.count(parentHash) > 0);
 
-            // ⚠️ HEIGHT RELATION, NOT JUST PARENT PRESENCE (round-6, kimi MEDIUM).
+            // ⚠️ HEIGHT RELATION, NOT JUST PARENT PRESENCE.
             // The first-time-add path asserts `nHeight == pprev->nHeight + 1`
             // (:225); this arm asserted only that the parent EXISTS. That gap
             // mints pprev CYCLES: adopt X->pprev = P and then P->pprev = X, both
@@ -193,7 +342,7 @@ bool CChainState::AddBlockIndex(const uint256& hash, std::unique_ptr<CBlockIndex
             //   * this check then requires 0 == pprev->nHeight + 1, i.e. a parent
             //     at height -1. Heights are non-negative.
             //
-            // So adoption cannot occur, gpt6's cycle sequence cannot occur, and the
+            // So adoption cannot occur, a cycle cannot form, and the
             // arm is dead BY CONSTRUCTION rather than by anyone's assurance that no
             // caller does it. That is the "unreachable and ENFORCED" outcome the
             // review originally preferred, reached from the other direction: the
@@ -207,8 +356,7 @@ bool CChainState::AddBlockIndex(const uint256& hash, std::unique_ptr<CBlockIndex
 
             existing->pprev = pindex->pprev;
 
-            // ⚠️ THIS IS A FOURTH MEMBERSHIP MUTATOR, AND IT WAS UNMAINTAINED
-            // (round-5 seats, found independently by gpt6 and grok).
+            // ⚠️ THIS IS A FOURTH MEMBERSHIP MUTATOR, AND IT WAS UNMAINTAINED.
             //
             // Adoption CHANGES THE pprev GRAPH of a live map member. The adopted
             // parent has just gained a child, so it is no longer a leaf — but
@@ -218,7 +366,7 @@ bool CChainState::AddBlockIndex(const uint256& hash, std::unique_ptr<CBlockIndex
             // exists to close, reachable through the one mutator the maintenance
             // census missed.
             //
-            // gpt6's accepted sequence: insert P and X as parentless height-0
+            // The accepted sequence (the repro): insert P and X as parentless height-0
             // entries, then merge another X with unchanged height and work and
             // pprev = P. Every invariant above passes — the merge checks parent
             // PRESENCE, not the height relation — and low-work unpinned P is then
@@ -274,10 +422,10 @@ bool CChainState::AddBlockIndex(const uint256& hash, std::unique_ptr<CBlockIndex
     // Transfer ownership to map using move semantics
     CBlockIndex* praw = pindex.get();
     mapBlockIndex[hash] = std::move(pindex);
-    // PR #129 round 4: keep the evictable-leaf side index in step. This is
+    // Keep the evictable-leaf side index in step. This is
     // FOUR MAINTENANCE SITES, censused by SHAPE. This said "exactly TWO" three
     //     times and was wrong twice over -- it missed Cleanup()'s clear() (round-5
-    //     reader) and the merge arm's pprev adoption (round-5 seats). Both were found by
+    //     reader) and the merge arm's pprev adoption. Both were found by
     //     other people, and both were missed the same way: the original census looked for
     //     the two OPERATIONS someone had in mind rather than for every mutation.
     //     The grep that finds all four:
@@ -355,11 +503,84 @@ bool CChainState::GetBlockHeightByHash(const uint256& hash, int& heightOut) cons
     return true;
 }
 
+bool CChainState::GetBlockHeightAndChainWorkByHash(const uint256& hash, int& heightOut, uint256& chainWorkOut) const {
+    // Same shape as GetBlockHeightByHash: read and copy inside one lock scope.
+    std::lock_guard<std::recursive_mutex> lock(cs_main);
+
+    auto it = mapBlockIndex.find(hash);
+    if (it == mapBlockIndex.end() || it->second == nullptr) {
+        return false;
+    }
+    heightOut = it->second->nHeight;
+    chainWorkOut = it->second->nChainWork;
+    return true;
+}
+
 bool CChainState::HasBlockIndex(const uint256& hash) const {
     // CRITICAL-1 FIX: Acquire lock before accessing shared state
     std::lock_guard<std::recursive_mutex> lock(cs_main);
 
     return mapBlockIndex.count(hash) > 0;
+}
+
+CChainState::CheckpointAnchorState
+CChainState::GetCheckpointAnchorState(int nHeight, const uint256& hash) {
+    // Find the LOWEST shipped checkpoint at height >= nHeight, look up its
+    // block index, and require this hash to be its ancestor at nHeight
+    // (O(log n) via pskip). Pure lookup, no writes.
+    //
+    // The "checkpoint header not in mapBlockIndex yet"
+    // case is reported as INDETERMINATE rather than folded into a plain
+    // negative — see the chain.h doc comment. Without the distinction, reindex
+    // / pre-headers-sync silently turns the DFMP assume-valid skip off and a
+    // resulting false reject is written to disk as BLOCK_FAILED_VALID.
+    // GetBlockIndex takes cs_main and then RETURNS A
+    // RAW POINTER into mapBlockIndex. Dereferencing it after that lock is
+    // released — as pcp->GetAncestor() below does — races with
+    // EvictLowestWorkNotOnBestChain, which does mapBlockIndex.erase() under
+    // cs_main and frees the unique_ptr. Hold cs_main across the lookup and
+    // dereference. cs_main is
+    // recursive, so holding it across the whole body (including the nested
+    // GetBlockIndex acquisition) is safe and makes the lookup atomic with
+    // respect to eviction. This path is called from the async validation
+    // queue, which does not otherwise hold cs_main.
+    std::lock_guard<std::recursive_mutex> lock(cs_main);
+
+    if (!Dilithion::g_chainParams) {
+        return CheckpointAnchorState::NOT_ANCHORED;
+    }
+    const Dilithion::CCheckpoint* cpAbove = nullptr;
+    for (const auto& cp : Dilithion::g_chainParams->checkpoints) {
+        if (cp.nHeight >= nHeight &&
+            (!cpAbove || cp.nHeight < cpAbove->nHeight)) {
+            cpAbove = &cp;
+        }
+    }
+    if (!cpAbove) {
+        // Permanent, config-determined: no checkpoint can ever anchor this
+        // height on this network. Not a transient evidence gap.
+        return CheckpointAnchorState::NOT_ANCHORED;
+    }
+    const CBlockIndex* pcp = GetBlockIndex(cpAbove->hashBlock);
+    if (!pcp || pcp->nHeight != cpAbove->nHeight) {
+        // The anchoring checkpoint itself is not indexed (reindex, or headers
+        // sync has not reached it). Absence of evidence, not evidence of
+        // absence.
+        return CheckpointAnchorState::INDETERMINATE;
+    }
+    const CBlockIndex* anc = pcp->GetAncestor(nHeight);
+    if (anc == nullptr) {
+        // The checkpoint is indexed but its ancestry does not reach back to
+        // nHeight (partially-populated index). Also absence of evidence.
+        return CheckpointAnchorState::INDETERMINATE;
+    }
+    return anc->GetBlockHash() == hash ? CheckpointAnchorState::ANCHORED
+                                       : CheckpointAnchorState::NOT_ANCHORED;
+}
+
+bool CChainState::IsCheckpointAnchored(int nHeight, const uint256& hash) {
+    return GetCheckpointAnchorState(nHeight, hash) ==
+           CheckpointAnchorState::ANCHORED;
 }
 
 // Phase 6 PR6.1 (v1.5 §3.2 + Cursor v1.5+ A1): cap-eviction policy.
@@ -703,7 +924,7 @@ std::atomic<uint64_t>* MyEpochSlot()
         //
         // Twice now the wrong bound was the SAME error: naming the population as
         // "threads" when it is "threads that ever reached here". See
-        // lessons_learned.md, "A LEAK WHOSE BOUND IS STATED WRONGLY".
+        // the project's lessons-learned log, "A LEAK WHOSE BOUND IS STATED WRONGLY".
 
         // The hook retires the slot from the record it is GIVEN, so it never
         // reads a thread_local at teardown. Set BEFORE the t_epoch_slot cache, so
@@ -901,7 +1122,7 @@ void NoteIndexPointerResolved(uint64_t current_epoch)
         //
         // Found by the decorrelated reader while tracing the phantom, not by any
         // arm here. It survived because `live` became authoritative only in the
-        // round-5 fold and this branch was written before that; the count and the
+        // fold, and this branch was written before that; the count and the
         // flag were consistent when the count WAS the list.
         auto& u2 = Unregistered();
         EpochThreadRecord& me2 = MyEpochRecord();
@@ -1133,7 +1354,7 @@ bool CChainState::EpochQuiesce()
     // guard, not as a mechanism, and the F15 arm now asserts the unreachability
     // instead of pretending to exercise it.
     //
-    // Round-3 added the withdrawal here for a case round-4's fix removed. That is a
+    // Added the withdrawal here for a case an earlier fix removed. That is a
     // fold subsuming an earlier fold, which is worth noticing rather than leaving as
     // two fixes that look independent.
     ClearUnregisteredRecord();
@@ -1576,7 +1797,7 @@ void CChainState::LeafIndexOnErase(CBlockIndex* pgone)
 // ============================================================================
 // THE PIN CLAUSES AND THE RAW-POINTER LEDGER — PRESERVED, NOT DELETED.
 //
-// PR #129 round 4 replaced the build-the-whole-pinned-set evictor with the leaf
+// Replaced the build-the-whole-pinned-set evictor with the leaf
 // side index above. The CODE these comments annotated is gone; the REASONING is
 // not obsolete — IsLeafPinnedDirect implements exactly these four clauses,
 // reduced by the leaf lemma to direct tests, and the landmine ledger is a
@@ -1606,8 +1827,10 @@ void CChainState::LeafIndexOnErase(CBlockIndex* pgone)
     //
     //     HEADERS ALONE CANNOT, and the bound is a validity level, not a policy.
     //     Every `m_setBlockIndexCandidates.insert` in this file — grep it; there
-    //     are exactly two, one in the useNewPath arm of the connect path and one
-    //     in RecomputeCandidates() — is gated by IsBlockACandidateForActivation(),
+    //     are exactly three, two in the useNewPath arm of the connect path (the
+    //     arriving block, and the ACTIVE TIP, which is already on the active
+    //     chain and so already pinned by clause (a)) and one in
+    //     RecomputeCandidates() — is gated by IsBlockACandidateForActivation(),
     //     which requires `(nStatus & BLOCK_VALID_MASK) >= BLOCK_VALID_TRANSACTIONS`
     //     and says so explicitly: "Pre-validation BLOCK_VALID_HEADER entries are
     //     NOT candidates — they live in mapBlockIndex for fork visibility, not for
@@ -1632,7 +1855,7 @@ void CChainState::LeafIndexOnErase(CBlockIndex* pgone)
     //     ruled on the block. So the true cost is supplying PoW-valid BLOCK DATA
     //     at the fork point's difficulty.
     //
-    //     TWO CLAIMS REMOVED HERE, not softened (external panel round 3): "pinned
+    //     TWO CLAIMS REMOVED HERE, not softened: "pinned
     //     only TRANSIENTLY until activation resolves it" and "the difference
     //     between remotely exhaustible and not". Neither follows from these gates.
     //     The prune in RecomputeCandidates removes strictly-lower-work candidates
@@ -1653,7 +1876,7 @@ void CChainState::LeafIndexOnErase(CBlockIndex* pgone)
     //     does not exist on CChainState — best-header state lives in
     //     CHeadersManager — so the candidate set is the in-scope handle on it.
     //
-    //     ⚠️ CORRECTED (external panel, item 7). This used to add: "it transitively
+    //     ⚠️ CORRECTED. This used to add: "it transitively
     //     pins the best-header tip whenever that tip has a block-index entry (such
     //     a tip is, by construction, a candidate)." The parenthesis is FALSE, and
     //     the paragraph directly above is why: a candidate needs
@@ -1722,7 +1945,7 @@ void CChainState::LeafIndexOnErase(CBlockIndex* pgone)
     //     by-hash re-resolve, which remains the authoritative correctness path —
     //     but NOT for the reason this comment used to give.
     //
-    //     ⚠️ CORRECTED (external panel round 2). It read: "pinning guards against
+    //     ⚠️ CORRECTED. It read: "pinning guards against
     //     EVICTION, not against the AddBlockIndex flag-merge that can still
     //     destroy a specific unique_ptr and re-home the canonical pointer for a
     //     hash." AddBlockIndex does no such thing: its merge branch mutates the
@@ -1743,8 +1966,7 @@ void CChainState::LeafIndexOnErase(CBlockIndex* pgone)
     //     cs_main -> queue-mutex and never the reverse. The mapBlockIndex lookup
     //     and pprev walk below run under the cs_main we hold.
         // ⚠️ THE `continue` BELOW USED TO BE A HOLE, and the comment above used to
-        // claim it was not (external panel round 2: gpt6 HIGH, kimi MEDIUM, found
-        // independently). The walk starts at find(h), so a pending block that is
+        // claim it was not (review finding). The walk starts at find(h), so a pending block that is
         // NOT YET INDEXED — precisely the create-path case — pinned NOTHING: its
         // ancestor walk never ran and its parent stayed evictable. The create path
         // could therefore evict the very parent it was about to resolve. Safety
@@ -1796,9 +2018,8 @@ void CChainState::LeafIndexOnErase(CBlockIndex* pgone)
     //       Bitcoin Core these point at arbitrary per-peer fork tips — exactly
     //       evictable leaves. A future peer-manager port that wires them must
     //       pin or hash-re-lookup.
-    //   * node_state.h:23  QueuedBlock::pindex (via peers.h vBlocksInFlight) —
-    //       DEAD (sole writer MarkBlockAsInFlight has zero callers). Same
-    //       landmine if re-wired.
+    //   * (node_state.h QueuedBlock::pindex / peers.h vBlocksInFlight were DELETED
+    //       with the dead MarkBlockAsInFlight path in v4.6.0 lane D5.)
     //   * pnext (block_index.h:16) — SAFE: only ever set on active-chain nodes
     //       (all fully pinned by clause (a)), so it is intentionally NOT a
     //       landmine.
@@ -1875,7 +2096,7 @@ bool CChainState::LeafIndexMatchesBruteForce() const
         if (want_leaves.count(p) == 0) return false;
     }
 
-    // ORDER, NOT ONLY MEMBERSHIP (round-5 seats). The checks above compare the SET
+    // ORDER, NOT ONLY MEMBERSHIP. The checks above compare the SET
     // of leaves and would pass with the comparator returning anything consistent —
     // so a mutant that drops the (work, hash) tiebreak, or reverses the work
     // comparison, survives them. Order is the whole point of the structure: the
@@ -2009,7 +2230,7 @@ bool CChainState::EvictLowestWorkLeafNotPinned(size_t target_max) {
     // rather than quietly assumed to be zero.
     bool evicted_any = false;
 
-    // TEMPORARY EXCLUSION, NOT A SKIP-LIST (round-5 seats, gpt6 MEDIUM).
+    // TEMPORARY EXCLUSION, NOT A SKIP-LIST.
     //
     // The previous version kept pinned leaves IN m_evictableLeaves and restarted
     // iteration at begin() after every eviction, re-visiting and re-testing each
@@ -2025,7 +2246,7 @@ bool CChainState::EvictLowestWorkLeafNotPinned(size_t target_max) {
     // call can change it — and the entries are put back before returning, so the
     // set is unchanged as seen by anyone else. cs_main is held throughout, so no
     // other thread can observe the intermediate state.
-    // RAII, NOT A TRAILING LOOP (round-6, kimi LOW). Reinstatement used to be a
+    // RAII, NOT A TRAILING LOOP. Reinstatement used to be a
     // for-loop near the end of the function, with a ConsensusInvariant and several
     // allocations between the first exclusion and it. Any future throwing path in
     // that span would have left the excluded leaves permanently OUT of the index —
@@ -2195,7 +2416,7 @@ CBlockIndex* CChainState::FindFork(CBlockIndex* pindex1, CBlockIndex* pindex2) {
 // VDF Distribution: ShouldReplaceVDFTip
 // ---------------------------------------------------------------------------
 
-bool CChainState::ShouldReplaceVDFTip(CBlockIndex* pindexNew, const CBlock* pblockNew) const
+bool CChainState::ShouldReplaceVDFTip(CBlockIndex* pindexNew, const CBlock* pblockNew)
 {
     // Must have chain params with distribution enabled
     if (!Dilithion::g_chainParams) return false;
@@ -2227,15 +2448,35 @@ bool CChainState::ShouldReplaceVDFTip(CBlockIndex* pindexNew, const CBlock* pblo
 
     if (elapsed > gracePeriod) return false;
 
-    // Option C preflight: if we have block data, validate cooldown against
-    // simulated post-replacement tracker state before mutating chain state.
+    // Replacement preflight: if we have block data, judge the replacement
+    // BEFORE mutating chain state. On DilV / regtest this is the chain-derived
+    // rule on pindexNew's own ancestry (one function with ConnectTip and the
+    // miner); on Testnet() the legacy tracker simulation.
     if (pblockNew != nullptr) {
         std::string preflightErr;
-        if (g_node_context.cooldown_tracker &&
-            !CheckVDFReplacementPreflight(*pblockNew, pindexNew, pindexTip, pdb, pindexNew->nHeight,
-                                          *g_node_context.cooldown_tracker, preflightErr)) {
+        if (!VDFReplacementPreflight(pindexNew, *pblockNew, preflightErr)) {
             if (g_verbose.load(std::memory_order_relaxed))
                 std::cout << "[VDF Distribution] Replacement preflight rejected: " << preflightErr << std::endl;
+            return false;
+        }
+
+        // CASE25: the proof is checked BEFORE the tip is disconnected. The
+        // rules preflight above reads identity and window facts only; a
+        // sibling copied from the honest block with a lowered vdfOutput passes
+        // it. Without this gate the disconnect comes first and the proof is
+        // judged only inside ConnectTip, after the valid tip is already gone.
+        // A STATE_UNAVAILABLE decline records the candidate for re-activation
+        // (B4), as the Case 3b site does, and is not a verdict: nothing is
+        // stamped. A REJECT stamps the candidate here, as ConnectTip would.
+        // (Defence in depth: the gate's only unavailable source today is null
+        // chain parameters, which the check at the top of this function has
+        // already returned on.)
+        std::string gateErr;
+        bool gateUnavailable = false;
+        if (!VDFReplacementProofGate(pindexNew, *pblockNew, gateErr, &gateUnavailable)) {
+            if (g_verbose.load(std::memory_order_relaxed))
+                std::cout << "[VDF Distribution] Replacement proof gate declined: " << gateErr << std::endl;
+            if (gateUnavailable) NoteVDFFactRefusedTarget(pindexNew);
             return false;
         }
     }
@@ -2267,7 +2508,1134 @@ bool CChainState::MaybeAnchorVdfGrace(CBlockIndex* p) {
     return true;
 }
 
-bool CChainState::ActivateBestChain(CBlockIndex* pindexNew, const CBlock& block, bool& reorgOccurred) {
+// ---------------------------------------------------------------------------
+// DilV window cap / cooldown / consecutive rules (D-DIL-2026-09-24-4).
+// ---------------------------------------------------------------------------
+
+bool CChainState::ReadBlockForVDFFacts(const uint256& hash, CBlock& out) const {
+#ifdef DILITHION_TEST_HOOKS
+    if (m_testReadBlockOverride) {
+        return m_testReadBlockOverride(hash, out);
+    }
+#endif
+    return pdb != nullptr && pdb->ReadBlock(hash, out);
+}
+
+// The type test below is ONE predicate on both sides and in the version rule:
+// CBlockHeader::IsVDFBlock(). The index's header IS a CBlockHeader, and the
+// bytes are a CBlock, which is one (so bytes.IsVDFBlock() is the same member
+// function); IsBlockVersionValidAtHeight (consensus/pow.cpp) classifies with
+// header.IsVDFBlock() as well. Pinned here so neither side can drift onto a
+// look-alike test (fold round 6; round 5 read the CBlockIndex::nVersion mirror
+// with its own `>= VDF_VERSION`).
+static_assert(std::is_same<decltype(CBlockIndex::header), CBlockHeader>::value,
+              "the trusted type test reads the index's own CBlockHeader");
+static_assert(std::is_same<decltype(&CBlock::IsVDFBlock), bool (CBlockHeader::*)() const>::value,
+              "bytes.IsVDFBlock() must be CBlockHeader::IsVDFBlock(), never a CBlock override");
+
+VDFFactStatus CChainState::VerifyStoredBytesAgainstIndex(const CBlockIndex* pindex, const CBlock& bytes,
+                                                         std::string* why) {
+    // N1 (W fold round 5): whether these bytes must be a VDF block is decided
+    // by the TRUSTED side, never by the bytes: the index's own header, whose
+    // hash IS the key. Bytes of the other type under that key are therefore
+    // not the block. Before round 5, bytes.IsVDFBlock() chose whether they
+    // were checked at all.
+    //
+    // Fold round 6: the canonical predicate on the trusted header itself
+    // (pindex->header), not the nVersion mirror. Every production creation
+    // site fills both from one header (CBlockIndex(const CBlockHeader&)) and
+    // the DB load sets header.nVersion = nVersion (ReadBlockIndex), so they
+    // agree in production; the header is the field the key commits to.
+    const bool indexIsVDF = pindex->header.IsVDFBlock();
+    if (bytes.IsVDFBlock() != indexIsVDF) {
+        if (why) {
+            *why = indexIsVDF ? "stored body is not a VDF block, but the index (trusted) is: not the block behind the key"
+                              : "stored body is a VDF block, but the index (trusted) is not: not the block behind the key";
+        }
+        return VDFFactStatus::MISMATCH;
+    }
+    if (!indexIsVDF) {
+        // A legacy header behind the key, and legacy bytes: it hashes with
+        // RandomX and is not judged here, as before. On DilV and regtest
+        // (VDF-exclusive from genesis) no such block is ever connected; a
+        // legacy block ARRIVING there is the version rule's to reject, which
+        // this check must not pre-empt.
+        return VDFFactStatus::OK;
+    }
+    VDFBlockFact ignored;
+    const VDFFactStatus st = DeriveVDFBlockFact(bytes, pindex->GetBlockHash(), ignored, why);
+    if (st != VDFFactStatus::OK) return st;
+    // Duplicate-trailing-transaction check (fold round 6): the header re-hash
+    // and the merkle root above do not tell the block from a body that repeats
+    // some of its transactions (last-node duplication).
+    // Such bytes are not the block: ConnectTip's duplicate check would brand
+    // the honest index for them, and a disconnect would undo the wrong body.
+    // The duplicate-txid test is this tree's stand-in for Bitcoin Core's
+    // mutated-merkle flag (BuildMerkleRoot does not compute one; BUG #49), the
+    // same test AcceptVDFFactRepairBlock and ConnectTip apply. A fact derived
+    // from a twin is unaffected (same header, same coinbase), so the facts
+    // store keeps using DeriveVDFBlockFact alone.
+    CBlockValidator validator;
+    std::vector<CTransactionRef> txs;
+    std::string err;
+    if (!validator.DeserializeBlockTransactions(bytes, txs, err) ||
+        !validator.CheckNoDuplicateTransactions(txs, err)) {
+        if (why) *why = "body repeats a transaction (a CVE-2012-2459 twin of the block): " + err;
+        return VDFFactStatus::MISMATCH;
+    }
+    return VDFFactStatus::OK;
+}
+
+void CChainState::OnVDFFactFault(const CBlockIndex* pindex, VDFFactStatus status,
+                                 const std::string& why) const {
+    if (pindex == nullptr) return;
+    // N4 (W fold round 5): cs_main for the whole repair step. The erase below
+    // re-reads and re-verifies the CURRENT stored bytes and erases only bytes
+    // that are themselves verifiably not the block; AcceptVDFFactRepairBlock
+    // stores the honest bytes under cs_main as well, so the two cannot
+    // interleave between the re-read and the erase. Recursive: every caller in
+    // the node already holds it (ConnectTip, the replacement preflight,
+    // DisconnectTip, the reorg pre-checks, the redirect, the miner's policy
+    // check and the startup warm-up all evaluate under cs_main).
+    std::lock_guard<std::recursive_mutex> mainLock(cs_main);
+    const uint256 hash = pindex->GetBlockHash();
+    std::cerr << "[VDF-Facts] " << VDFFactStatusName(status) << " fact for block "
+              << hash.GetHex().substr(0, 16) << "... at height " << pindex->nHeight
+              << ": " << why << " -- the window rules refuse without a verdict (block stays "
+              << "retryable); re-fetching it" << std::endl;
+    m_vdfFacts.Forget(hash);
+
+    // Discard stored bytes that are verifiably NOT the block behind the key
+    // (e.g. a sibling body stored under a canonical hash), so this node never
+    // serves or reads them again. Re-read and re-verify first: a transient read
+    // never erases anything.
+    //
+    // BLOCK_HAVE_DATA is deliberately LEFT SET, for MISMATCH and MISSING alike
+    // (W fold round 2, red-team HIGH-1). ProcessNewBlock skips its arrival VDF
+    // preflight only for a hash whose index claims data, and that preflight's
+    // REJECT arm stamps BLOCK_FAILED_VALID on the existing index (plus
+    // InvalidateHeader). The body-commitment gate (BlockBodyCommitsToHeader,
+    // ProcessNewBlock) runs before any verdict that can stamp an index; the flag
+    // stays set as the second guard: the preflight cannot stamp an index whose
+    // data this node has claimed.
+    // The repaired bytes land through AcceptVDFFactRepairBlock, which the block
+    // handler consults before ProcessNewBlock and which never judges anything.
+    //
+    // UNVERIFIABLE is re-checked too: the facts store reports it for stored
+    // bytes with a legacy header, which under a key the trusted index says is
+    // a VDF block are not the block (N1). The re-check is the authority: it
+    // judges the bytes stored NOW (under cs_main, N4), never the copy the
+    // caller read earlier, so honest bytes are never erased.
+    if ((status == VDFFactStatus::MISMATCH || status == VDFFactStatus::UNVERIFIABLE) && pdb != nullptr) {
+        CBlock stored;
+        std::string again;
+        if (pdb->ReadBlock(hash, stored) &&
+            VerifyStoredBytesAgainstIndex(pindex, stored, &again) == VDFFactStatus::MISMATCH) {
+            if (pdb->EraseBlock(hash)) {
+                std::cerr << "[VDF-Facts] Erased the stored bytes under "
+                          << hash.GetHex().substr(0, 16) << "... (" << again << ")" << std::endl;
+            } else {
+                std::cerr << "[VDF-Facts] ERROR: could not erase the mismatched bytes under "
+                          << hash.GetHex().substr(0, 16) << "..." << std::endl;
+            }
+        }
+    }
+
+    // Record the awaited repair, then queue the re-fetch (at most once per 30 s
+    // per hash). The pending record is kept even when the re-fetch is
+    // rate-limited: it is what lets the arrival complete the repair.
+    std::lock_guard<std::mutex> lock(m_vdfRefetchMutex);
+    if (!m_vdfFactRepairPending.count(hash) && m_vdfFactRepairPending.size() >= kVDFFactRepairPendingMax) {
+        // Hard cap (N5): drop the lowest (oldest) awaited repair. With it go
+        // its queued request and its rate-limit stamp.
+        auto lowest = std::min_element(m_vdfFactRepairPending.begin(), m_vdfFactRepairPending.end(),
+            [](const auto& a, const auto& b) { return a.second.height < b.second.height; });
+        m_vdfRefetchQueue.erase(lowest->first);
+        m_vdfRefetchLastQueued.erase(lowest->first);
+        m_vdfFactRepairPending.erase(lowest);
+    }
+    m_vdfFactRepairPending[hash].height = pindex->nHeight;
+    const auto now = std::chrono::steady_clock::now();
+    auto last = m_vdfRefetchLastQueued.find(hash);
+    if (last != m_vdfRefetchLastQueued.end() && now - last->second < m_vdfRefetchInterval) {
+        return;
+    }
+    m_vdfRefetchLastQueued[hash] = now;
+    // Bounded: a binary that never drains the queue (no P2P re-fetch wired)
+    // keeps at most this many pending requests.
+    if (m_vdfRefetchQueue.size() < kVDFRefetchQueueMax) m_vdfRefetchQueue[hash] = pindex->nHeight;
+    if (m_vdfRefetchLastQueued.size() > 4096) {
+        for (auto it = m_vdfRefetchLastQueued.begin(); it != m_vdfRefetchLastQueued.end();) {
+            if (now - it->second > std::chrono::minutes(10)) it = m_vdfRefetchLastQueued.erase(it);
+            else ++it;
+        }
+        // Hard cap: still over after the age prune means many distinct hashes
+        // faulted inside ten minutes. Keep only the rate-limit stamps of repairs
+        // still awaited (at most 1024); a dropped stamp only lets its hash be
+        // requested again sooner.
+        if (m_vdfRefetchLastQueued.size() > 4096) {
+            for (auto it = m_vdfRefetchLastQueued.begin(); it != m_vdfRefetchLastQueued.end();) {
+                if (m_vdfFactRepairPending.count(it->first) == 0) it = m_vdfRefetchLastQueued.erase(it);
+                else ++it;
+            }
+        }
+    }
+}
+
+std::vector<CChainState::VDFRefetchRequest> CChainState::TakeVDFFactRefetchBatch() {
+    // Lock order: cs_main, then m_vdfRefetchMutex (as OnVDFFactFault under
+    // ConnectTip). cs_main only to see whether an awaited block still exists
+    // and is unjudged.
+    std::lock_guard<std::recursive_mutex> mainLock(cs_main);
+    std::lock_guard<std::mutex> lock(m_vdfRefetchMutex);
+    // B2 (W fold round 4): an awaited repair stays outstanding until its
+    // verified bytes arrive. Once its last request is a full interval old it is
+    // re-queued, whatever became of that request (send failure, peer gone, no
+    // reply). Nothing else re-arms a non-mining node's stalled repair.
+    const auto now = std::chrono::steady_clock::now();
+    for (auto it = m_vdfFactRepairPending.begin(); it != m_vdfFactRepairPending.end();) {
+        auto mi = mapBlockIndex.find(it->first);
+        const CBlockIndex* p = (mi == mapBlockIndex.end()) ? nullptr : mi->second.get();
+        if (p == nullptr || p->IsInvalid()) {
+            // Gone or judged: nothing will ever take these bytes.
+            m_vdfRefetchQueue.erase(it->first);
+            m_vdfRefetchLastQueued.erase(it->first);
+            it = m_vdfFactRepairPending.erase(it);
+            continue;
+        }
+        auto last = m_vdfRefetchLastQueued.find(it->first);
+        if (m_vdfRefetchQueue.count(it->first) == 0 && m_vdfRefetchQueue.size() < kVDFRefetchQueueMax &&
+            (last == m_vdfRefetchLastQueued.end() || now - last->second >= m_vdfRefetchInterval)) {
+            m_vdfRefetchQueue[it->first] = it->second.height;
+            m_vdfRefetchLastQueued[it->first] = now;
+        }
+        ++it;
+    }
+    // N6: each request carries its OWN attempt count, advanced here.
+    std::vector<VDFRefetchRequest> out;
+    out.reserve(m_vdfRefetchQueue.size());
+    for (const auto& q : m_vdfRefetchQueue) {
+        VDFRefetchRequest r;
+        r.hash = q.first;
+        r.height = q.second;
+        auto pi = m_vdfFactRepairPending.find(q.first);
+        if (pi != m_vdfFactRepairPending.end()) r.attempt = pi->second.attempts++;
+        out.push_back(r);
+    }
+    m_vdfRefetchQueue.clear();
+    return out;
+}
+
+std::vector<std::pair<uint256, int>> CChainState::TakeVDFFactRefetchRequests() {
+    std::vector<std::pair<uint256, int>> out;
+    for (const VDFRefetchRequest& r : TakeVDFFactRefetchBatch()) out.emplace_back(r.hash, r.height);
+    return out;
+}
+
+std::map<int, std::vector<uint256>> CChainState::AssignVDFRefetchPeers(
+    const std::vector<VDFRefetchRequest>& batch, const std::vector<int>& candidates, size_t want) {
+    // N6 (W fold round 5): rotation per REPAIR, not per batch. A batch-global
+    // round let a repair that appears only in every other batch meet the same
+    // peers each time (6 peers, 3 per round: rounds 0, 2, 4 all start at 0).
+    // A hash's k-th request starts at offset k * want, so its first
+    // ceil(n / want) requests reach all n peers whatever else is in flight.
+    std::map<int, std::vector<uint256>> perPeer;
+    for (const VDFRefetchRequest& r : batch) {
+        for (int peer : PickVDFRefetchPeers(candidates, want, r.attempt)) perPeer[peer].push_back(r.hash);
+    }
+    return perPeer;
+}
+
+std::vector<int> CChainState::PickVDFRefetchPeers(const std::vector<int>& candidates, size_t want,
+                                                  uint64_t round) {
+    std::vector<int> out;
+    if (candidates.empty() || want == 0) return out;
+    const size_t n = candidates.size();
+    const size_t take = std::min(want, n);
+    // Advance by `take` per round: consecutive rounds ask disjoint peers
+    // until the list wraps, so every peer is asked within ceil(n / take) rounds.
+    const size_t start = static_cast<size_t>((round * take) % n);
+    out.reserve(take);
+    for (size_t i = 0; i < take; ++i) out.push_back(candidates[(start + i) % n]);
+    return out;
+}
+
+size_t CChainState::VDFFactRefusedTargetCount() const {
+    std::lock_guard<std::recursive_mutex> lock(cs_main);
+    return m_vdfFactRefusedTargets.size();
+}
+
+bool CChainState::VDFFactRefusedTargetRecorded(const uint256& hash) const {
+    std::lock_guard<std::recursive_mutex> lock(cs_main);
+    return m_vdfFactRefusedTargets.count(hash) != 0;
+}
+
+#ifdef DILITHION_TEST_HOOKS
+void CChainState::SetTestVDFRefetchInterval(std::chrono::seconds interval) {
+    std::lock_guard<std::mutex> lock(m_vdfRefetchMutex);
+    m_vdfRefetchInterval = interval;
+}
+#endif
+
+size_t CChainState::VDFFactRepairPendingCount() const {
+    std::lock_guard<std::mutex> lock(m_vdfRefetchMutex);
+    return m_vdfFactRepairPending.size();
+}
+
+bool CChainState::AcceptVDFFactRepairBlock(const CBlock& block, uint256& hashOut) {
+    if (!VDFWindowRulesEnabled(Dilithion::g_chainParams) || !block.IsVDFBlock()) return false;
+    {
+        std::lock_guard<std::mutex> lock(m_vdfRefetchMutex);
+        if (m_vdfFactRepairPending.empty()) return false;
+    }
+    // The bytes' own identity: the pure header re-hash (a VDF header hashes
+    // cheaply), never a memo and never a borrowed key.
+    const uint256 hash = block.ComputeHash();
+    {
+        std::lock_guard<std::mutex> lock(m_vdfRefetchMutex);
+        if (m_vdfFactRepairPending.count(hash) == 0) return false;
+    }
+    // The body must BE the block behind the key: the same context-free checks
+    // ProcessNewBlock's body gate (BlockBodyCommitsToHeader) applies (merkle
+    // commitment, and the duplicate-trailing-transaction shapes the merkle check alone
+    // lets through). Anything
+    // else is not consumed here: it goes on to ProcessNewBlock unchanged, where
+    // the index still claims data, so no arrival verdict can land on this hash.
+    CBlockValidator validator;
+    std::vector<CTransactionRef> txs;
+    std::string err;
+    if (!validator.DeserializeBlockTransactions(block, txs, err) || txs.empty() ||
+        !validator.VerifyMerkleRoot(block, txs, err) ||
+        !validator.CheckNoDuplicateTransactions(txs, err) ||
+        !validator.CheckNoDoubleSpends(txs, err)) {
+        std::cerr << "[VDF-Facts] A body offered for " << hash.GetHex().substr(0, 16)
+                  << "... (repair pending) is not the block behind the key (" << err
+                  << "); not used for the repair" << std::endl;
+        return false;
+    }
+    std::lock_guard<std::recursive_mutex> lock(cs_main);
+    auto it = mapBlockIndex.find(hash);
+    if (it == mapBlockIndex.end() || it->second == nullptr || pdb == nullptr) return false;
+    CBlockIndex* pindex = it->second.get();
+    // A stamped index is refused here exactly as ProcessNewBlock's Phase 3
+    // refuses it: no re-validation of a judged block.
+    if (pindex->IsInvalid()) return false;
+    // Store only over absent or unusable bytes: bytes that already are this
+    // block are left exactly as they are.
+    CBlock stored;
+    VDFBlockFact ignored;
+    const bool storedGood = pdb->ReadBlock(hash, stored) &&
+                            DeriveVDFBlockFact(stored, hash, ignored) == VDFFactStatus::OK &&
+                            stored.vtx == block.vtx;
+    if (!storedGood && !pdb->WriteBlock(hash, block)) {
+        std::cerr << "[VDF-Facts] ERROR: could not store the repaired bytes of "
+                  << hash.GetHex().substr(0, 16) << "...; repair still pending" << std::endl;
+        return false;
+    }
+    if (!(pindex->nStatus & CBlockIndex::BLOCK_HAVE_DATA)) {
+        // The canonical receipt: BLOCK_HAVE_DATA and validity raised to
+        // TRANSACTIONS, as ProcessNewBlock's Phase 5 does.
+        pindex->MarkBlockReceived();
+        pdb->WriteBlockIndex(hash, *pindex);
+    }
+    std::cout << "[VDF-Facts] Repaired bytes stored for " << hash.GetHex().substr(0, 16)
+              << "... (height " << pindex->nHeight << ")" << std::endl;
+    // The pending record is consumed by ActivateBestChain on this block
+    // (TakeVDFFactRepairRedirect), which also records the fact.
+    hashOut = hash;
+    return true;
+}
+
+bool DeliverVDFFactRepairBlock(CChainState& chainstate, const CBlock& block, bool* tipMoved) {
+    if (tipMoved) *tipMoved = false;
+    uint256 hash;
+    if (!chainstate.AcceptVDFFactRepairBlock(block, hash)) return false;
+    // No lock is held ACROSS these calls, deliberately: ActivateBestChain takes
+    // cs_main itself and its TipNotifyDrain fires the tip callbacks after
+    // releasing it, which an outer cs_main here would defeat (P2P-14/15).
+    // Each accessor is synchronized on its own: GetBlockIndex and GetTip take
+    // cs_main internally. `before` is only compared by address.
+    //
+    // WHY `pindex` STAYS VALID ACROSS THE UNLOCKED GAP (B8). Block indexes ARE unlinked and freed while the node runs:
+    // EvictLowestWorkLeafNotPinned moves an evicted leaf into the graveyard and
+    // DrainGraveyard frees it. The free is epoch-gated: an entry is freed only
+    // once its unlink stamp is <= every registered participant's slot
+    // (DrainGraveyard's safe_epoch), and the evictor stamps each unlink with a
+    // NEW epoch, so an entry linked when this thread resolved it cannot be freed
+    // until this thread publishes a later epoch. This runs on the
+    // p2p-blocks-worker participant (CConnman::BlocksWorkerThread, declared in
+    // CConnman::Start), which checkpoints only at the top of its loop, between
+    // blocks; nothing between this resolve and the end of ActivateBestChain
+    // checkpoints, quiesces or opens an EpochOfflineScope (none is reachable
+    // from the block handler). Same contract and same shape as ProcessNewBlock's
+    // own resolve-then-ActivateBestChain on this thread. Pinned by
+    // deferred_reclamation_tests ("survival" / "gating": an entry resolved
+    // before its eviction stays readable, and a drain frees nothing, until the
+    // resolving thread checkpoints). The contract this call must keep: no
+    // epoch claim between GetBlockIndex and ActivateBestChain.
+    CBlockIndex* pindex = chainstate.GetBlockIndex(hash);
+    if (pindex == nullptr) return true;
+    const CBlockIndex* before = chainstate.GetTip();
+    bool reorg = false;
+    (void)chainstate.ActivateBestChain(pindex, block, reorg);
+    if (tipMoved) *tipMoved = (chainstate.GetTip() != before);
+    return true;
+}
+
+void CChainState::NoteVDFFactRefusedTarget(const CBlockIndex* pindex) {
+    // Caller holds cs_main.
+    if (pindex == nullptr) return;
+    const uint256 hash = pindex->GetBlockHash();
+    // Hard cap (N5), applied BEFORE the insert (fold round 6): a full book
+    // drops its lowest existing target to make room, so the target recorded
+    // NOW is always kept, even when it is the lowest. (Inserting first and
+    // then dropping the lowest discarded a new lowest target at once, exactly
+    // when the book was full.) A target already recorded takes no new room.
+    if (m_vdfFactRefusedTargets.count(hash) == 0 &&
+        m_vdfFactRefusedTargets.size() >= kVDFFactRefusedTargetsMax) {
+        auto lowest = std::min_element(m_vdfFactRefusedTargets.begin(), m_vdfFactRefusedTargets.end(),
+            [](const auto& a, const auto& b) { return a.second < b.second; });
+        m_vdfFactRefusedTargets.erase(lowest);
+    }
+    m_vdfFactRefusedTargets[hash] = pindex->nHeight;
+}
+
+bool CChainState::TakeVDFFactRepairRedirect(CBlockIndex*& pindexNew, const CBlock& arrived, CBlock& out) {
+    // Caller holds cs_main.
+    if (!VDFWindowRulesEnabled(Dilithion::g_chainParams) || pindexNew == nullptr || pindexTip == nullptr) {
+        return false;
+    }
+    const uint256 hash = pindexNew->GetBlockHash();
+    {
+        std::lock_guard<std::mutex> lock(m_vdfRefetchMutex);
+        if (m_vdfFactRepairPending.count(hash) == 0) return false;
+    }
+    // The awaited bytes must BE the block behind the key (re-hash + merkle);
+    // anything else leaves the repair pending.
+    std::string why;
+    if (m_vdfFacts.RecordFromBlock(pindexNew, arrived, nullptr, &why) != VDFFactStatus::OK) {
+        std::cerr << "[VDF-Facts] Bytes arriving for " << hash.GetHex().substr(0, 16)
+                  << "... are not the block behind the key (" << why << "); repair still pending"
+                  << std::endl;
+        return false;
+    }
+    {
+        // THIS hash's repair is done: its verified bytes are stored (the repair
+        // step stored them) and its fact is recorded. The obligation to
+        // re-activate what its absence stalled lives in m_vdfFactRefusedTargets
+        // and is NOT consumed here (below).
+        std::lock_guard<std::mutex> lock(m_vdfRefetchMutex);
+        m_vdfFactRepairPending.erase(hash);
+    }
+    // Re-aim at the refused target with the most work, if it has at least the
+    // work of the tip and of the repaired block itself (a repaired block that
+    // is the heaviest candidate is activated by the normal flow; one that is a
+    // prefix of a heavier refused target is connected on the way to it).
+    // "At least" rather than "more": a Case 2.5 / Case 3b replacement declined
+    // for want of a fact (B4), or refused because the tip's own bytes were not
+    // the tip (B5), has EQUAL work to the tip, and in the B5 case the repaired
+    // block IS the tip. Re-activating it re-runs that decision in full under
+    // the NORMAL rules (the grace window as it stands now, lower output, the
+    // rule): the redirect only RE-TRIGGERS evaluation; it grants nothing.
+    //
+    // RESIDUAL, accepted (fold round 6: round 5's first-arrival grace waiver
+    // and lowest-output ordering were reverted, COORD's ruling under
+    // convergence rule 4). One target is re-activated per landing: the most
+    // work, then map order among equal work (not necessarily the lowest output
+    // first). The arriving block is not chosen while another target qualifies;
+    // it takes the normal flow below only when none is chosen, or when the
+    // chosen target's bytes are unreadable or are not the block, and otherwise
+    // keeps its record for a later landing. Hence:
+    //  - EQUAL-WORK siblings at one height: a node whose repair lands after
+    //    the grace window keeps its tip where a node that had the fact inside
+    //    the window took the lower-output sibling. Both are valid and nothing
+    //    is stamped either way: a chain-selection tie-break, not a validity
+    //    split. The next block on either branch has strictly more work and
+    //    every node takes it (Case 3). Bound: equal-work tips can differ by one
+    //    block until the next block. The same difference exists with no fact
+    //    problem at all, between nodes that receive the sibling inside and
+    //    after the window.
+    //  - A recorded target with MORE work than the tip that is not chosen at
+    //    this landing (another was, and its activation failed or was decided
+    //    against) stays un-activated until a later landing or the next block
+    //    on its branch runs the normal flow: a delay bounded the same way, not
+    //    a split. (Unchanged from the code before round 5.)
+    CBlockIndex* best = nullptr;
+    for (auto it = m_vdfFactRefusedTargets.begin(); it != m_vdfFactRefusedTargets.end();) {
+        auto mi = mapBlockIndex.find(it->first);
+        CBlockIndex* p = (mi == mapBlockIndex.end()) ? nullptr : mi->second.get();
+        // Gone, judged since, without bytes, already on the active chain, or
+        // out-worked by the tip: nothing left to re-activate. (Only a rollback
+        // stop lowers the tip's work, and it records its old tip afresh.)
+        if (p == nullptr || p->IsInvalid() || !p->HaveData() ||
+            pindexTip->GetAncestor(p->nHeight) == p ||
+            ChainWorkGreaterThan(pindexTip->nChainWork, p->nChainWork)) {
+            it = m_vdfFactRefusedTargets.erase(it);
+            continue;
+        }
+        if (p != pindexNew && !ChainWorkGreaterThan(pindexNew->nChainWork, p->nChainWork) &&
+            (best == nullptr || ChainWorkGreaterThan(p->nChainWork, best->nChainWork))) {
+            best = p;
+        }
+        ++it;
+    }
+    if (best == nullptr) return false;
+    CBlock bytes;
+    if (!ReadBlockForVDFFacts(best->GetBlockHash(), bytes)) {
+        // B1: the target itself is now the missing fact. Route it through the
+        // same repair (re-fetch queued, repair recorded), so ITS arrival
+        // activates it; the refused-target record is kept.
+        std::cerr << "[VDF-Facts] Repair of " << hash.GetHex().substr(0, 16)
+                  << "... landed but the refused block " << best->GetBlockHash().GetHex().substr(0, 16)
+                  << "... cannot be read; its bytes are re-requested and it is re-activated "
+                  << "when they arrive" << std::endl;
+        OnVDFFactFault(best, VDFFactStatus::MISSING,
+                       "a refused target's bytes were unreadable when a repair landed");
+        return false;
+    }
+    // Connect side:
+    // these stored bytes become `block` for every case below, ConnectTip
+    // included, whose verdict gates (the version rule first) would brand the
+    // HONEST index for bytes that are not the block. Verified against the
+    // index first; bytes that are not the block take B1's route instead.
+    {
+        std::string notTheBlock;
+        const VDFFactStatus st = VerifyStoredBytesAgainstIndex(best, bytes, &notTheBlock);
+        if (st != VDFFactStatus::OK) {
+            OnVDFFactFault(best, st, "a refused target's stored bytes are not the block: " + notTheBlock);
+            return false;
+        }
+    }
+    // Consumed here, and put back by ActivateBestChain's VDFRedirectObligation
+    // unless this activation leaves the target on the active chain (or judged),
+    // or DECIDES it off the active chain (N7): a re-activation that FAILS keeps
+    // the obligation (B1); one that is decided (a tie-break declined on its
+    // merits, an invalid block on its path) ends it.
+    m_vdfFactRefusedTargets.erase(best->GetBlockHash());
+    std::cout << "[VDF-Facts] Repair of " << hash.GetHex().substr(0, 16) << "... (height "
+              << pindexNew->nHeight << ") landed; re-activating the block it stalled, "
+              << best->GetBlockHash().GetHex().substr(0, 16) << "... (height " << best->nHeight
+              << ")" << std::endl;
+    out = std::move(bytes);
+    pindexNew = best;
+    return true;
+}
+
+bool CChainState::VDFStoredBytesAreTheBlock(const CBlockIndex* pindex, const CBlock& bytes,
+                                            std::string& why) const {
+    // B5 (W fold round 4): DisconnectTip consumes the stored BODY (UndoBlock
+    // removes the outputs the body's transactions created, the identity undo
+    // reads its coinbase MIK, the mempool and wallet callbacks get its
+    // transactions). A sibling body stored under the key would undo the wrong
+    // block and corrupt the UTXO set. Bytes a disconnect is about to consume
+    // are therefore verified the way a fact is: header re-hash == key and the
+    // merkle commitment. On networks running the window rules a VDF header
+    // re-hashes cheaply; elsewhere (DIL, Testnet) nothing changes. A failure
+    // is a statement about this node's copy: the bytes are erased if verifiably
+    // wrong and re-fetched (OnVDFFactFault).
+    //
+    // N1 (fold round 5): WHETHER to verify is decided by the trusted index and
+    // the network rule (VerifyStoredBytesAgainstIndex), never by the bytes. Up
+    // to round 4 `!bytes.IsVDFBlock()` returned true here, so a body with a
+    // legacy (or flag-cleared) header under a VDF key skipped every check and
+    // was undone as the block.
+    why.clear();
+    if (!VDFWindowRulesEnabled(Dilithion::g_chainParams) || pindex == nullptr || pindex->nHeight <= 0) {
+        return true;
+    }
+    const VDFFactStatus st = VerifyStoredBytesAgainstIndex(pindex, bytes, &why);
+    if (st == VDFFactStatus::OK) return true;
+    OnVDFFactFault(pindex, st, "stored bytes a disconnect or reorg would consume: " + why);
+    return false;
+}
+
+bool CChainState::VDFWindowFactsAvailableForConnect(CBlockIndex* pindex, const CBlock& bytes,
+                                                    std::string& why) {
+    why.clear();
+    if (!VDFWindowRulesEnabled(Dilithion::g_chainParams) || pindex == nullptr ||
+        !bytes.IsVDFBlock() || pindex->nHeight <= 0) {
+        return true;
+    }
+    // ConnectTip's own gate: a block it would not judge needs no facts.
+    bool fIBD = false, fAnchored = false, fAnchorIndeterminate = false;
+    if (DFMPAssumeValidSkip(pindex, fIBD, fAnchored, fAnchorIndeterminate)) return true;
+    // Only availability is decided here. A REJECT is left to ConnectTip, the
+    // one site that brands it.
+    return EvaluateVDFWindowRulesForBlock(pindex, bytes, VDFWindowMode::CONSENSUS, why)
+           != VDFWindowVerdict::STATE_UNAVAILABLE;
+}
+
+bool CChainState::StopRollbackAtConsistentTip(CBlockIndex* failedReconnect, CBlockIndex* oldTip) {
+    // Caller holds cs_main. The disconnect/reconnect loop never assigns
+    // pindexTip (DisconnectTip / ConnectTip do not), so without this the tip
+    // would still name the old tip while the UTXO set sits below it.
+    //
+    // Crash ordering (B3): the pointer is written HERE, and the caller aborts
+    // the WAL only after that write succeeded. A crash between the two leaves
+    // the WAL on disk, so the restart refuses to adopt anything and asks for
+    // -reindex (InitializeWAL -> RequiresReindex); the pointer it would have
+    // read names the consistent tip anyway. The reverse order would open a
+    // window with no WAL and a pointer naming the old tip above the UTXO set.
+    // (Pinned by b3_crash_between_rollback_stop_pointer_and_wal_abort_is_fail_safe.)
+    CBlockIndex* const onChain = failedReconnect ? failedReconnect->pprev : nullptr;
+    std::cerr << "[Chain] ROLLBACK STOPPED at height " << (onChain ? onChain->nHeight : -1)
+              << ": block " << (failedReconnect ? failedReconnect->GetBlockHash().GetHex().substr(0, 16) : std::string("?"))
+              << "... could not be reconnected because a window-rule fact is unavailable on THIS "
+              << "node (STATE_UNAVAILABLE: not a verdict, nothing stamped). The chainstate is "
+              << "CONSISTENT at the block actually connected; the blocks above it stay retryable, "
+              << "the fact repair (re-fetch) is queued, and re-activation follows its arrival. "
+              << "This is not corruption; no reindex is needed." << std::endl;
+    pindexTip = onChain;
+    m_cachedHeight.store(onChain ? onChain->nHeight : -1, std::memory_order_release);
+    bool persisted = true;
+    if (onChain != nullptr && pdb != nullptr && !WriteBestBlockForRollbackStop(onChain->GetBlockHash())) {
+        persisted = false;
+        m_reorgWALHeldForBestBlock = true;
+        std::cerr << "[CRITICAL] Rollback stop: could not persist the best-block pointer at height "
+                  << onChain->nHeight << ". In-memory tip is CORRECT. The reorg WAL is KEPT, so a "
+                  << "restart takes the WAL recovery path instead of adopting the stale pointer. "
+                  << "The WAL is released by the next successful best-block write." << std::endl;
+    }
+    if (pindexTip != nullptr) NotifyTipUpdate(pindexTip);
+    NoteVDFFactRefusedTarget(oldTip);
+    return persisted;
+}
+
+bool CChainState::ReapplyTipAfterJudgedReplacement(CBlockIndex* pindexOldTip, bool walBegun) {
+    // Caller holds cs_main. Entry state: the old tip was disconnected and the tip
+    // is rewound to its parent (whose pointer write the caller attempted). The
+    // caller's reorg-WAL record (walBegun) was begun BEFORE the disconnect and
+    // is still open; this function does not begin, complete or abort a record:
+    // the caller settles it at its exit, whichever way this returns.
+    if (pindexOldTip == nullptr) return false;
+
+    CBlock oldBlock;
+    if (!ReadBlockForVDFFacts(pindexOldTip->GetBlockHash(), oldBlock)) {
+        // Nothing has been changed since the rewind: the chainstate is
+        // consistent at the parent. The re-fetch is queued (window-rule
+        // networks) and the old tip is re-activated when its bytes arrive; no
+        // rebuild is flagged.
+        std::cerr << "[Chain] Case 2.5 re-apply: cannot read the previous tip "
+                  << pindexOldTip->GetBlockHash().GetHex().substr(0, 16) << "... from disk. "
+                  << "The chainstate is CONSISTENT at its parent; nothing was rebuilt or wiped."
+                  << std::endl;
+        NoteVDFBytesUnreadableForReorg(pindexOldTip, pindexOldTip);
+        return false;
+    }
+
+    // Crash cover. ConnectTip commits the UTXO delta and the undo record before
+    // the best-block pointer is written, so without a marker a crash in between
+    // leaves the pointer at the parent and the UTXO set at the old tip, and
+    // nothing detects it. The replacement's record (walBegun), begun before its
+    // disconnect, is retargeted at the old tip and moved to the connect phase:
+    // a restart then refuses to adopt that state (InitializeWAL ->
+    // RequiresReindex). A record still held from an earlier failed pointer write
+    // covers the window too, and is left as it is.
+    const bool heldRecordCovers = !walBegun && m_reorgWAL && m_reorgWALHeldForBestBlock &&
+                                  m_reorgWAL->HasIncompleteReorg();
+    if (walBegun) {
+        const uint256 hOld = pindexOldTip->GetBlockHash();
+        if (!(m_reorgWAL->Retarget(hOld, {hOld}) && m_reorgWAL->EnterConnectPhase())) {
+            std::cerr << "[Chain] Case 2.5 re-apply: the reorg WAL could not be moved to the "
+                      << "connect phase for the previous tip " << hOld.GetHex().substr(0, 16)
+                      << "..., so it is NOT re-applied. The chainstate is CONSISTENT at its "
+                      << "parent; nothing was rebuilt or wiped." << std::endl;
+            return false;
+        }
+    }
+
+    // No cover, no re-apply. The window is covered only by the replacement's
+    // own record or by a record still held from a rollback stop. With neither
+    // (no WAL object) the legacy reorg aborts ("Failed to write reorg WAL -
+    // aborting"); so does this: stop at the consistent parent with nothing
+    // flagged. The old tip keeps its data and is retried when a later block
+    // extends it or arrives at this height.
+    if (!walBegun && !heldRecordCovers) {
+        std::cerr << "[Chain] Case 2.5 re-apply: no reorg WAL cover is available for the "
+                  << "previous tip " << pindexOldTip->GetBlockHash().GetHex().substr(0, 16)
+                  << "..., so it is NOT re-applied. The chainstate is CONSISTENT at its parent; "
+                  << "nothing was rebuilt or wiped. The block is retried when a later block "
+                  << "extends it or arrives at this height." << std::endl;
+        return false;
+    }
+
+    // skipValidation=true, as in the legacy Case 3 rollback: the block was
+    // validated when it first connected. ConnectTip still runs its proof gate
+    // and the window rules, and re-applies the UTXO delta and the undo data.
+    if (!ConnectTip(pindexOldTip, oldBlock, true)) {
+        // ConnectTip resets m_lastConnectVDFFactUnavailable on entry (B7), so it
+        // describes this call only. ConnectTip returns before it applies anything on every failure, so the
+        // UTXO set, the tip and the pointer are all still at the parent: a
+        // consistent chainstate. Leave the tip there, and say which of the four
+        // causes it was. None of them is a reason to wipe: the old tip keeps its
+        // data and is retried below. The record is NOT aborted here: whether the
+        // parent's pointer is on disk decides if it is completed or held, and the
+        // caller settles it (an abort here left a stale pointer with no record
+        // when the parent's pointer had never been written).
+        if (pindexOldTip->IsInvalid()) {
+            // A verdict on the old tip itself (now stamped): it is not retried.
+            std::cerr << "[Chain] Case 2.5 re-apply: ConnectTip JUDGED the previous tip invalid. "
+                      << "It is stamped; the chain stays at its parent, which is CONSISTENT. "
+                      << "Nothing was rebuilt or wiped; the next block on the best valid chain "
+                      << "moves the tip on." << std::endl;
+        } else if (m_lastConnectVDFFactUnavailable) {
+            // Not a verdict: a window-rule fact is missing on this node. The fact
+            // repair is queued by ConnectTip; re-activation of the old tip follows
+            // its arrival (TakeVDFFactRepairRedirect).
+            NoteVDFFactRefusedTarget(pindexOldTip);
+            std::cerr << "[Chain] Case 2.5 re-apply: the previous tip could not be connected again "
+                      << "because a window-rule fact is unavailable on THIS node (not a verdict). "
+                      << "The chainstate is CONSISTENT at its parent; nothing was rebuilt or wiped. "
+                      << "The block is re-activated when the fact repair arrives." << std::endl;
+        } else {
+            // Unjudged local fault (UTXO or I/O). ConnectTip has already fed the
+            // consecutive-failure counter (RecordUTXOFailure), so repeats still
+            // escalate to the activation halt.
+            std::cerr << "[Chain] Case 2.5 re-apply: the previous tip could not be connected again "
+                      << "WITHOUT being judged (a fault on THIS node, not a verdict on the block). "
+                      << "The chainstate is CONSISTENT at its parent; nothing was rebuilt or wiped "
+                      << "(CON-11). The block keeps its data and is retried when a later block "
+                      << "extends it or arrives at this height; repeated faults halt activation."
+                      << std::endl;
+        }
+        return false;
+    }
+
+    pindexTip = pindexOldTip;
+    m_cachedHeight.store(pindexOldTip->nHeight, std::memory_order_release);
+
+    if (!WriteBestBlockForRollbackStop(pindexOldTip->GetBlockHash())) {
+        // The pointer is not the re-applied tip while the UTXO set holds it: the
+        // caller's settle keeps the record, so a restart takes the recovery path.
+        // The next successful best-block write releases it.
+        std::cerr << "[CRITICAL] Case 2.5 re-apply: could not persist the re-applied tip. "
+                  << "In-memory tip and UTXO set are CORRECT; the on-disk pointer is not the "
+                  << "re-applied tip. DO NOT RESTART THIS NODE until the underlying fault is "
+                  << "fixed: the pointer is corrected by the next successful tip write. The "
+                  << "reorg WAL is KEPT, so a restart takes the WAL recovery path." << std::endl;
+    }
+
+    // The undo record is what the disconnect deleted and what a later reorg
+    // needs (the 2026-04-25 incident). If the re-apply did not restore it the
+    // chainstate is not one we can build on: last resort, the rebuild.
+    if (pUTXOSet != nullptr && !pUTXOSet->HasUndoData(pindexOldTip->GetBlockHash())) {
+        std::cerr << "[CRITICAL] Case 2.5 re-apply: the previous tip has no undo record after "
+                  << "the re-apply. Triggering auto_rebuild as the last resort." << std::endl;
+        FlagChainRebuild(ChainRebuildReason::ConnectTipFailure);
+    }
+
+    // Tip consumers are told by the caller, after it has settled the reorg-WAL
+    // record: the record is completed (or held) before any callback runs, as it
+    // was when this function completed it itself.
+    return true;
+}
+
+bool CChainState::WriteBestBlockForRollbackStop(const uint256& hash, CBlockchainDB* target) {
+    // The one best-block write in this class (the test override first, else
+    // `target`, else pdb). A write that lands is remembered in
+    // m_lastPersistedBestBlock, which is what the reorg-WAL settle reads (see
+    // chain.h).
+    bool ok = false;
+#ifdef DILITHION_TEST_HOOKS
+    if (m_testWriteBestBlockOverride) {
+        ok = m_testWriteBestBlockOverride(hash);
+    } else
+#endif
+    {
+        CBlockchainDB* const sink = target != nullptr ? target : pdb;
+        ok = sink != nullptr && sink->WriteBestBlock(hash);
+    }
+    if (ok) m_lastPersistedBestBlock = hash;
+    return ok;
+}
+
+void CChainState::SettleReorgWALAtTip(bool walBegun) {
+    // Caller holds cs_main. Without a WAL object, or with neither a record this
+    // call began nor one held from earlier, there is nothing to settle.
+    if (!m_reorgWAL) return;
+    if (!walBegun && !m_reorgWALHeldForBestBlock) return;
+
+    const bool tipPersisted =
+        pindexTip != nullptr && m_lastPersistedBestBlock == pindexTip->GetBlockHash();
+    if (tipPersisted) {
+        // The pointer names the tip the UTXO set holds: consistent. Completing
+        // the record also retires one held from an earlier failed write.
+        m_reorgWAL->CompleteReorg();
+        m_reorgWALHeldForBestBlock = false;
+        return;
+    }
+
+    // The pointer on disk is NOT the tip the UTXO set holds (or no write of it
+    // has landed): keep the record, so a restart refuses to adopt the stale
+    // pointer (InitializeWAL -> RequiresReindex) instead of finding no record.
+    // Nothing is wiped and no rebuild is flagged (CON-11). The next successful
+    // best-block write releases the record (ReleaseHeldReorgWAL).
+    m_reorgWALHeldForBestBlock = true;
+    std::cerr << "[CRITICAL] The best-block pointer could not be persisted at height "
+              << (pindexTip ? pindexTip->nHeight : -1) << ". In-memory tip and UTXO set are "
+              << "CORRECT; the on-disk pointer is not that tip. The reorg WAL is KEPT, so a "
+              << "restart refuses to adopt the stale pointer and asks for -reindex. Nothing is "
+              << "wiped. DO NOT RESTART THIS NODE until the underlying fault is fixed: the next "
+              << "successful best-block write releases the record." << std::endl;
+}
+
+void CChainState::SettleFailedReplacementAtParent(const CBlockIndex* parent, bool walBegun) {
+    // Caller holds cs_main. Only where there is a record to settle: a chainstate
+    // without a WAL object keeps its earlier behaviour exactly.
+    if (!m_reorgWAL) return;
+    if (parent != nullptr && m_lastPersistedBestBlock != parent->GetBlockHash()) {
+        // One more attempt: a transient fault that failed the pre-write and the
+        // rewind write may have cleared, and a landed write completes the record
+        // instead of holding it (a hold costs the operator a resync).
+        (void)WriteBestBlockForRollbackStop(parent->GetBlockHash());
+    }
+    SettleReorgWALAtTip(walBegun);
+}
+
+void CChainState::SettleDisconnectToHeightExit(CBlockchainDB& db, int totalDisconnected) {
+    // Caller holds cs_main; the open record (when there is a WAL object) is the
+    // one DisconnectToHeight began.
+    if (totalDisconnected <= 0) {
+        // Nothing was disconnected, so nothing this call did can have left the
+        // pointer behind the UTXO set (the entry released any held record, and
+        // the first pointer write comes after the first batch). The record is
+        // closed, as before.
+        if (m_reorgWAL) m_reorgWAL->AbortReorg();
+        return;
+    }
+
+    // Blocks were disconnected: the UTXO set holds pindexTip. Make the pointer
+    // name it. m_lastPersistedBestBlock answers whether a write of it already
+    // landed (a batch that ended on this tip), so a landed write is not
+    // repeated and a failed one is tried again, once.
+    if (pindexTip != nullptr && m_lastPersistedBestBlock != pindexTip->GetBlockHash()) {
+        const uint256 tipHash = pindexTip->GetBlockHash();
+        if (!WriteBestBlockForRollbackStop(tipHash, &db)) {
+            (void)WriteBestBlockForRollbackStop(tipHash, &db);
+        }
+    }
+    // Complete the record when the pointer names the tip; otherwise HOLD it, so
+    // a restart refuses to adopt the stale pointer. No wipe is flagged (CON-11).
+    SettleReorgWALAtTip(/*walBegun=*/true);   // no-op without a WAL object
+}
+
+void CChainState::SettleLegacyRollbackExit(CBlockIndex* onChain, const char* why) {
+    // Caller holds cs_main. The tail of StopRollbackAtConsistentTip (assign the
+    // tip, write its pointer, tell the consumers) with the retry of
+    // SettleDisconnectToHeightExit and a settle of the record instead of an
+    // unconditional abort.
+    std::cerr << "[Chain] CRITICAL: reorg rollback stopped: " << why << ". This is a fault on THIS "
+              << "node, not a verdict on any block. The chainstate is CONSISTENT at height "
+              << (onChain ? onChain->nHeight : -1) << "; the blocks above it keep their data and "
+              << "are retried by the next activation. Nothing is wiped." << std::endl;
+    pindexTip = onChain;                                                     // 55ed836f
+    m_cachedHeight.store(onChain ? onChain->nHeight : -1, std::memory_order_release);
+    if (onChain != nullptr && m_lastPersistedBestBlock != onChain->GetBlockHash()) {
+        const uint256 h = onChain->GetBlockHash();
+        if (!WriteBestBlockForRollbackStop(h)) (void)WriteBestBlockForRollbackStop(h);
+    }
+    SettleReorgWALAtTip(/*walBegun=*/true);   // no-op without a WAL object; HELD when the write failed
+    if (pindexTip != nullptr) NotifyTipUpdate(pindexTip);
+}
+
+bool CChainState::EnterReorgWALDisconnectPhase() {
+    // Caller holds cs_main; m_reorgWAL exists and this call's BeginReorg landed.
+    bool entered = false;
+#ifdef DILITHION_TEST_HOOKS
+    if (m_testEnterDisconnectPhaseOverride) {
+        entered = m_testEnterDisconnectPhaseOverride();
+    } else
+#endif
+    {
+        entered = m_reorgWAL->EnterDisconnectPhase();
+    }
+    if (entered) return true;
+
+    // BeginReorg wrote phase INITIALIZED, which a restart does not count as an
+    // incomplete reorg, so a reorg that went on from here would change the chain
+    // with no record a restart refuses. Nothing has changed yet: close the record
+    // (it is this call's own, so no held record is involved) and let the caller
+    // refuse. Left open it would be marked active and refuse every later reorg.
+    m_reorgWAL->AbortReorg();
+    std::cerr << "[Chain] ERROR: Failed to write reorg WAL (disconnect phase) - refusing the "
+              << "reorg; nothing was changed" << std::endl;
+    return false;
+}
+
+std::string CChainState::DescribeDisconnectToHeightFailure(int heightBefore) const {
+    std::lock_guard<std::recursive_mutex> lock(cs_main);
+    if (m_reorgWALHeldForBestBlock) {
+        return "the best-block pointer could not be persisted, so the reorg record is KEPT. "
+               "Do not restart until the underlying fault is fixed: a restart refuses to adopt "
+               "the stale pointer and asks for -reindex (a resync). Nothing was wiped.";
+    }
+    const int now = pindexTip != nullptr ? pindexTip->nHeight : -1;
+    if (now == heightBefore) {
+        return "nothing was changed (the chain, the best-block pointer and the reorg record are "
+               "as they were). No -reindex is needed: fix the cause named above and restart.";
+    }
+    return "it stopped part-way: the chainstate is consistent at height " + std::to_string(now) +
+           " and its best-block pointer is persisted. Nothing was wiped and no -reindex is "
+           "needed: fix the cause named above and restart.";
+}
+
+void CChainState::CloseRecordOfRefusedBegin() {
+    // Caller holds cs_main and has just had BeginReorg return false.
+    //
+    // BeginReorg returns false for two reasons that look alike. (a) A record is
+    // already active: nothing was touched, and the record is another
+    // operation's. (b) This call's own write failed after it marked its record
+    // active. Only (b) may be closed here. CompleteReorg (AbortReorg) deletes
+    // the file whatever it holds, so closing in case (a) destroyed the other
+    // operation's fail-stop marker (DisconnectToHeight releases cs_main between
+    // batches with its record open; a reorg that began in that gap was refused
+    // and then deleted the record under it).
+    //
+    // The test is the rule the record itself follows: a record may be closed
+    // only when a restart would not refuse it. HasIncompleteReorg() is true for
+    // a DISCONNECTING or CONNECTING record and for an unreadable file, and false
+    // for no file, COMPLETED and INITIALIZED. This call's own failed begin is
+    // INITIALIZED (CReorgWAL keeps the in-memory phase equal to the phase on
+    // disk), and so is a record a crash left between BeginReorg and
+    // EnterDisconnectPhase: that one is closed here too, as it always was,
+    // because it is marked active and would otherwise refuse every reorg of this
+    // process. A held record is never touched: its flag names it.
+    //
+    // Every phase an open record can be in while cs_main is released:
+    //   * DisconnectToHeight between batches (lock.unlock() in its loop):
+    //     DISCONNECTING, flag clear; kept by HasIncompleteReorg().
+    //   * a held record, between calls: DISCONNECTING or CONNECTING with the flag
+    //     set; kept by HasIncompleteReorg() and, as a second line, by the flag
+    //     (every hold is made at an exit that follows EnterDisconnectPhase, so
+    //     no held record is INITIALIZED).
+    //   * a record an exception unwound out of a reorg: DISCONNECTING or
+    //     CONNECTING, flag clear; kept by HasIncompleteReorg().
+    //   * a record a crash left in INITIALIZED, found at startup: closed.
+    // No other path releases cs_main with a record open (the only unlock of
+    // cs_main in this file is DisconnectToHeight's).
+    if (!m_reorgWAL) return;
+    if (m_reorgWALHeldForBestBlock) return;
+    if (m_reorgWAL->HasIncompleteReorg()) return;
+    m_reorgWAL->AbortReorg();
+}
+
+void CChainState::ReleaseHeldReorgWAL() {
+    // Caller holds cs_main.
+    if (!m_reorgWALHeldForBestBlock || pindexTip == nullptr) return;
+    if (!WriteBestBlockForRollbackStop(pindexTip->GetBlockHash())) return;
+    m_reorgWALHeldForBestBlock = false;
+    if (m_reorgWAL) m_reorgWAL->AbortReorg();
+    std::cerr << "[Chain] Best-block pointer persisted at height " << pindexTip->nHeight
+              << "; the reorg WAL held since a rollback stop is released." << std::endl;
+}
+
+void CChainState::NoteVDFBytesUnreadableForReorg(const CBlockIndex* pindex, const CBlockIndex* target) {
+    // Caller holds cs_main. A reorg that cannot read a block it must connect
+    // or disconnect is refused; on a network running the window rules that is
+    // the same condition as a missing fact, so it takes the same repair: the
+    // re-fetch is (re)queued on every such attempt (rate-limited per hash) and
+    // the target is re-activated when the bytes arrive. Without this, a single
+    // lost re-fetch left the node below the tip until a restart.
+    if (!VDFWindowRulesEnabled(Dilithion::g_chainParams) || pindex == nullptr) return;
+    OnVDFFactFault(pindex, VDFFactStatus::MISSING, "block bytes unreadable when a reorg needed them");
+    NoteVDFFactRefusedTarget(target);
+}
+
+bool CChainState::DFMPAssumeValidSkip(const CBlockIndex* pindex, bool& fIBD, bool& fAnchored,
+                                      bool& fAnchorIndeterminate) const {
+    fIBD = false;
+    fAnchored = false;
+    fAnchorIndeterminate = false;
+    const int assumeValidHeight = Dilithion::g_chainParams ?
+        Dilithion::g_chainParams->dfmpAssumeValidHeight : 0;
+    if (pindex == nullptr || !(assumeValidHeight > 0 && pindex->nHeight <= assumeValidHeight)) {
+        return false;
+    }
+    fIBD = g_node_context.sync_coordinator &&
+           g_node_context.sync_coordinator->IsInitialBlockDownload();
+    if (!fIBD) {
+        // GetCheckpointAnchorState is a pure lookup under cs_main; it is not
+        // declared const only because GetBlockIndex is not.
+        const CheckpointAnchorState anchorState = const_cast<CChainState*>(this)->
+            GetCheckpointAnchorState(pindex->nHeight, pindex->GetBlockHash());
+        fAnchored = (anchorState == CheckpointAnchorState::ANCHORED);
+        fAnchorIndeterminate = (anchorState == CheckpointAnchorState::INDETERMINATE);
+    }
+    return ConnectPathMaySkipDFMPChecks(pindex->nHeight, assumeValidHeight, fIBD, fAnchored);
+}
+
+VDFWindowVerdict CChainState::EvaluateVDFWindowRulesForBlock(const CBlockIndex* pindex,
+                                                             const CBlock& block,
+                                                             VDFWindowMode mode,
+                                                             std::string& why) const {
+    std::lock_guard<std::recursive_mutex> lock(cs_main);
+    why.clear();
+    if (!VDFWindowRulesEnabled(Dilithion::g_chainParams)) return VDFWindowVerdict::PASS;
+    // The rules judge VDF blocks only; a non-VDF block is PASS without a fact read.
+    if (!block.IsVDFBlock()) return VDFWindowVerdict::PASS;
+    if (pindex == nullptr) {
+        why = "no block index";
+        return VDFWindowVerdict::STATE_UNAVAILABLE;
+    }
+    if (pindex->nHeight <= 0) return VDFWindowVerdict::PASS;
+
+    // The candidate's own facts come from the bytes in hand, verified against
+    // the key: bytes that are not the block behind the hash are a statement
+    // about this node's copy, never a verdict on the block.
+    VDFBlockFact candidate;
+    std::string factWhy;
+    const VDFFactStatus st = m_vdfFacts.RecordFromBlock(pindex, block, &candidate, &factWhy);
+    if (st != VDFFactStatus::OK) {
+        why = std::string("candidate bytes ") + VDFFactStatusName(st) + ": " + factWhy;
+        OnVDFFactFault(pindex, st, factWhy);
+        return VDFWindowVerdict::STATE_UNAVAILABLE;
+    }
+    VDFWindowTrace trace;
+    const VDFWindowVerdict v = EvaluateVDFWindowRules(pindex->pprev, candidate,
+                                                      *Dilithion::g_chainParams, mode,
+                                                      m_vdfFacts, &trace);
+    why = trace.detail;
+    return v;
+}
+
+bool CChainState::VDFReplacementPreflight(CBlockIndex* pindexNew, const CBlock& block,
+                                          std::string& why, bool* unavailable) const {
+    if (unavailable) *unavailable = false;
+    if (!VDFWindowRulesEnabled(Dilithion::g_chainParams)) {
+        // Legacy tracker preflight (Testnet()); unchanged behaviour.
+        if (g_node_context.cooldown_tracker &&
+            !LegacyTrackerVDFReplacementPreflight(block, pindexNew, pindexTip, pdb,
+                                                  pindexNew->nHeight,
+                                                  *g_node_context.cooldown_tracker, why)) {
+            return false;
+        }
+        return true;
+    }
+    if (!block.IsVDFBlock() || pindexNew == nullptr || pindexNew->nHeight <= 0) return true;
+    // Same assume-valid gate as ConnectTip, on the candidate's own index.
+    bool fIBD = false, fAnchored = false, fAnchorIndeterminate = false;
+    if (DFMPAssumeValidSkip(pindexNew, fIBD, fAnchored, fAnchorIndeterminate)) return true;
+    // Judged on pindexNew's OWN ancestry: for Case 3b at depth >= 2 that is a
+    // side branch this node never connected, whose facts come from its stored
+    // bytes. No excludeHeight simulation, no pass on a failed read: anything
+    // but PASS declines the replacement. (Subsumes f8c866c2's intent: its four
+    // fail-open arms cannot exist here, because the walk reads verified facts
+    // and every read failure is STATE_UNAVAILABLE.)
+    std::string detail;
+    const VDFWindowVerdict v = EvaluateVDFWindowRulesForBlock(pindexNew, block,
+                                                              VDFWindowMode::CONSENSUS, detail);
+    if (v != VDFWindowVerdict::PASS) {
+        why = std::string("VDFReplacementPreflight: ") + VDFWindowVerdictName(v) + " -- " + detail;
+        if (unavailable && v == VDFWindowVerdict::STATE_UNAVAILABLE) *unavailable = true;
+        return false;
+    }
+    return true;
+}
+
+bool CChainState::VDFReplacementProofGate(CBlockIndex* pindexNew, const CBlock& block,
+                                          std::string& why, bool* unavailable) const {
+    if (unavailable) *unavailable = false;
+    if (pindexNew == nullptr) {
+        // No candidate to judge: decline (both callers have already used the
+        // candidate, so this does not arise today).
+        why = "VDFReplacementProofGate: no candidate";
+        return false;
+    }
+#ifdef DILITHION_TEST_HOOKS
+    // With ConnectTip stubbed the fixture blocks carry placeholder proofs, and
+    // the stub is what stands in for the verdict. Compiled out of production.
+    if (m_testProofGateUnavailable) {
+        why = "VDFReplacementProofGate: STATE_UNAVAILABLE -- forced by test";
+        if (unavailable) *unavailable = true;
+        return false;
+    }
+    if (m_testConnectTipOverride || m_testSkipReplacementProofGate) return true;
+#endif
+    if ((pindexNew->nStatus & CBlockIndex::BLOCK_FAILED_VALID) != 0) {
+        why = "candidate is already judged invalid";
+        return false;
+    }
+    // The same IBD input ConnectTip passes, so this gate never refuses a
+    // candidate ConnectTip would accept (and the assume-valid skip agrees).
+    const bool fIBD =
+        g_node_context.sync_coordinator &&
+        g_node_context.sync_coordinator->IsInitialBlockDownload();
+    std::string err;
+    const ConnectGateVerdict verdict = ConnectPathCheckVDF(
+        block, pindexNew->nHeight, block.hashPrevBlock, fIBD, err);
+    if (verdict == ConnectGateVerdict::PASS) return true;
+    if (verdict == ConnectGateVerdict::STATE_UNAVAILABLE) {
+        why = "VDFReplacementProofGate: STATE_UNAVAILABLE -- " + err;
+        if (unavailable) *unavailable = true;
+        return false;
+    }
+    why = "VDFReplacementProofGate: REJECT -- " + err;
+    std::cerr << "[Chain] Replacement candidate at height " << pindexNew->nHeight
+              << " REJECTED before any disconnect: VDF proof verification failed" << std::endl;
+    pindexNew->nStatus |= CBlockIndex::BLOCK_FAILED_VALID;
+    if (pdb != nullptr) {
+        pdb->WriteBlockIndex(pindexNew->GetBlockHash(), *pindexNew);
+    }
+    return false;
+}
+
+VDFWindowVerdict CChainState::EvaluateVDFProductionPolicy(const CBlock& candidate,
+                                                          std::string& why) const {
+    std::lock_guard<std::recursive_mutex> lock(cs_main);
+    why.clear();
+    if (!VDFWindowRulesEnabled(Dilithion::g_chainParams)) return VDFWindowVerdict::PASS;
+    // The template's OWN parent, resolved and used entirely under cs_main (no
+    // pointer leaves this scope). A same-height tip change does not abort the
+    // miner, so the current tip is not necessarily this block's parent.
+    auto it = mapBlockIndex.find(candidate.hashPrevBlock);
+    if (it == mapBlockIndex.end() || it->second == nullptr) {
+        why = "template parent is not indexed";
+        return VDFWindowVerdict::STATE_UNAVAILABLE;
+    }
+    const CBlockIndex* pprev = it->second.get();
+    VDFBlockFact fact;
+    fact.nTime = static_cast<int64_t>(candidate.nTime);
+    fact.hasMik = ExtractCoinbaseMIKIdentity(candidate, fact.mik);
+    VDFWindowTrace trace;
+    VDFWindowVerdict v = EvaluateVDFWindowRules(pprev, fact, *Dilithion::g_chainParams,
+                                                VDFWindowMode::PRODUCTION, m_vdfFacts, &trace);
+    if (v != VDFWindowVerdict::PASS) {
+        why = std::string("production policy: ") + trace.detail;
+        return v;
+    }
+    v = EvaluateVDFWindowRules(pprev, fact, *Dilithion::g_chainParams,
+                               VDFWindowMode::CONSENSUS, m_vdfFacts, &trace);
+    if (v != VDFWindowVerdict::PASS) {
+        why = std::string("consensus: ") + trace.detail;
+    }
+    return v;
+}
+
+void CChainState::WarmVDFWindowFacts(int& verified, int& failed) {
+    verified = 0;
+    failed = 0;
+    std::lock_guard<std::recursive_mutex> lock(cs_main);
+    if (!VDFWindowRulesEnabled(Dilithion::g_chainParams) || pindexTip == nullptr) return;
+    const int tipHeight = pindexTip->nHeight;
+    const int deepest = std::max(1, tipHeight - Dilithion::g_chainParams->vdfProductionCapLookback);
+    VDFBlockFact f;
+    for (const CBlockIndex* p = pindexTip; p != nullptr && p->nHeight >= deepest; p = p->pprev) {
+        if (m_vdfFacts.GetFact(p, f) == VDFFactStatus::OK) ++verified; else ++failed;
+    }
+    // Side branches near the tip: blocks with data that are not on the active
+    // chain, within MAX_REORG_DEPTH of the tip.
+    for (const auto& entry : mapBlockIndex) {
+        const CBlockIndex* p = entry.second.get();
+        if (p == nullptr || p->nHeight <= 0 ||
+            p->nHeight < tipHeight - Consensus::MAX_REORG_DEPTH) continue;
+        if (!(p->nStatus & CBlockIndex::BLOCK_HAVE_DATA)) continue;
+        if (p->IsInvalid()) continue;
+        if (pindexTip->GetAncestor(p->nHeight) == p) continue;
+        if (m_vdfFacts.GetFact(p, f) == VDFFactStatus::OK) ++verified; else ++failed;
+    }
+}
+
+bool CChainState::ActivateBestChain(CBlockIndex* pindexNew, const CBlock& arrivedBlock, bool& reorgOccurred) {
     // P2P-14/15: DECLARATION ORDER IS LOAD-BEARING. `drain` is declared BEFORE
     // the lock_guard, so C++ destroys it AFTER the guard — i.e. the tip
     // callbacks fire with cs_main already released, which is what breaks the
@@ -2279,6 +3647,29 @@ bool CChainState::ActivateBestChain(CBlockIndex* pindexNew, const CBlock& block,
     // CRITICAL-1 FIX: Acquire lock before accessing shared state
     // This protects pindexTip, mapBlockIndex, and all chain operations
     std::lock_guard<std::recursive_mutex> lock(cs_main);
+
+    // CON-11 (2026-09-09): FAIL-STOP. Repeated UNJUDGED UTXO failures have made
+    // this node untrustworthy for further activation, so it stops advancing
+    // rather than retrying forever against a broken disk.
+    //
+    // The alternative this replaces was to set the rebuild flag, which
+    // MaybeTriggerChainRebuild answers by writing the datadir-wipe marker — for
+    // failures the code itself labels "not a block verdict". Halting trades a
+    // destroyed chain for a stopped node, which is the trade CON-11 requires:
+    // a halted node is loud and recoverable, a wiped chain is neither.
+    //
+    // Cleared by RESTART — this latch is an in-memory atomic and is NOT
+    // persisted. ClearUTXORebuildFlag() exists as the programmatic clear but
+    // has no production caller today (verified 2026-09-09). So the recovery
+    // action is: fix the disk, restart. If the fault persists the node halts
+    // again — a restart loop, which is loud, bounded, and destroys nothing.
+    if (m_activation_halted.load()) {
+        std::cerr << "[Chain] activation HALTED — refusing to advance the chain after "
+                  << "repeated UTXO-layer failures on this node. Nothing has been deleted. "
+                  << "See the RECOVERY REQUIRED message above." << std::endl;
+        reorgOccurred = false;
+        return false;
+    }
 
     // Perf fix 2026-07-12: this function (and ConnectTip/MarkBlockAsFailed
     // it calls into) can flip nStatus/pprev on already-indexed entries
@@ -2293,6 +3684,54 @@ bool CChainState::ActivateBestChain(CBlockIndex* pindexNew, const CBlock& block,
         std::cerr << "[Chain] ERROR: ActivateBestChain called with nullptr" << std::endl;
         return false;
     }
+
+    // ============================================================
+    // DilV window-rule fact repair COMPLETES on arrival (W fold, MEDIUM 1).
+    // ============================================================
+    // A connect refused for an unavailable fact (STATE_UNAVAILABLE) queued a
+    // re-fetch of the block whose bytes were missing or wrong. When those bytes
+    // arrive they reach here as pindexNew — usually a block ALREADY on the
+    // active chain, which every case below treats as "valid but not best", so
+    // nothing would ever retry the block its absence stalled. Instead: record
+    // the fact from the arriving bytes (verified) and activate the most-work
+    // block that was refused for want of it. Everything below then runs on
+    // that target exactly as if it had just arrived (checkpoints included).
+    // No nesting: this is the same call, re-aimed before any case runs.
+    CBlock vdfRepairTargetBytes;
+    const bool vdfRepairRedirect =
+        TakeVDFFactRepairRedirect(pindexNew, arrivedBlock, vdfRepairTargetBytes);
+    const CBlock& block = vdfRepairRedirect ? vdfRepairTargetBytes : arrivedBlock;
+    // N7 (W fold round 5): set true right before a `return true` that leaves
+    // pindexNew off the active chain by a DECISION (the tie-break declined it
+    // on its merits, a block on its path is invalid, or it is not the best
+    // chain). Declared before the obligation, which reads it.
+    bool vdfDecidedOffChain = false;
+    // B1 (W fold round 4): the re-activation obligation is kept until it is
+    // met. On every FAILURE path of this call, a redirect target that did not
+    // end on the active chain (and was not judged) is recorded as refused
+    // again, so the next repair re-aims at it. A DECIDED outcome ends the
+    // obligation (N7): a target declined without a stamp (preflight REJECT,
+    // grace expired, not the best chain) is not re-recorded, so later repair
+    // arrivals do not re-run a full activation for it every time. The sites
+    // that refuse for want of a fact record the target themselves. Declared
+    // after `lock`, so it runs with cs_main still held.
+    struct VDFRedirectObligation {
+        CChainState& cs;
+        CBlockIndex* target;
+        const bool& decided;
+        ~VDFRedirectObligation() {
+            if (target != nullptr) {
+                try {
+                    const bool onActive = cs.pindexTip != nullptr &&
+                                          cs.pindexTip->GetAncestor(target->nHeight) == target;
+                    if (!onActive && !target->IsInvalid() && !decided) cs.NoteVDFFactRefusedTarget(target);
+                } catch (...) {
+                    // A destructor must not throw; losing the record only delays
+                    // the re-activation to the next fault on that branch.
+                }
+            }
+        }
+    } vdfRedirectObligation{*this, vdfRepairRedirect ? pindexNew : nullptr, vdfDecidedOffChain};
 
     // ============================================================
     // v4.1 — Three-tier checkpoint enforcement on legacy ABC path
@@ -2448,11 +3887,87 @@ bool CChainState::ActivateBestChain(CBlockIndex* pindexNew, const CBlock& block,
             // intermediate state.
             CBlockIndex* pindexOldTip = pindexTip;
 
+            // CASE25-P fold 2: the grace anchor as this call found it. A
+            // call that unwinds the chain for a block that is then judged
+            // invalid, and ends on the chain it started from, leaves the node
+            // where it was, so the VDF grace window is put back too (see the
+            // end of this block). The connects the call made on the way
+            // (MaybeAnchorVdfGrace) would otherwise restart the window.
+            const std::chrono::steady_clock::time_point entryVdfTipAcceptTime = m_vdfTipAcceptTime;
+            const int entryVdfTipAcceptHeight = m_vdfTipAcceptHeight;
+
+            // CASE25-P: the displaced chain must stay selectable. Core keeps
+            // the old tip a candidate by construction (PruneBlockIndexCandidates
+            // never drops the tip). Here the tip can be absent from the set (a
+            // block connected by the legacy path, or evicted and re-added),
+            // and without it a judged failure partway through a reorg would
+            // find nothing to fall back to. Re-selecting the old chain is how
+            // a judged failure is recovered below (ActivateBestChainStep
+            // returns with fInvalidFound set and this loop picks the best
+            // valid chain again), so make the precondition explicit. Idempotent,
+            // and gated by the same predicate as every other insert.
+            //
+            // The predicate is read ONCE, here, while the old tip is still the
+            // active tip: DisconnectTip clears the tip's BLOCK_VALID_CHAIN bit,
+            // which leaves a validity level below the candidate threshold for
+            // a block that was connected from level CHAIN or SCRIPTS (4 becomes
+            // 0, 5 becomes 1). A block at level TRANSACTIONS goes 3 to 7 on
+            // connect and back to 3 on disconnect, so it stays eligible.
+            // Restore-first (below) asks "was the starting tip eligible when
+            // the call began", and "has a verdict since stamped it" (IsInvalid),
+            // not the level.
+            const bool oldTipEligible =
+                pindexOldTip != nullptr && IsBlockACandidateForActivation(pindexOldTip);
+            if (oldTipEligible) {
+                m_setBlockIndexCandidates.insert(pindexOldTip);
+            }
+
+            // CASE25-P: set when a step judged a block invalid. From then on
+            // the tip may sit below where this call started (a judged failure
+            // after committed disconnects rewinds to a consistent point and
+            // the loop re-selects the best valid chain from there).
+            // lowestRewoundTo is the height the active chain was unwound to by
+            // any step of this call, so the blocks that were disconnected (and
+            // so need their undo record again) are exactly those above it.
+            bool sawVerdict = false;
+            int lowestRewoundTo = std::numeric_limits<int>::max();
+
             // Activation loop: try to activate the heaviest valid leaf;
             // if a ConnectTip fails (fInvalidFound), the failed leaf has
             // been marked + dropped, so we retry with the next-best.
             while (true) {
                 CBlockIndex* pindexMostWork = FindMostWorkChainImpl();
+
+                // CASE25-P fold 2: RESTORE FIRST after a verdict. When this
+                // call has judged a block, the chain it started from is still
+                // valid, and nothing is strictly heavier than it, the target
+                // is that chain's tip, not the selector's equal-work choice.
+                // Core's equal-work rule is "the chain that was active stays
+                // active" (the earlier sequence id), and the legacy rollback
+                // re-applies the displaced tip; the lottery ordering of F9
+                // only decides between candidates at ARRIVAL, and F10 closes
+                // that decision after the grace window. Without this, an
+                // equal-work sibling that was already stored as a candidate
+                // (refused earlier because the window had expired) is the
+                // selector's answer once the interim tip is its sibling's
+                // child, and the call ends on it. Stored siblings stay stored
+                // and wait for a heavier arrival. The target is gated like
+                // any other (chain-work gate, F10 with its exemption,
+                // checkpoint ancestry). A strictly heavier valid candidate,
+                // or a starting tip a verdict has since stamped, takes the
+                // ordinary path. So does a call whose tip never left the
+                // starting tip (a verdict before any disconnect, such as the
+                // proof gate declining a sibling): there is nothing to
+                // restore, and the ordinary selection judges the next
+                // candidate in the same call, as it did before.
+                if (sawVerdict && pindexTip != pindexOldTip && oldTipEligible &&
+                    !pindexOldTip->IsInvalid() &&
+                    (pindexOldTip->nStatus & CBlockIndex::BLOCK_HAVE_DATA) != 0 &&
+                    (pindexMostWork == nullptr ||
+                     !ChainWorkGreaterThan(pindexMostWork->nChainWork, pindexOldTip->nChainWork))) {
+                    pindexMostWork = pindexOldTip;
+                }
+
                 if (!pindexMostWork) break;
                 if (pindexMostWork == pindexTip) break;  // already at best
 
@@ -2491,9 +4006,39 @@ bool CChainState::ActivateBestChain(CBlockIndex* pindexNew, const CBlock& block,
                 //   * m_vdfTipAcceptHeight matches current tip height
                 //     (timestamp was anchored at this height).
                 //   * Elapsed > vdfLotteryGracePeriod.
+                //   * CASE25-P: the candidate is NOT the restoration of the
+                //     tip this call started from. Selecting that tip again
+                //     after a judged failure unwound it RESTORES the chain the
+                //     call began on; it does not replace a settled tip with a
+                //     later arrival, which is all the grace window protects.
+                //     The restoration is the target only after a verdict
+                //     (sawVerdict), so the exemption states that.
                 // When all conditions hold: KEEP current tip; do NOT replace.
+                //
+                // How the two CASE25-P pieces split the work after a verdict
+                // (the legacy path, which re-applies the displaced tip, and
+                // Core both end on the starting tip X):
+                //   * RESTORE FIRST (the selection above) covers WHICH
+                //     candidate is the target. A sibling Y of X that was
+                //     stored earlier (window expired, refused here) is a
+                //     candidate, and once Y's child is judged Y is the
+                //     selector's answer and also the interim tip; without
+                //     restore-first the loop ends on Y at the chain-tip
+                //     comparison above, never reaching this gate. It also
+                //     covers a judged plan that forked BELOW Y's parent
+                //     (the interim tip is then not Y's sibling and this gate
+                //     does not apply).
+                //   * THIS EXEMPTION covers WHETHER the gate may refuse that
+                //     target. When the interim tip is X's same-parent sibling
+                //     (equal work, anchored at X's height, window expired) the
+                //     conditions below all hold for the target X, and
+                //     without the exemption the node would stay on the
+                //     sibling that was connected for the judged plan.
+                // A candidate that is not the starting tip keeps the gate
+                // whether or not the tip has moved in this call.
                 if (pindexTip != nullptr &&
                     Dilithion::g_chainParams &&
+                    !(sawVerdict && pindexMostWork == pindexOldTip) &&
                     pindexMostWork->nHeight == pindexTip->nHeight &&
                     pindexMostWork->pprev == pindexTip->pprev &&
                     !pindexMostWork->header.vdfOutput.IsNull() &&
@@ -2551,22 +4096,109 @@ bool CChainState::ActivateBestChain(CBlockIndex* pindexNew, const CBlock& block,
                 }
 
                 bool fInvalidFound = false;
-                if (!ActivateBestChainStep(pindexMostWork, pblockShared, fInvalidFound)) {
+                CBlockIndex* const pindexTipBeforeStep = pindexTip;
+                if (!ActivateBestChainStep(pindexMostWork, pblockShared, fInvalidFound, pindexOldTip)) {
                     // Hard failure — abort entirely.
+                    //
+                    // CASE25-P (M1): if an earlier step of this call judged a
+                    // block, the chain was left at a consistent point other
+                    // than the one this call started at, and this failure is
+                    // the re-selection of the old chain not completing. The
+                    // node stops there; nothing is flagged or wiped, and the
+                    // cause was classified where it arose (unreadable bytes,
+                    // unavailable fact, unjudged fault: ActivateBestChainStep;
+                    // the old tip judged invalid does not reach here, it is
+                    // stamped and the loop settles on the best valid chain).
+                    // Tip consumers are told where the chain was left, once:
+                    // the step's own failure arms notify and queue the same
+                    // tip, so it is not queued twice.
+                    if (sawVerdict && pindexTip != nullptr && pindexTip != pindexOldTip &&
+                        (m_pendingTipNotifications.empty() ||
+                         m_pendingTipNotifications.back().hash != pindexTip->GetBlockHash())) {
+                        NotifyTipUpdate(pindexTip);
+                    }
                     return false;
                 }
                 if (fInvalidFound) {
                     // The leaf was marked failed; loop to try next-best.
+                    sawVerdict = true;
+                    // Did the step unwind the chain? Its starting tip is no
+                    // longer on the active chain exactly when it committed a
+                    // disconnect (a step that only extended, or declined
+                    // before touching anything, leaves its starting tip an
+                    // ancestor of the new one).
+                    if (pindexTipBeforeStep != nullptr &&
+                        (pindexTip == nullptr ||
+                         pindexTip->GetAncestor(pindexTipBeforeStep->nHeight) != pindexTipBeforeStep)) {
+                        CBlockIndex* const rewoundTo =
+                            pindexTip != nullptr ? FindFork(pindexTipBeforeStep, pindexTip) : nullptr;
+                        lowestRewoundTo = std::min(lowestRewoundTo, rewoundTo ? rewoundTo->nHeight : -1);
+                    }
                     continue;
                 }
                 // Activation succeeded — break and report.
                 break;
             }
 
+            // CASE25-P (M1): the one case that still flags a rebuild. A judged
+            // failure unwound the chain and the loop selected the old chain
+            // again, but a block it connected again has no undo record: a later
+            // reorg could not undo it, and the chainstate is not one this node
+            // can build on. (The same last resort as the legacy re-apply.)
+            // Anything else that leaves the tip elsewhere is a consistent
+            // stop and flags nothing. The walk is bounded by lowestRewoundTo
+            // (only blocks this call disconnected), and it needs a UTXO set to
+            // ask.
+            if (sawVerdict && pindexOldTip != nullptr && pindexTip == pindexOldTip &&
+                lowestRewoundTo != std::numeric_limits<int>::max() && pUTXOSet != nullptr) {
+                for (CBlockIndex* p = pindexOldTip; p != nullptr && p->nHeight > lowestRewoundTo; p = p->pprev) {
+                    if (!pUTXOSet->HasUndoData(p->GetBlockHash())) {
+                        // An absent record that a block above p on the re-connected
+                        // chain accounts for (its footer-valid record lists this
+                        // key) is not a reason to rebuild: the same rule the
+                        // integrity walks apply.
+                        std::vector<std::pair<int, uint256>> above;
+                        for (CBlockIndex* q = pindexOldTip; q != nullptr && q->nHeight > p->nHeight; q = q->pprev) {
+                            above.emplace_back(q->nHeight, q->GetBlockHash());
+                        }
+                        std::reverse(above.begin(), above.end());
+                        int gapReads = 0;
+                        bool gapAborted = false;
+                        if (pUTXOSet->IsRecordGapAccountedFor(p->nHeight, p->GetBlockHash(), above, gapReads, nullptr, gapAborted)) {
+                            continue;
+                        }
+                        std::cerr << "[CRITICAL] A judged failure unwound the chain and the previous "
+                                  << "chain was connected again, but block "
+                                  << p->GetBlockHash().GetHex().substr(0, 16) << "... at height "
+                                  << p->nHeight << " has no undo record afterwards. Triggering "
+                                  << "auto_rebuild as the last resort." << std::endl;
+                        FlagChainRebuild(ChainRebuildReason::ConnectTipFailure);
+                        break;
+                    }
+                }
+            }
+
+            // CASE25-P fold 2: the call began on pindexOldTip, judged a block,
+            // and ended on pindexOldTip again, so it changed nothing. The grace
+            // anchor is put back to what it was at entry: the blocks the call
+            // connected on the way (MaybeAnchorVdfGrace, ActivateBestChainStep)
+            // and the old chain's own re-connects (an old chain of more than
+            // one block re-anchors at each height) have moved it, and a window
+            // that restarts at the restored tip would let a stored sibling be
+            // adopted on the next call. The legacy path never writes the
+            // anchor on a rollback (its writes are at the Case 2 extension
+            // only), so its end state is this one. Anything else (a different
+            // tip) is a real move and keeps what the connects set.
+            if (sawVerdict && pindexOldTip != nullptr && pindexTip == pindexOldTip) {
+                m_vdfTipAcceptTime = entryVdfTipAcceptTime;
+                m_vdfTipAcceptHeight = entryVdfTipAcceptHeight;
+            }
+
             reorgOccurred = (pindexTip != pindexOldTip);
             if (pindexTip) {
                 NotifyTipUpdate(pindexTip);
             }
+            vdfDecidedOffChain = true;   // N7: chain selection decided (the obligation checks the tip first)
             return true;
         }
         // Else: fall through to the legacy path preserved below.
@@ -2586,7 +4218,7 @@ bool CChainState::ActivateBestChain(CBlockIndex* pindexNew, const CBlock& block,
 
         // Persist to database
         if (pdb != nullptr) {
-            pdb->WriteBestBlock(pindexNew->GetBlockHash());
+            (void)WriteBestBlockForRollbackStop(pindexNew->GetBlockHash());
         }
 
         return true;
@@ -2603,8 +4235,12 @@ bool CChainState::ActivateBestChain(CBlockIndex* pindexNew, const CBlock& block,
             return false;
         }
 
+        m_lastConnectVDFFactUnavailable = false;
         if (!ConnectTip(pindexNew, block)) {
             std::cerr << "[Chain] ERROR: Failed to connect block extending tip" << std::endl;
+            // Refused for a fact this node lacks: re-activated when the fact's
+            // repair arrives (see TakeVDFFactRepairRedirect).
+            if (m_lastConnectVDFFactUnavailable) NoteVDFFactRefusedTarget(pindexNew);
             return false;
         }
 
@@ -2624,7 +4260,29 @@ bool CChainState::ActivateBestChain(CBlockIndex* pindexNew, const CBlock& block,
 
         // Persist to database
         if (pdb != nullptr) {
-            bool success = pdb->WriteBestBlock(pindexNew->GetBlockHash());
+            // The return was captured and never tested since 2026-04-12 —
+            // `-Wunused-variable` has warned on every build since. A failed
+            // best-block write on the SUCCESS path leaves disk naming the
+            // PREVIOUS tip while memory and the UTXO set have both advanced,
+            // which is the same durability hole the fail-loud arm below exists
+            // to close, just on the other branch.
+            //
+            // Reported, NOT escalated: consistent with every other persist
+            // failure on this path. The write is retried by the next tip
+            // mutation, and wiping a datadir because one write failed is the
+            // harm CON-11 removes.
+            if (WriteBestBlockForRollbackStop(pindexNew->GetBlockHash())) {
+                // The pointer now names the true tip: a WAL held since a
+                // rollback stop that could not persist its tip is released.
+                ReleaseHeldReorgWAL();
+            } else {
+                std::cerr << "[CRITICAL] Case 2.5: failed to persist the new best-block after a "
+                          << "SUCCESSFUL connect at height " << pindexNew->nHeight
+                          << ". In-memory tip and UTXO set have advanced; the on-disk pointer "
+                          << "still names the previous tip. Do not restart until the underlying "
+                          << "fault is fixed — the pointer is corrected by the next successful "
+                          << "tip write." << std::endl;
+            }
         } else {
             std::cerr << "[Chain] ERROR: pdb is nullptr! Cannot write best block!" << std::endl;
         }
@@ -2636,6 +4294,11 @@ bool CChainState::ActivateBestChain(CBlockIndex* pindexNew, const CBlock& block,
     }
 
     // Case 2.5: VDF Distribution — competing VDF block at same height with lower output
+    // B4 (W fold round 4): a decline here for STATE_UNAVAILABLE (a fact this
+    // node lacks, not a verdict) always reaches Case 3b below (equal work, same
+    // height, lower output, inside the grace window), whose identical preflight
+    // records the candidate for re-activation when the fact's repair lands.
+    const bool candidateWasInvalid = pindexNew->IsInvalid();
     if (ShouldReplaceVDFTip(pindexNew, &block)) {
         if (g_verbose.load(std::memory_order_relaxed))
             std::cout << "[Chain] VDF DISTRIBUTION REPLACEMENT -- 1-block reorg" << std::endl;
@@ -2649,27 +4312,266 @@ bool CChainState::ActivateBestChain(CBlockIndex* pindexNew, const CBlock& block,
         // the useNewPath computation ~line 489); the new path is opt-in under
         // env-var=1 for burn-in (BLOCKER-#2 revert, ~line 466).
         //
-        // On Case 2.5 ConnectTip failure WITHOUT Patch B: m_chain_needs_rebuild
-        // is set and the caller (IBDCoordinator) writes the auto_rebuild marker.
-        // The wrapper script wipes the datadir and re-syncs. This is the
-        // architecturally-clean failure mode (operator-consent path preserved
-        // per plan §5.5) — Patch B's in-place rollback was a 2026-04-25
-        // incident-response hotfix; the new path's structure makes it
-        // unnecessary.
+        // CASE25 (v4.6.0): that retirement is reversed for a JUDGED failure.
+        // A sibling judged invalid is a verdict on the sibling, and the tip it
+        // displaced is re-applied from disk (ReapplyTipAfterJudgedReplacement,
+        // the legacy Case 3 rollback idiom). m_chain_needs_rebuild is now only
+        // the last resort when that re-apply itself fails. An UNJUDGED failure
+        // is unchanged: rewound, consistent, no wipe.
+
+        // HIGH-1 (red-team on 0c23e17a): capture the block that will actually
+        // be on-chain after the disconnect, BEFORE the disconnect runs. Needed
+        // by the fail-loud arm below to rewind the tip — DisconnectTip itself
+        // never assigns pindexTip.
+        CBlockIndex* const pindexOnChainAfterDisconnect =
+            (pindexTip != nullptr) ? pindexTip->pprev : nullptr;
+        // CASE25: the tip being replaced, kept so a JUDGED refusal of the
+        // replacement can re-apply it from its stored bytes.
+        CBlockIndex* const pindexOldTip = pindexTip;
+
+        // CASE25 (v4.6.0): CRASH COVER FOR THE WHOLE REPLACEMENT. One reorg-WAL
+        // record is begun here, BEFORE anything changes, and carried through the
+        // disconnect, the connect, the rewind and the re-apply. Every exit below
+        // ends in SettleReorgWALAtTip: the record is completed when the pointer
+        // on disk names the tip the UTXO set holds, and HELD when it does not, so
+        // a restart refuses to adopt a stale pointer (InitializeWAL ->
+        // RequiresReindex) instead of finding no record. This is the legacy
+        // reorg's and the port step's idiom (BeginReorg first; a refused begin
+        // refuses the reorg). It closes three windows: the disconnect-to-pointer
+        // window (the DisconnectTip below), the connect window of the
+        // replacement, and the exit where the parent's pointer was never written
+        // (a failed re-apply used to leave no record at all). No wipe anywhere:
+        // CON-11 forbids one on a failed write.
+        //
+        // A record held from an earlier failed pointer write is released first;
+        // if it cannot be, BeginReorg refuses and that held record is the cover.
+        // A chainstate without a WAL object (test-only: InitializeWAL always
+        // builds one in the node) proceeds uncovered, as the legacy reorg does.
+        ReleaseHeldReorgWAL();
+        bool walBegun = false;
+        if (m_reorgWAL) {
+            if (pindexOnChainAfterDisconnect != nullptr) {
+                const uint256 hOld = pindexOldTip->GetBlockHash();
+                const uint256 hNew = pindexNew->GetBlockHash();
+                walBegun = m_reorgWAL->BeginReorg(pindexOnChainAfterDisconnect->GetBlockHash(),
+                                                  hOld, hNew, {hOld}, {hNew}) &&
+                           m_reorgWAL->EnterDisconnectPhase();
+            }
+            const bool covered = walBegun ||
+                                 (m_reorgWALHeldForBestBlock && m_reorgWAL->HasIncompleteReorg());
+            if (!covered) {
+                // BeginReorg marks its record active before it writes, so a write
+                // that failed would leave the mark set and refuse every later
+                // reorg ("another reorg is already in progress"). Close what is
+                // this call's own; never a record that is open for another
+                // operation or held (see CloseRecordOfRefusedBegin).
+                CloseRecordOfRefusedBegin();
+                std::cerr << "[Chain] ERROR: Failed to write reorg WAL - the VDF replacement at "
+                          << "height " << pindexNew->nHeight << " is REFUSED before anything "
+                          << "changes (tip unchanged, nothing disconnected or stamped); it is "
+                          << "retried when a later block arrives." << std::endl;
+                return false;
+            }
+        }
 
         // Disconnect current tip
         if (!DisconnectTip(pindexTip)) {
             std::cerr << "[Chain] ERROR: Failed to disconnect tip for VDF replacement" << std::endl;
+            // DisconnectTip refused before changing anything: the tip, the UTXO
+            // set and the pointer are as they were, so the record this call began
+            // is closed (a record held from earlier stays).
+            if (walBegun) m_reorgWAL->AbortReorg();
+            // B5 / N2: DisconnectTip refuses stored bytes that are not the tip,
+            // or that it cannot read, before changing anything, and queues
+            // their repair. Record the replacement so that repair re-runs this
+            // decision (only then: a failure that queued no repair has nothing
+            // to wait for).
+            if (m_lastDisconnectVDFRepairQueued) NoteVDFFactRefusedTarget(pindexNew);
             return false;
         }
 
-        // Connect new block (shares same parent as old tip)
+        // ⚠️ CLOSE THE CRASH WINDOW (2026-09-09).
+        //
+        // `DisconnectTip` has just committed the UTXO rollback to the parent,
+        // and it does NOT write the best-block pointer. Until this write, the
+        // durable state is:
+        //
+        //     on disk:  best-block = the block we just rolled back
+        //     UTXO set: its parent
+        //
+        // The rewind below used to be the only thing that fixed that, and it
+        // runs only AFTER ConnectTip returns — so the torn state spanned the
+        // whole of ConnectTip: block read, full validation, UTXO apply. The
+        // slowest stretch in the path.
+        //
+        // Before this branch that was survivable by accident: the failure arm
+        // wrote the wipe marker unconditionally, so a restart rebuilt from
+        // genesis regardless. This branch deliberately removed that marker on
+        // the unjudged arm, which is correct — and it turned an accidentally
+        // healed window into a silent one. A power cut does not read
+        // "DO NOT RESTART THIS NODE".
+        //
+        // So persist the parent NOW, while it is the truth. On success the tail
+        // below overwrites it with the new tip; on failure the rewind re-writes
+        // the same value, which is idempotent. Deliberately does NOT touch
+        // pindexTip — the in-memory transition stays exactly where it was, so
+        // this is a pure durability narrowing and nothing else.
+        //
+        // A failure here is NOT escalated: we are one instruction past a
+        // successful disconnect and the in-memory state is still coherent.
+        // Wiping the datadir because a write failed is the harm CON-11 removes.
+        {
+            bool havePreSink = (pdb != nullptr);
+#ifdef DILITHION_TEST_HOOKS
+            if (m_testWriteBestBlockOverride) havePreSink = true;
+#endif
+            if (pindexOnChainAfterDisconnect != nullptr && havePreSink) {
+                const bool pre_ok = WriteBestBlockForRollbackStop(
+                    pindexOnChainAfterDisconnect->GetBlockHash());
+                if (!pre_ok) {
+                    std::cerr << "[CRITICAL] Case 2.5: could not persist the post-disconnect "
+                              << "best-block before attempting the connect. The crash window "
+                              << "this write exists to close is OPEN for the duration of "
+                              << "ConnectTip: on-disk best-block still names the rolled-back "
+                              << "block while the UTXO set is at its parent. Not escalating — "
+                              << "in-memory state is coherent and a failed write is not a "
+                              << "verdict on any block." << std::endl;
+                }
+            }
+        }
+
+        // Connect new block (shares same parent as old tip).
+        //
+        // CON-11 (MEDIUM-6, red-team on c2e95934): the rebuild is GATED on the
+        // same judged-predicate as the two exile sites. `FlagChainRebuild` makes
+        // the caller write the auto_rebuild marker and the wrapper WIPES THE
+        // DATADIR — the most permanent harm available in this tree. CON-11's
+        // invariant is that an UNJUDGED failure must never cause permanent harm,
+        // and this site was simply not enumerated by the contract: the
+        // sites-not-the-class shape that has now appeared four times here.
+        //
+        // A ConnectTip false is NOT evidence the block is bad. Its non-stamping
+        // exits are statements about THIS NODE — the BUG #277 ApplyBlock arm, the
+        // fail-closed null-pUTXOSet refusal, and CON-23's STATE_UNAVAILABLE. Any
+        // of those on a transient local fault used to wipe the operator's chain.
+        //
+        // Snapshot BEFORE the call, not after: "is stamped now" would also be
+        // true for a block stamped by an EARLIER attempt, so a pre-stamped block
+        // plus a node-state failure would wipe. (Red-team MEDIUM-5 names that
+        // exact conflation elsewhere; it is not reproduced here.)
+        //
+        // Consistent with PR #127's startup-time twin — "fail-loud on transient
+        // fault, never wipe" — same predicate, same posture, deliberately.
+        const bool wasJudgedBefore =
+            (pindexNew->nStatus & CBlockIndex::BLOCK_FAILED_VALID) != 0;
         if (!ConnectTip(pindexNew, block)) {
-            std::cerr << "[CRITICAL] Case 2.5 ConnectTip failed. "
-                      << "Triggering auto_rebuild (no in-place rollback — Patch B retired in PR5.4)."
-                      << std::endl;
-            // v4.3.3 F16: Case 2.5 ConnectTip failure → ConnectTipFailure cause.
-            FlagChainRebuild(ChainRebuildReason::ConnectTipFailure);
+            const bool judgedByThisCall =
+                !wasJudgedBefore &&
+                (pindexNew->nStatus & CBlockIndex::BLOCK_FAILED_VALID) != 0;
+
+            // ⚠️ EXTERNAL REVIEW — HOISTED OUT OF THE
+            // UNJUDGED ARM SO IT RUNS ON BOTH.
+            //
+            // The rewind below used to live only in the `else`. The judged arm
+            // set the rebuild flag and returned with pindexTip still pointing at
+            // the DISCONNECTED block while the UTXO set sat at its parent — the
+            // exact state this file's own comment calls "TERMINAL … strictly
+            // worse than the wipe".
+            //
+            // My reasoning for leaving it was "the wipe follows, so it is
+            // transient". That is WRONG, and the code says so a few lines up:
+            // the wipe is an operator-consent path — FlagChainRebuild writes a
+            // MARKER that a wrapper script consumes on the next restart. It is
+            // deferred, and it is declinable. Between the marker and the
+            // wrapper the node keeps running, and a MINING node in that window
+            // would build on a tip whose effects are missing from the UTXO set.
+            //
+            // Rewinding is correct on BOTH arms because it states a fact about
+            // what is on disk, not a verdict about the block: the disconnect
+            // happened either way. A consistent chainstate costs the wipe path
+            // nothing, and a hoist is preferable to a second copy — this is the
+            // "a fix aimed at a site leaves its sibling" shape, which this
+            // branch has now produced repeatedly, and two copies of a rewind
+            // is exactly how it recurs.
+            pindexTip = pindexOnChainAfterDisconnect;
+            m_cachedHeight.store(
+                pindexOnChainAfterDisconnect ? pindexOnChainAfterDisconnect->nHeight : -1,
+                std::memory_order_release);
+            {
+                bool haveBestBlockSink = (pdb != nullptr);
+#ifdef DILITHION_TEST_HOOKS
+                if (m_testWriteBestBlockOverride) haveBestBlockSink = true;
+#endif
+                if (pindexOnChainAfterDisconnect != nullptr && haveBestBlockSink) {
+                    const bool wbb_ok = WriteBestBlockForRollbackStop(
+                        pindexOnChainAfterDisconnect->GetBlockHash());
+                    if (!wbb_ok) {
+                        std::cerr << "[CRITICAL] Case 2.5: could not persist the rewound "
+                                  << "best-block. In-memory tip is CORRECT; the on-disk pointer "
+                                  << "is not the tip the UTXO set holds unless the pre-write "
+                                  << "landed. The write is tried once more at the exit, and if "
+                                  << "the pointer still is not the tip the reorg WAL is KEPT, so "
+                                  << "a restart refuses to adopt the stale pointer. Nothing is "
+                                  << "wiped." << std::endl;
+                    }
+                }
+            }
+            if (judgedByThisCall) {
+                // CASE25: the block was judged invalid, which is a verdict on
+                // the sibling and says nothing against the tip it displaced.
+                // That tip's bytes are on disk (only its undo data went), so
+                // re-apply it, as Bitcoin Core does (mark the block invalid,
+                // reconnect the best valid chain) and as the legacy Case 3
+                // rollback does. The candidate stays BLOCK_FAILED_VALID. Tip
+                // consumers are told the final tip once, not the interim parent.
+                if (ReapplyTipAfterJudgedReplacement(pindexOldTip, walBegun)) {
+                    // The tip is the old tip again: complete the record when its
+                    // pointer is on disk, hold it when it is not, then tell the
+                    // tip consumers (once, the final tip).
+                    SettleReorgWALAtTip(walBegun);
+                    NotifyTipUpdate(pindexTip);
+                    std::cerr << "[Chain] Case 2.5: the replacement at height "
+                              << pindexNew->nHeight << " was JUDGED INVALID; "
+                              << "the previous tip was connected again"
+                              << (NeedsChainRebuild()
+                                      ? ", but a rebuild is flagged (reported above)."
+                                      : " and re-applied from disk.")
+                              << std::endl;
+                    return false;
+                }
+                // The previous tip could not be re-applied (the cause is reported
+                // above). The chainstate is CONSISTENT at the rewound parent, so
+                // nothing is rebuilt: only the re-apply that succeeds but leaves
+                // no undo record flags the rebuild (inside the re-apply). The
+                // record is completed when the parent's pointer is on disk (one
+                // more attempt first) and HELD when it never was: an abort here
+                // used to leave a stale pointer with no record (F1).
+                SettleFailedReplacementAtParent(pindexTip, walBegun);
+                NotifyTipUpdate(pindexTip);
+                std::cerr << "[CRITICAL] Case 2.5 ConnectTip failed, the block was JUDGED "
+                          << "INVALID, and the previous tip could not be re-applied. "
+                          << "NOT triggering auto_rebuild: the tip has been rewound to the "
+                          << "block actually on-chain and the chainstate is CONSISTENT, one "
+                          << "block short. Nothing was wiped." << std::endl;
+            } else {
+                // The record is completed when the parent's pointer is on disk
+                // (one more attempt first) and HELD when it never was.
+                SettleFailedReplacementAtParent(pindexTip, walBegun);
+                NotifyTipUpdate(pindexTip);
+                // FAIL LOUD, WIPE NOTHING. The rewind that makes this safe now
+                // runs ABOVE, on both arms — see the hoist comment there. All
+                // that remains here is the operator-facing report.
+                std::cerr << "[CRITICAL] Case 2.5 ConnectTip failed WITHOUT judging the block "
+                          << "(height " << pindexNew->nHeight << "). This is a statement about "
+                          << "THIS NODE — unavailable state, I/O, or database — not evidence the "
+                          << "block is invalid. NOT triggering auto_rebuild: a datadir wipe is "
+                          << "not a remedy for a transient local fault (CON-11; mirrors PR #127's "
+                          << "startup-time posture). The tip has been REWOUND to the block that "
+                          << "is actually on-chain, so the chainstate is CONSISTENT and one block "
+                          << "short. OPERATOR ACTION IS REQUIRED: this node does not re-request a "
+                          << "block it already has, so it will recover only when a later block at "
+                          << "this height arrives — fix the fault reported above." << std::endl;
+            }
             return false;
         }
 
@@ -2679,14 +4581,38 @@ bool CChainState::ActivateBestChain(CBlockIndex* pindexNew, const CBlock& block,
         // Do NOT reset m_vdfTipAcceptTime — the grace window is anchored to
         // the FIRST block at this height, preventing infinite replacement chains.
 
-        if (pdb != nullptr) {
-            pdb->WriteBestBlock(pindexNew->GetBlockHash());
+        // The new tip's pointer. When it lands, the replacement's record (or a
+        // WAL held since a rollback stop that could not persist its tip) is
+        // completed (red-team r3-2); when it does not, the record is HELD, so a
+        // restart refuses to adopt the stale pointer. Before this, the failed
+        // write was dropped silently and the node ran uncovered. (A chainstate
+        // with neither a database nor a WAL object has nothing to persist or to
+        // settle; the node always has both.)
+        // One retry, as at every sibling exit (the legacy tail, the rollback
+        // helper, DisconnectToHeight): a hold costs the operator a resync, and
+        // a fault that failed this write may already have cleared.
+        if (pdb != nullptr || m_reorgWAL) {
+            const uint256 newTipHash = pindexNew->GetBlockHash();
+            if (!WriteBestBlockForRollbackStop(newTipHash)) {
+                (void)WriteBestBlockForRollbackStop(newTipHash);
+            }
         }
+        SettleReorgWALAtTip(walBegun);
 
         reorgOccurred = true;
         NotifyTipUpdate(pindexTip);
 
         return true;
+    }
+
+    // CASE25: the proof gate inside ShouldReplaceVDFTip just stamped this
+    // candidate. The old order (disconnect, then ConnectTip's verdict) made
+    // that a refused block and returned false; keep that result instead of
+    // letting the stamped block fall to the off-chain arms below, which report
+    // success for a valid orphan.
+    if (!candidateWasInvalid && pindexNew->IsInvalid()) {
+        vdfDecidedOffChain = true;   // N7: decided by a verdict, not a failure to retry
+        return false;
     }
 
     // Case 3: Competing chain - need to compare chain work
@@ -2729,18 +4655,51 @@ bool CChainState::ActivateBestChain(CBlockIndex* pindexNew, const CBlock& block,
                         if (g_verbose.load(std::memory_order_relaxed))
                             std::cout << "[VDF Distribution] Fork tiebreak: lower output but grace expired ("
                                       << elapsed << "s > " << gracePeriod << "s)" << std::endl;
+                        // N7 (fold round 6, shown at source): a DECIDED decline.
+                        // withinGrace = false skips both `if (withinGrace)`
+                        // blocks below, so this reaches `if (!vdfTiebreak)`,
+                        // which sets vdfDecidedOffChain before its return true:
+                        // a redirect target declined here is not re-recorded.
                         withinGrace = false;
                     }
                 }
 
                 if (withinGrace) {
                     std::string preflightErr;
-                    if (g_node_context.cooldown_tracker &&
-                        !CheckVDFReplacementPreflight(block, pindexNew, pindexTip, pdb, pindexNew->nHeight,
-                                                      *g_node_context.cooldown_tracker, preflightErr)) {
+                    // Same preflight as Case 2.5. Case 3b needs equal work and
+                    // height but NOT a shared parent, so at depth >= 2 pindexNew's
+                    // ancestry is a side branch: it is judged on THAT ancestry,
+                    // never on the current chain's window.
+                    bool preflightUnavailable = false;
+                    if (!VDFReplacementPreflight(pindexNew, block, preflightErr, &preflightUnavailable)) {
                         if (g_verbose.load(std::memory_order_relaxed))
                             std::cout << "[VDF Distribution] Fork tiebreak preflight rejected: "
                                       << preflightErr << std::endl;
+                        // B4: an unavailable fact is not a verdict; the repair
+                        // re-runs this tiebreak. A REJECT is not recorded.
+                        if (preflightUnavailable) NoteVDFFactRefusedTarget(pindexNew);
+                        withinGrace = false;
+                    }
+                }
+
+                // CASE25: the proof gate Case 2.5 runs, before the reorg
+                // disconnects anything. REJECT stamps the candidate; an
+                // unavailable rule is recorded for re-activation, not stamped.
+                if (withinGrace) {
+                    std::string gateErr;
+                    bool gateUnavailable = false;
+                    const bool gateCandidateWasInvalid = pindexNew->IsInvalid();
+                    if (!VDFReplacementProofGate(pindexNew, block, gateErr, &gateUnavailable)) {
+                        if (g_verbose.load(std::memory_order_relaxed))
+                            std::cout << "[VDF Distribution] Fork tiebreak proof gate declined: "
+                                      << gateErr << std::endl;
+                        if (gateUnavailable) NoteVDFFactRefusedTarget(pindexNew);
+                        if (!gateCandidateWasInvalid && pindexNew->IsInvalid()) {
+                            // Stamped just now: a refused block, as before the
+                            // gate existed (the reorg's ConnectTip refused it).
+                            vdfDecidedOffChain = true;
+                            return false;
+                        }
                         withinGrace = false;
                     }
                 }
@@ -2755,6 +4714,7 @@ bool CChainState::ActivateBestChain(CBlockIndex* pindexNew, const CBlock& block,
 
         if (!vdfTiebreak) {
             // Block is valid but not on best chain - it's an orphan
+            vdfDecidedOffChain = true;   // N7: decided, not a failure
             return true;  // Not an error - block is valid, just not best chain
         }
         // Fall through to reorg logic below (vdfTiebreak == true)
@@ -2865,6 +4825,7 @@ bool CChainState::ActivateBestChain(CBlockIndex* pindexNew, const CBlock& block,
         if (pindexCheck->IsInvalid()) {
             std::cout << "[Chain] Skipping reorg: block at height " << pindexCheck->nHeight
                       << " is marked invalid" << std::endl;
+            vdfDecidedOffChain = true;   // N7: decided, not a failure
             return true;  // Not an error - our chain is valid, fork is not
         }
     }
@@ -2892,10 +4853,26 @@ bool CChainState::ActivateBestChain(CBlockIndex* pindexNew, const CBlock& block,
         }
 
         if (!pdb->ReadBlock(pindexCheck->GetBlockHash(), blockCheck)) {
+            NoteVDFBytesUnreadableForReorg(pindexCheck, pindexNew);
             std::cerr << "[Chain] ERROR: Cannot load block for disconnect (PRE-VALIDATION FAILED)" << std::endl;
             std::cerr << "  Block: " << pindexCheck->GetBlockHash().GetHex() << std::endl;
             std::cerr << "  Height: " << pindexCheck->nHeight << std::endl;
             std::cerr << "  Aborting reorg - database may be corrupted" << std::endl;
+            return false;
+        }
+        // B5 (W fold round 4): the disconnect consumes this body, so it must
+        // BE the block behind the key, not merely be readable. Refused BEFORE
+        // anything changes; the wrong bytes are erased and re-fetched, and this
+        // target is re-activated when the honest bytes arrive.
+        std::string notTheBlock;
+        if (!VDFStoredBytesAreTheBlock(pindexCheck, blockCheck, notTheBlock)) {
+            NoteVDFFactRefusedTarget(pindexNew);
+            std::cerr << "[Chain] Reorg REFUSED before any change: the stored bytes of block "
+                      << pindexCheck->GetBlockHash().GetHex().substr(0, 16) << "... at height "
+                      << pindexCheck->nHeight << ", which the reorg must disconnect, are not that "
+                      << "block (" << notTheBlock << "). Not a verdict: nothing stamped, tip "
+                      << "unchanged; the bytes are re-fetched and the reorg retried when they arrive."
+                      << std::endl;
             return false;
         }
     }
@@ -2911,10 +4888,26 @@ bool CChainState::ActivateBestChain(CBlockIndex* pindexNew, const CBlock& block,
 
         CBlock blockCheck;
         if (!pdb->ReadBlock(pindexCheck->GetBlockHash(), blockCheck)) {
+            NoteVDFBytesUnreadableForReorg(pindexCheck, pindexNew);
             std::cerr << "[Chain] ERROR: Cannot load block for connect (PRE-VALIDATION FAILED)" << std::endl;
             std::cerr << "  Block: " << pindexCheck->GetBlockHash().GetHex() << std::endl;
             std::cerr << "  Height: " << pindexCheck->nHeight << std::endl;
             std::cerr << "  Aborting reorg - missing block data" << std::endl;
+            return false;
+        }
+        // ConnectTip judges these stored
+        // bytes, and its verdict gates (the version rule first) brand the
+        // index. Bytes that are not the block must never be judged as it:
+        // refused before any change, erased, re-fetched, the target kept.
+        std::string notTheBlock;
+        if (!VDFStoredBytesAreTheBlock(pindexCheck, blockCheck, notTheBlock)) {
+            NoteVDFFactRefusedTarget(pindexNew);
+            std::cerr << "[Chain] Reorg REFUSED before any change: the stored bytes of block "
+                      << pindexCheck->GetBlockHash().GetHex().substr(0, 16) << "... at height "
+                      << pindexCheck->nHeight << ", which the reorg must connect, are not that "
+                      << "block (" << notTheBlock << "). Not a verdict: nothing stamped, tip "
+                      << "unchanged; the bytes are re-fetched and the reorg retried when they arrive."
+                      << std::endl;
             return false;
         }
     }
@@ -2922,6 +4915,50 @@ bool CChainState::ActivateBestChain(CBlockIndex* pindexNew, const CBlock& block,
     if (g_verbose.load(std::memory_order_relaxed)) {
         std::cout << "[Chain] Pre-validation passed: all " << (disconnectBlocks.size() + connectBlocks.size())
                   << " blocks loadable" << std::endl;
+    }
+
+    // ============================================================================
+    // DilV window-rule FACTS of the NEW branch, pre-checked like the bytes
+    // above (W fold, MEDIUM 2).
+    // ============================================================================
+    // ConnectTip judges the window rules on every connect of this reorg
+    // (skipValidation=true included). A new-branch block whose facts this node
+    // cannot read would be refused with STATE_UNAVAILABLE part-way through,
+    // after the old branch was already disconnected, and the rollback reconnect
+    // needs the same shared ancestry. So decide availability for every block
+    // of the new branch BEFORE anything is disconnected: a missing fact refuses
+    // the reorg cleanly (tip untouched, nothing stamped, repair queued by the
+    // fault hook, the target re-activated when the repair arrives).
+    //
+    // The OLD branch's window-rule FACTS are deliberately not pre-checked: an
+    // old-branch fact problem (e.g. a hole in its lookback) must not stop the
+    // node leaving that branch for a valid heavier one. (The bytes of the
+    // blocks it disconnects are a different matter: DisconnectTip consumes
+    // them, so they are verified above, B5.) If the new branch then fails and
+    // the rollback reconnect meets such a fact, the rollback stops at a
+    // consistent tip (StopRollbackAtConsistentTip) instead.
+    // Verdicts are NOT decided here; a REJECT is still branded by ConnectTip.
+    {
+        if (VDFWindowRulesEnabled(Dilithion::g_chainParams)) {
+            auto refuse = [&](CBlockIndex* p, const std::string& why) {
+                std::cerr << "[Chain] Reorg REFUSED before any change: the window rules cannot be "
+                          << "evaluated for block " << p->GetBlockHash().GetHex().substr(0, 16)
+                          << "... at height " << p->nHeight << " (" << why << "). Not a verdict: "
+                          << "nothing stamped, tip unchanged, fact repair queued; the reorg is "
+                          << "retried when the repair arrives." << std::endl;
+                NoteVDFFactRefusedTarget(pindexNew);
+            };
+            std::string why;
+            for (CBlockIndex* p : connectBlocks) {
+                CBlock bytes;
+                const CBlock* pbytes = &block;
+                if (p != pindexNew) {
+                    if (pdb == nullptr || !pdb->ReadBlock(p->GetBlockHash(), bytes)) { refuse(p, "bytes unreadable"); return false; }
+                    pbytes = &bytes;
+                }
+                if (!VDFWindowFactsAvailableForConnect(p, *pbytes, why)) { refuse(p, why); return false; }
+            }
+        }
     }
 
     // ============================================================================
@@ -2940,12 +4977,25 @@ bool CChainState::ActivateBestChain(CBlockIndex* pindexNew, const CBlock& block,
         connectHashes.push_back(pblockindex->GetBlockHash());
     }
 
+    // A rollback stop that could not persist its tip holds the WAL. Release it
+    // if the pointer write now succeeds. If it still fails the WAL stays ACTIVE
+    // and BeginReorg below refuses ("another reorg is already in progress",
+    // CReorgWAL::BeginReorg's m_active guard): no reorg begins over a held WAL,
+    // nothing is disconnected or stamped, and the attempt stays retryable. The
+    // held record is not overwritten. (B3; pinned by
+    // b3_reorg_is_refused_while_a_held_wal_cannot_be_released.)
+    ReleaseHeldReorgWAL();
     if (m_reorgWAL) {
         if (!m_reorgWAL->BeginReorg(pindexFork->GetBlockHash(),
                                      pindexTip->GetBlockHash(),
                                      pindexNew->GetBlockHash(),
                                      disconnectHashes,
                                      connectHashes)) {
+            // A write that failed leaves its record marked active; close that
+            // one, so it cannot refuse every later reorg in this process. A
+            // record that is held, or open for another operation, is the reason
+            // for the refusal and must stay (see CloseRecordOfRefusedBegin).
+            CloseRecordOfRefusedBegin();
             std::cerr << "[Chain] ERROR: Failed to write reorg WAL - aborting" << std::endl;
             return false;
         }
@@ -2957,9 +5007,12 @@ bool CChainState::ActivateBestChain(CBlockIndex* pindexNew, const CBlock& block,
 
     // Disconnect old chain
 
-    // P1-4: Enter disconnect phase in WAL
+    // P1-4: Enter disconnect phase in WAL. A failed write refuses the reorg
+    // before anything is disconnected (see EnterReorgWALDisconnectPhase).
     if (m_reorgWAL) {
-        m_reorgWAL->EnterDisconnectPhase();
+        if (!EnterReorgWALDisconnectPhase()) {
+            return false;
+        }
     }
     size_t disconnectedCount = 0;
     for (size_t i = 0; i < disconnectBlocks.size(); ++i) {
@@ -2971,6 +5024,9 @@ bool CChainState::ActivateBestChain(CBlockIndex* pindexNew, const CBlock& block,
         if (!DisconnectTip(pindexDisconnect)) {
             std::cerr << "[Chain] ERROR: Failed to disconnect block during reorg at height "
                       << pindexDisconnect->nHeight << std::endl;
+            // N2: the bytes went bad after the pre-validation; their repair is
+            // queued, so keep the target for re-activation when it lands.
+            if (m_lastDisconnectVDFRepairQueued) NoteVDFFactRefusedTarget(pindexNew);
 
             // ROLLBACK: Reconnect all blocks we already disconnected
             std::cerr << "[Chain] ROLLBACK: Reconnecting " << disconnectedCount << " blocks..." << std::endl;
@@ -2982,29 +5038,39 @@ bool CChainState::ActivateBestChain(CBlockIndex* pindexNew, const CBlock& block,
                 // Since we pre-validated all blocks exist, if ReadBlock fails here,
                 // it indicates database corruption or disk failure.
                 if (pdb == nullptr) {
-                    std::cerr << "[Chain] CRITICAL: No database during rollback! Chain state corrupted!" << std::endl;
+                    std::cerr << "[Chain] CRITICAL: No database during rollback!" << std::endl;
                     std::cerr << "  Failed at block: " << pindexReconnect->GetBlockHash().GetHex() << std::endl;
-                    std::cerr << "  RECOVERY REQUIRED: Restart node with -reindex" << std::endl;
-                    if (m_reorgWAL) { m_reorgWAL->AbortReorg(); }
+                    SettleLegacyRollbackExit(pindexReconnect->pprev, "no database to read a block the rollback must reconnect");
                     return false;
                 }
 
                 if (!pdb->ReadBlock(pindexReconnect->GetBlockHash(), reconnectBlock)) {
-                    std::cerr << "[Chain] CRITICAL: Cannot read block during rollback! Chain state corrupted!" << std::endl;
+                    std::cerr << "[Chain] CRITICAL: Cannot read block during rollback!" << std::endl;
                     std::cerr << "  Block: " << pindexReconnect->GetBlockHash().GetHex() << std::endl;
                     std::cerr << "  Height: " << pindexReconnect->nHeight << std::endl;
                     std::cerr << "  This should be impossible - block passed pre-validation!" << std::endl;
-                    std::cerr << "  RECOVERY REQUIRED: Restart node with -reindex" << std::endl;
-                    if (m_reorgWAL) { m_reorgWAL->AbortReorg(); }
+                    // Queue the re-fetch of the bytes that went bad (window-rule networks), so
+                    // the old tip is re-activated when they arrive.
+                    NoteVDFBytesUnreadableForReorg(pindexReconnect, disconnectBlocks.front());
+                    SettleLegacyRollbackExit(pindexReconnect->pprev, "cannot read a block the rollback must reconnect");
                     return false;
                 }
 
+                m_lastConnectVDFFactUnavailable = false;
                 if (!ConnectTip(pindexReconnect, reconnectBlock, true)) {
-                    std::cerr << "[Chain] CRITICAL: ConnectTip failed during rollback! Chain state corrupted!" << std::endl;
+                    // A window-rule fact this node cannot read is not a verdict
+                    // and not corruption: stop at a consistent tip (W fold, MEDIUM 2).
+                    if (m_lastConnectVDFFactUnavailable) {
+                        // The WAL is closed only when the stop was persisted.
+                        if (StopRollbackAtConsistentTip(pindexReconnect, disconnectBlocks.front()) && m_reorgWAL) {
+                            m_reorgWAL->AbortReorg();
+                        }
+                        return false;
+                    }
+                    std::cerr << "[Chain] CRITICAL: ConnectTip failed during rollback!" << std::endl;
                     std::cerr << "  Block: " << pindexReconnect->GetBlockHash().GetHex() << std::endl;
                     std::cerr << "  Height: " << pindexReconnect->nHeight << std::endl;
-                    std::cerr << "  RECOVERY REQUIRED: Restart node with -reindex" << std::endl;
-                    if (m_reorgWAL) { m_reorgWAL->AbortReorg(); }
+                    SettleLegacyRollbackExit(pindexReconnect->pprev, "cannot connect a block the rollback must reconnect");
                     return false;
                 }
             }
@@ -3058,8 +5124,8 @@ bool CChainState::ActivateBestChain(CBlockIndex* pindexNew, const CBlock& block,
             std::cerr << "[Chain] ROLLBACK: Disconnecting " << connectedCount << " newly connected blocks..." << std::endl;
             for (int j = static_cast<int>(connectedCount) - 1; j >= 0; --j) {
                 if (!DisconnectTip(connectBlocks[j])) {
-                    std::cerr << "[Chain] CRITICAL: Rollback failed during disconnect! Chain state corrupted!" << std::endl;
-                    if (m_reorgWAL) { m_reorgWAL->AbortReorg(); }
+                    std::cerr << "[Chain] CRITICAL: Rollback failed during disconnect!" << std::endl;
+                    SettleLegacyRollbackExit(connectBlocks[j], "cannot disconnect a block the rollback must undo");
                     return false;
                 }
             }
@@ -3070,26 +5136,36 @@ bool CChainState::ActivateBestChain(CBlockIndex* pindexNew, const CBlock& block,
 
                 // CRITICAL-C002 FIX: Explicit error handling
                 if (pdb == nullptr) {
-                    std::cerr << "[Chain] CRITICAL: No database during rollback! Chain state corrupted!" << std::endl;
-                    std::cerr << "  RECOVERY REQUIRED: Restart node with -reindex" << std::endl;
-                    if (m_reorgWAL) { m_reorgWAL->AbortReorg(); }
+                    std::cerr << "[Chain] CRITICAL: No database during rollback!" << std::endl;
+                    SettleLegacyRollbackExit(disconnectBlocks[j]->pprev, "no database to read a block the rollback must reconnect");
                     return false;
                 }
 
                 if (!pdb->ReadBlock(disconnectBlocks[j]->GetBlockHash(), reconnectBlock)) {
-                    std::cerr << "[Chain] CRITICAL: Cannot read block during rollback! Chain state corrupted!" << std::endl;
+                    std::cerr << "[Chain] CRITICAL: Cannot read block during rollback!" << std::endl;
                     std::cerr << "  Block: " << disconnectBlocks[j]->GetBlockHash().GetHex() << std::endl;
                     std::cerr << "  This should be impossible - block passed pre-validation!" << std::endl;
-                    std::cerr << "  RECOVERY REQUIRED: Restart node with -reindex" << std::endl;
-                    if (m_reorgWAL) { m_reorgWAL->AbortReorg(); }
+                    // Queue the re-fetch of the bytes that went bad (window-rule networks), so
+                    // the old tip is re-activated when they arrive.
+                    NoteVDFBytesUnreadableForReorg(disconnectBlocks[j], disconnectBlocks.front());
+                    SettleLegacyRollbackExit(disconnectBlocks[j]->pprev, "cannot read a block the rollback must reconnect");
                     return false;
                 }
 
+                m_lastConnectVDFFactUnavailable = false;
                 if (!ConnectTip(disconnectBlocks[j], reconnectBlock, true)) {
-                    std::cerr << "[Chain] CRITICAL: ConnectTip failed during rollback! Chain state corrupted!" << std::endl;
+                    // A window-rule fact this node cannot read is not a verdict
+                    // and not corruption: stop at a consistent tip (W fold, MEDIUM 2).
+                    if (m_lastConnectVDFFactUnavailable) {
+                        // The WAL is closed only when the stop was persisted.
+                        if (StopRollbackAtConsistentTip(disconnectBlocks[j], disconnectBlocks.front()) && m_reorgWAL) {
+                            m_reorgWAL->AbortReorg();
+                        }
+                        return false;
+                    }
+                    std::cerr << "[Chain] CRITICAL: ConnectTip failed during rollback!" << std::endl;
                     std::cerr << "  Block: " << disconnectBlocks[j]->GetBlockHash().GetHex() << std::endl;
-                    std::cerr << "  RECOVERY REQUIRED: Restart node with -reindex" << std::endl;
-                    if (m_reorgWAL) { m_reorgWAL->AbortReorg(); }
+                    SettleLegacyRollbackExit(disconnectBlocks[j]->pprev, "cannot connect a block the rollback must reconnect");
                     return false;
                 }
             }
@@ -3109,30 +5185,77 @@ bool CChainState::ActivateBestChain(CBlockIndex* pindexNew, const CBlock& block,
         // and basic PoW are context-independent and were already checked in
         // PreValidateBlock or ProcessNewBlock. Without this skip, a legitimate
         // reorg (e.g., VDF tiebreak) gets rejected with "cooldown violation."
+        m_lastConnectVDFFactUnavailable = false;
         if (!ConnectTip(pindexConnect, connectBlock, true /* skipValidation — reorg */)) {
             std::cerr << "[Chain] ERROR: Failed to connect block during reorg at height "
                       << pindexConnect->nHeight << std::endl;
+            // Refused for a fact this node lacks (not judged): the reorg target
+            // is re-activated when the fact's repair arrives.
+            if (m_lastConnectVDFFactUnavailable) NoteVDFFactRefusedTarget(pindexNew);
 
-            // DFMP FORK FIX: Mark remaining connect blocks as BLOCK_FAILED_CHILD
-            // so future reorg attempts to this fork are skipped immediately.
-            // The failed block itself is already marked BLOCK_FAILED_VALID by ConnectTip.
-            for (size_t k = i + 1; k < connectBlocks.size(); ++k) {
-                if (!(connectBlocks[k]->nStatus & CBlockIndex::BLOCK_FAILED_MASK)) {
-                    connectBlocks[k]->nStatus |= CBlockIndex::BLOCK_FAILED_CHILD;
-                    if (pdb != nullptr) {
-                        pdb->WriteBlockIndex(connectBlocks[k]->GetBlockHash(), *connectBlocks[k]);
+            // ================================================================
+            // CON-11: STAMP-CONDITIONAL PROPAGATION.
+            // ================================================================
+            // BINDING CONSTRAINT: only a judgement about THIS BLOCK may ever
+            // stamp a verdict on THIS BLOCK. Environmental and node-global
+            // conditions may abort, flag or refuse — never OR into nStatus.
+            //
+            // The pre-CON-11 code propagated BLOCK_FAILED_CHILD unconditionally
+            // on ANY ConnectTip false, justified by the comment "The failed
+            // block itself is already marked BLOCK_FAILED_VALID by ConnectTip."
+            // THAT COMMENT WAS FALSE AT SOURCE, and its falsity IS the defect:
+            // ConnectTip has non-stamping failure exits — the BUG #277
+            // ApplyBlock arm (which says in its own words "DON'T mark block as
+            // BLOCK_FAILED_VALID on UTXO errors") and the fail-closed
+            // null-pUTXOSet refusal. Both are statements about OUR NODE, not
+            // about the block. Propagating on them permanently exiles a fork
+            // of perfectly valid blocks for a transient local fault, and the
+            // only recovery paths are operator-level (reconsiderblock's real
+            // implementation, or a full -reindex).
+            //
+            // So: propagate ONLY when ConnectTip actually judged this block.
+            //   * stamped   -> propagate exactly as the original code did.
+            //                  Unchanged behaviour, unchanged risk.
+            //   * unstamped -> the block was never judged. Roll back below and
+            //                  return false, writing NOTHING: no stamp, no
+            //                  FAILED_CHILD, no counter, no flag, no latch.
+            //
+            // Deliberately NOT done here: any attempt to BOUND the retry of an
+            // unjudged fork. Four previous attempts (a retry counter, an
+            // escalation ladder, a NeedsUTXORebuild bypass, and classifying
+            // ApplyBlock's NOT_FOUND as a verdict) each reintroduced this exact
+            // defect through a new door. The re-attempt cost is accepted and
+            // documented instead — see the v8 sound-subset design, invariant 5.
+            const bool fGenuineVerdict =
+                (pindexConnect->nStatus & CBlockIndex::BLOCK_FAILED_VALID) != 0;
+
+            if (fGenuineVerdict) {
+                // DFMP FORK FIX: Mark remaining connect blocks as BLOCK_FAILED_CHILD
+                // so future reorg attempts to this fork are skipped immediately.
+                for (size_t k = i + 1; k < connectBlocks.size(); ++k) {
+                    if (!(connectBlocks[k]->nStatus & CBlockIndex::BLOCK_FAILED_MASK)) {
+                        connectBlocks[k]->nStatus |= CBlockIndex::BLOCK_FAILED_CHILD;
+                        if (pdb != nullptr) {
+                            pdb->WriteBlockIndex(connectBlocks[k]->GetBlockHash(), *connectBlocks[k]);
+                        }
                     }
                 }
+                std::cerr << "[Chain] Marked " << (connectBlocks.size() - i - 1)
+                          << " descendant block(s) as BLOCK_FAILED_CHILD" << std::endl;
+            } else {
+                std::cerr << "[Chain] Block " << pindexConnect->nHeight
+                          << " was NOT judged by ConnectTip (no BLOCK_FAILED_VALID) — "
+                          << "treating as a node-state fault, NOT a verdict on the fork. "
+                          << "No descendant marked; nothing persisted; fork stays retryable."
+                          << std::endl;
             }
-            std::cerr << "[Chain] Marked " << (connectBlocks.size() - i - 1)
-                      << " descendant block(s) as BLOCK_FAILED_CHILD" << std::endl;
 
             // ROLLBACK: Same as above
             std::cerr << "[Chain] ROLLBACK: Disconnecting " << connectedCount << " newly connected blocks..." << std::endl;
             for (int j = static_cast<int>(connectedCount) - 1; j >= 0; --j) {
                 if (!DisconnectTip(connectBlocks[j])) {
-                    std::cerr << "[Chain] CRITICAL: Rollback failed during disconnect! Chain state corrupted!" << std::endl;
-                    if (m_reorgWAL) { m_reorgWAL->AbortReorg(); }
+                    std::cerr << "[Chain] CRITICAL: Rollback failed during disconnect!" << std::endl;
+                    SettleLegacyRollbackExit(connectBlocks[j], "cannot disconnect a block the rollback must undo");
                     return false;
                 }
             }
@@ -3143,26 +5266,36 @@ bool CChainState::ActivateBestChain(CBlockIndex* pindexNew, const CBlock& block,
 
                 // CRITICAL-C002 FIX: Explicit error handling
                 if (pdb == nullptr) {
-                    std::cerr << "[Chain] CRITICAL: No database during rollback! Chain state corrupted!" << std::endl;
-                    std::cerr << "  RECOVERY REQUIRED: Restart node with -reindex" << std::endl;
-                    if (m_reorgWAL) { m_reorgWAL->AbortReorg(); }
+                    std::cerr << "[Chain] CRITICAL: No database during rollback!" << std::endl;
+                    SettleLegacyRollbackExit(disconnectBlocks[j]->pprev, "no database to read a block the rollback must reconnect");
                     return false;
                 }
 
                 if (!pdb->ReadBlock(disconnectBlocks[j]->GetBlockHash(), reconnectBlock)) {
-                    std::cerr << "[Chain] CRITICAL: Cannot read block during rollback! Chain state corrupted!" << std::endl;
+                    std::cerr << "[Chain] CRITICAL: Cannot read block during rollback!" << std::endl;
                     std::cerr << "  Block: " << disconnectBlocks[j]->GetBlockHash().GetHex() << std::endl;
                     std::cerr << "  This should be impossible - block passed pre-validation!" << std::endl;
-                    std::cerr << "  RECOVERY REQUIRED: Restart node with -reindex" << std::endl;
-                    if (m_reorgWAL) { m_reorgWAL->AbortReorg(); }
+                    // Queue the re-fetch of the bytes that went bad (window-rule networks), so
+                    // the old tip is re-activated when they arrive.
+                    NoteVDFBytesUnreadableForReorg(disconnectBlocks[j], disconnectBlocks.front());
+                    SettleLegacyRollbackExit(disconnectBlocks[j]->pprev, "cannot read a block the rollback must reconnect");
                     return false;
                 }
 
+                m_lastConnectVDFFactUnavailable = false;
                 if (!ConnectTip(disconnectBlocks[j], reconnectBlock, true)) {
-                    std::cerr << "[Chain] CRITICAL: ConnectTip failed during rollback! Chain state corrupted!" << std::endl;
+                    // A window-rule fact this node cannot read is not a verdict
+                    // and not corruption: stop at a consistent tip (W fold, MEDIUM 2).
+                    if (m_lastConnectVDFFactUnavailable) {
+                        // The WAL is closed only when the stop was persisted.
+                        if (StopRollbackAtConsistentTip(disconnectBlocks[j], disconnectBlocks.front()) && m_reorgWAL) {
+                            m_reorgWAL->AbortReorg();
+                        }
+                        return false;
+                    }
+                    std::cerr << "[Chain] CRITICAL: ConnectTip failed during rollback!" << std::endl;
                     std::cerr << "  Block: " << disconnectBlocks[j]->GetBlockHash().GetHex() << std::endl;
-                    std::cerr << "  RECOVERY REQUIRED: Restart node with -reindex" << std::endl;
-                    if (m_reorgWAL) { m_reorgWAL->AbortReorg(); }
+                    SettleLegacyRollbackExit(disconnectBlocks[j]->pprev, "cannot connect a block the rollback must reconnect");
                     return false;
                 }
             }
@@ -3188,9 +5321,13 @@ bool CChainState::ActivateBestChain(CBlockIndex* pindexNew, const CBlock& block,
     // BUG #74 FIX: Update atomic cached height
     m_cachedHeight.store(pindexNew->nHeight, std::memory_order_release);
 
-    // Persist to database
-    if (pdb != nullptr) {
-        pdb->WriteBestBlock(pindexNew->GetBlockHash());
+    // Persist to database. One retry; the record below is completed only when
+    // the pointer names the new tip and HELD otherwise (a restart then refuses
+    // the stale pointer; the next successful best-block write releases it).
+    if (pdb != nullptr && m_lastPersistedBestBlock != pindexNew->GetBlockHash()) {
+        if (!WriteBestBlockForRollbackStop(pindexNew->GetBlockHash())) {
+            (void)WriteBestBlockForRollbackStop(pindexNew->GetBlockHash());
+        }
     }
 
     if (g_verbose.load(std::memory_order_relaxed)) {
@@ -3199,10 +5336,11 @@ bool CChainState::ActivateBestChain(CBlockIndex* pindexNew, const CBlock& block,
                   << " (height " << pindexTip->nHeight << ")" << std::endl;
     }
 
-    // P1-4: Reorg completed successfully - delete WAL
-    if (m_reorgWAL) {
-        m_reorgWAL->CompleteReorg();
-    }
+    // P1-4: the record is settled against the pointer, not closed
+    // unconditionally: completed when the pointer names the new tip, HELD when
+    // it does not (the failure is reported by the settle). The reorg itself
+    // happened in memory and in the UTXO set, so the result stays true.
+    SettleReorgWALAtTip(/*walBegun=*/true);
 
     // Bug #40 fix: Notify registered callbacks of tip update after reorg
     NotifyTipUpdate(pindexTip);
@@ -3212,14 +5350,56 @@ bool CChainState::ActivateBestChain(CBlockIndex* pindexNew, const CBlock& block,
 }
 
 bool CChainState::ConnectTip(CBlockIndex* pindex, const CBlock& block, bool skipValidation) {
+    // B7 (W fold round 4): the flag describes THIS call only. Callers used to
+    // clear it themselves; one that forgot would read a stale "fact
+    // unavailable" into a genuine failure (and stop a rollback as if clean).
+    m_lastConnectVDFFactUnavailable = false;
     if (pindex == nullptr) {
         return false;
     }
 
+#ifdef DILITHION_TEST_HOOKS
+    // CASE25-P fold 1 TEST-ONLY observer: sees every ConnectTip call with the
+    // skipValidation value it received, before any override or check. Read-only
+    // (it cannot change the verdict). COMPILED OUT of production chain.o.
+    if (m_testConnectSkipObserver) m_testConnectSkipObserver(pindex, skipValidation);
     // Phase 5 TEST-ONLY override hook (chain_case_2_5_equivalence_tests).
-    // Production never sets this; default-empty std::function falls through.
+    // COMPILED OUT of production chain.o: a set override bypasses every
+    // consensus gate below, so the consult site must not exist in a
+    // shipped binary (see chain.h, DILITHION_TEST_HOOKS).
     if (m_testConnectTipOverride) {
-        return m_testConnectTipOverride(pindex, block);
+        const bool overrideOk = m_testConnectTipOverride(pindex, block);
+        // A fixture that stands in for a missing window-rule fact (the real
+        // site sets this where STATE_UNAVAILABLE is returned below).
+        if (!overrideOk && m_testOverrideReportsFactUnavailable) m_lastConnectVDFFactUnavailable = true;
+        return overrideOk;
+    }
+#endif
+
+    // ========================================================================
+    // FAIL CLOSED on a missing UTXO set (review finding).
+    // ========================================================================
+    // Pre-fold, a null pUTXOSet skipped BOTH the connect-path validator
+    // (ConnectBlockChecks) AND ApplyBlock — guarded by `if (pUTXOSet != nullptr)`
+    // — yet still fell through to `nStatus |= BLOCK_VALID_CHAIN | BLOCK_HAVE_DATA`:
+    // an unvalidated accept. Refuse HERE, before any side effect (cooldown-tracker
+    // OnBlockConnected, BLOCK_FAILED_VALID writes, pnext wiring, callbacks).
+    // No production path connects without a UTXO set: both node binaries call
+    // SetUTXOSet() before the genesis ActivateBestChain (dilithion-node.cpp /
+    // dilv-node.cpp "Initializing chain state..."), and every other
+    // ConnectTip/ActivateBestChain caller (ForkManager, chain selector, IBD,
+    // RPC) goes through g_chainstate after that point. The only UTXO-less
+    // callers are header-only chain-selection / fork-staging unit tests, which
+    // opt in EXPLICITLY, process-wide, via
+    // CChainState::SetTestAllowConnectWithoutUTXOSet(true).
+    // Not marked BLOCK_FAILED_VALID: the block was not judged, the node is
+    // misconfigured — refuse, log, and leave the block retryable.
+    if (pUTXOSet == nullptr && !s_testAllowConnectWithoutUTXOSet) {
+        std::cerr << "[Chain] ERROR: Block " << pindex->nHeight
+                  << " REFUSED: no UTXO set attached to chain state "
+                  << "(connect-path validator and ApplyBlock cannot run; failing closed)"
+                  << std::endl;
+        return false;
     }
 
     // ============================================================================
@@ -3228,6 +5408,54 @@ bool CChainState::ConnectTip(CBlockIndex* pindex, const CBlock& block, bool skip
 
     // IBD OPTIMIZATION: Get cached hash once and reuse throughout
     const uint256& blockHash = pindex->GetBlockHash();
+
+    // ========================================================================
+    // RULE 3 — MINIMUM TIMESTAMP GAP, on EVERY connect path
+    // (2026-09-03).
+    // ========================================================================
+    // Until now the gap rule (block.nTime >= parent.nTime + minBlockTimestampGap
+    // from minBlockTimestampGapHeight) was checked only at ARRIVAL, inside
+    // CheckBlockTimestamp, and only when the parent was already indexed
+    // (`pindexPrev != nullptr && ...` — a null parent silently PASSED). A block
+    // whose parent was unknown when it arrived — an orphan resolved later, or a
+    // competing-branch block that reaches this function through the reorg loop
+    // (skipValidation=true) — was therefore never judged against it. On DilV,
+    // where the rule paces the VDF chain, that is a split lever: nodes that saw
+    // the parent first rejected the block at arrival and persisted the verdict;
+    // nodes that saw the child first connected it.
+    //
+    // The rule needs only pprev->nTime and block.nTime — nothing tip-relative,
+    // no identity DB, no tracker — so it is authoritative here on every path
+    // including the reorg one, and it is the cheapest gate in this function,
+    // so it runs FIRST (DoS ordering). It sits ABOVE the CS-005 / DFMP region
+    // deliberately: the CON-13(a) work belt and the assume-valid computation
+    // below are being reshaped on sibling branches; this site does not touch
+    // them. Same predicate as arrival (CheckMinTimestampGap) — one rule, two
+    // call sites, cannot drift. Tri-state: a REJECT is a verdict and is
+    // stamped; STATE_UNAVAILABLE (no params / no parent index) refuses the
+    // connect, persists nothing, and leaves the block retryable.
+    {
+        std::string gapError;
+        const ConnectGateVerdict gapVerdict = ConnectPathCheckTimestampGap(
+            Dilithion::g_chainParams, pindex, static_cast<int64_t>(block.nTime), gapError);
+        if (gapVerdict == ConnectGateVerdict::STATE_UNAVAILABLE) {
+            std::cerr << "[Chain] Verdict NOT persisted: timestamp-gap rule could not be "
+                         "evaluated at height " << pindex->nHeight << " — " << gapError
+                      << ". Block left retryable." << std::endl;
+            return false;
+        }
+        if (gapVerdict == ConnectGateVerdict::REJECT) {
+            std::cerr << "[Chain] ERROR: Block " << pindex->nHeight
+                      << " REJECTED at connection time: " << gapError
+                      << (skipValidation ? " [reorg path]" : "") << std::endl;
+            std::cerr << "[Chain] Hash: " << blockHash.GetHex().substr(0, 16) << "..." << std::endl;
+            pindex->nStatus |= CBlockIndex::BLOCK_FAILED_VALID;
+            if (pdb != nullptr) {
+                pdb->WriteBlockIndex(blockHash, *pindex);
+            }
+            return false;
+        }
+    }
 
     // ============================================================================
     // FORK FIX: Validate MIK at connection time (not arrival time)
@@ -3264,28 +5492,252 @@ bool CChainState::ConnectTip(CBlockIndex* pindex, const CBlock& block, bool skip
     // chain. Computed before !skipValidation so it's available for both
     // identity-dependent checks (inside) and tracker-based checks (outside).
     // ====================================================================
-    int assumeValidHeight = Dilithion::g_chainParams ?
-        Dilithion::g_chainParams->dfmpAssumeValidHeight : 0;
-    bool assumeValid = (assumeValidHeight > 0 && pindex->nHeight <= assumeValidHeight);
+    // The skip was HEIGHT-ONLY — no IBD guard,
+    // unlike the script/VDF gates — so a SYNCED node connecting a low-height
+    // block skipped every DFMP rule. Now: skip iff height <= AVH AND (in IBD OR
+    // the block is a proven ancestor of a shipped checkpoint). The anchored arm
+    // keeps a synced node's legitimate (re)connect of canonical history from
+    // running tracker/identity-DB-dependent checks the network never enforced
+    // on those blocks. Predicate: ConnectPathMaySkipDFMPChecks (pure, tested).
+    bool assumeValid = false;
+    // fIBD_dfmp / fAnchored are hoisted out of the height
+    // guard so the SAME two flags feed CheckProofOfWorkDFMP below (which now
+    // uses ConnectPathMaySkipDFMPChecks for its penalty/MIK-lookup skip too).
+    // Both stay false (safe side) unless the block is at/below a positive AVH.
+    bool fIBD_dfmp = false;
+    bool fAnchored = false;
+    // When the anchoring checkpoint is not yet indexed
+    // (reindex / pre-headers-sync) the anchor proof is INDETERMINATE, not
+    // negative. We still run every check (no security relaxation), but a
+    // rejection reached without anchor evidence must NOT be written to disk as
+    // BLOCK_FAILED_VALID — that would permanently exile canonical AVH-window
+    // history that the network never enforced these rules on. See
+    // BrandDFMPFamilyFailure below.
+    bool fAnchorIndeterminate = false;
+    // One gate for ConnectTip and the replacement preflight
+    // (DFMPAssumeValidSkip): skip iff height <= AVH AND (IBD OR anchored). The
+    // anchor proof is only evaluated when NOT in IBD, i.e. never on the tip hot
+    // path once the chain is past AVH.
+    assumeValid = DFMPAssumeValidSkip(pindex, fIBD_dfmp, fAnchored, fAnchorIndeterminate);
+
+    // =====================================================================
+    // WORK is checked on EVERY connect path (audit CON-13(a), 2026-09-02).
+    // =====================================================================
+    // Until now the "nBits is the one the retarget rule demands" rule lived
+    // only at ARRIVAL (ProcessNewBlock Phase 2 / QueueBlock), and both of
+    // those sites are gated on the parent being on the active chain. A block
+    // whose parent is off the active chain reaches this function only through
+    // the reorg loop, which passes skipValidation=true (BUG #279 — the
+    // cooldown/identity state below is chain-local and cannot be judged
+    // mid-reorg). So a competing-branch block was connected with NO check that
+    // its nBits was the required one: nBits = powLimit bought a free block,
+    // enough to break a work tie between sibling branches, and nodes split by
+    // which sibling they saw first (those on the other sibling rejected it at
+    // arrival and persisted the verdict; those reorging onto it accepted it).
+    //
+    // The rule needs only pprev and the block's own header — nothing
+    // tip-relative — so it is authoritative here on every path, including the
+    // reorg one. VDF blocks carry their work in the proof, checked by
+    // CheckVDFProof below on every path already; a legacy block's target
+    // check needs no RandomX recompute (blockHash is already known).
+    // The identity / multiplier / cooldown half (CON-13(b)) stays under
+    // !skipValidation until its inputs are chain-derived.
+    //
+    // Three parts, the union of this belt and the August fold's F1
+    // (a2b43f44, never merged):
+    //  (i)  TARGET SANITY, unconditional: a zero / overflow / over-easy nBits
+    //       encoding is never a valid block (IsValidPoWTarget is the same
+    //       predicate both PoW seams already use).
+    //  (ii) RETARGET EQUALITY, ACTIVATION-GATED at nBitsConnectInvariantHeight.
+    //       The gate is not caution, it is measurement: the fold's seed re-walk
+    //       of DIL 0..85,450 found 25 canonical blocks whose nBits the shipped
+    //       GetNextWorkRequired does NOT reproduce (7,034-7,040 frozen at
+    //       0x1d7fff80; 24,458-24,475 frozen at 0x1e0dbb87), all below the
+    //       ASERT-v2 re-anchor at 24,500, and ZERO from 24,476 to the tip;
+    //       DilV: zero mismatches over 220,901 headers, all == genesisNBits.
+    //       Un-gated, this belt would exile those 25 on every from-genesis
+    //       sync. So: DIL mainnet == v460ActivationHeight (LF-11; was 24,500), DilV
+    //       and regtest 1, testnet 0 (disabled). Applied to VDF blocks too -
+    //       their required nBits is fixed, and an over-hard nBits on a VDF
+    //       fork block inflates chainwork exactly as on a legacy one.
+    //       If GetNextWorkRequired could not find its ASERT anchor (index
+    //       evicted or not yet loaded) it falls back to the parent's nBits and
+    //       says so: that is STATE UNAVAILABLE, not a rule answer, and must
+    //       never become a persisted verdict - the connect is refused with
+    //       nothing persisted and the block stays retryable (LF-4).
+    //  (iii) HASH-UNDER-TARGET, unconditional, legacy blocks only: a legacy
+    //       block must carry real work under its own nBits. VDF blocks carry
+    //       their work in the proof.
+    if (pindex->nHeight > 0) {
+        // (0) VERSION RULE, unconditional (review r4 A(3)): a VDF block before
+        //     VDF activation or a legacy block at/after the exclusive height is
+        //     honest-impossible on any path; it used to sit under
+        //     !skipValidation only, so the reorg path connected it.
+        if (!IsBlockVersionValidAtHeight(block, pindex->nHeight)) {
+            std::cerr << "[Chain] ERROR: Block " << pindex->nHeight
+                      << " REJECTED at connection time: version invalid at this height"
+                      << (skipValidation ? " [reorg path]" : "") << std::endl;
+            pindex->nStatus |= CBlockIndex::BLOCK_FAILED_VALID;
+            if (pdb != nullptr) pdb->WriteBlockIndex(blockHash, *pindex);
+            return false;
+        }
+
+        uint256 targetSanity;
+        if (!IsValidPoWTarget(block.nBits, targetSanity)) {
+            std::cerr << "[Chain] ERROR: Block " << pindex->nHeight
+                      << " REJECTED at connection time: invalid PoW target encoding (nBits 0x"
+                      << HexU32(block.nBits) << ")"
+                      << (skipValidation ? " [reorg path]" : "") << std::endl;
+            pindex->nStatus |= CBlockIndex::BLOCK_FAILED_VALID;
+            if (pdb != nullptr) pdb->WriteBlockIndex(blockHash, *pindex);
+            return false;
+        }
+
+        // ONE predicate with the fork-recovery verifier (ibd_coordinator.cpp,
+        // DefaultVerifyBackingBlock), which stamps on it:
+        // ChainParams::NBitsConnectEqualityInForce. No params loaded: not judged
+        // here (unchanged); the verifier then judges nothing and stamps nothing.
+        // (GetNextWorkRequired answers genesisNBits for a null parent, so no
+        // pprev guard here - a guard would silently disable the check.)
+        if (Dilithion::g_chainParams &&
+            Dilithion::g_chainParams->NBitsConnectEqualityInForce(pindex->nHeight)) {
+            bool anchorMissing = false;
+            const uint32_t expectedBits =
+                GetNextWorkRequired(pindex->pprev, static_cast<int64_t>(block.nTime), &anchorMissing);
+            if (anchorMissing) {
+                // Panel LF-4 (2026-10-07): state unavailable is not a verdict,
+                // and it is not a pass either. Refuse the connect, persist
+                // nothing, leave the block retryable: the idiom of the
+                // timestamp-gap gate above and of the fork-recovery verifier
+                // (DefaultVerifyBackingBlock). Connecting here judged a block
+                // under an equality rule that never ran. (08e4fe32's r4 trace:
+                // in the node the anchor walk is pure pprev and every index
+                // creation path refuses a missing parent, so this is defence
+                // for tools and partial indexes, not a live path.)
+                std::cerr << "[Chain] Verdict NOT persisted: retarget anchor unavailable at connection time "
+                          << "for block " << pindex->nHeight << " - nBits equality cannot be judged. "
+                          << "Block left retryable." << std::endl;
+                return false;
+            } else if (block.nBits != expectedBits) {
+                std::cerr << "[Chain] ERROR: Block " << pindex->nHeight
+                          << " fails the work rule at connection time (nBits 0x" << HexU32(block.nBits)
+                          << ", required 0x" << HexU32(expectedBits) << ")"
+                          << (skipValidation ? " [reorg path]" : "") << std::endl;
+                std::cerr << "[Chain] Hash: " << blockHash.GetHex().substr(0, 16) << "..." << std::endl;
+                pindex->nStatus |= CBlockIndex::BLOCK_FAILED_VALID;
+                if (pdb != nullptr) pdb->WriteBlockIndex(blockHash, *pindex);
+                return false;
+            }
+        }
+
+        if (!block.IsVDFBlock() && !CheckProofOfWork(blockHash, block.nBits)) {
+            std::cerr << "[Chain] ERROR: Block " << pindex->nHeight
+                      << " has no work under its own nBits at connection time (0x"
+                      << HexU32(block.nBits) << ")"
+                      << (skipValidation ? " [reorg path]" : "") << std::endl;
+            std::cerr << "[Chain] Hash: " << blockHash.GetHex().substr(0, 16) << "..." << std::endl;
+            pindex->nStatus |= CBlockIndex::BLOCK_FAILED_VALID;
+            if (pdb != nullptr) pdb->WriteBlockIndex(blockHash, *pindex);
+            return false;
+        }
+    }
+
+    // The single branding policy for the DFMP/identity/tracker
+    // family — the exact set of checks the assume-valid skip covers. Every
+    // other reject site in ConnectTip (nBits invariants, ConnectBlockChecks,
+    // VDF proof) is context-independent and keeps branding unconditionally.
+    auto BrandDFMPFamilyFailure = [&]() {
+        if (fAnchorIndeterminate) {
+            std::cerr << "[Chain] Verdict NOT persisted: checkpoint anchor evidence "
+                         "unavailable at height " << pindex->nHeight
+                      << " (anchoring checkpoint header not indexed yet — reindex or "
+                         "pre-headers-sync). Block left retryable." << std::endl;
+            return;
+        }
+        pindex->nStatus |= CBlockIndex::BLOCK_FAILED_VALID;
+        if (pdb != nullptr) {
+            pdb->WriteBlockIndex(blockHash, *pindex);
+        }
+    };
+
+    const int dfmpActivationHeight = Dilithion::g_chainParams ?
+        Dilithion::g_chainParams->dfmpActivationHeight : 0;
+
+    // v4.6.0 (reorg-identity; approved, D-DIL-2026-10-09-1): the IDENTITY half of
+    // the DFMP verdict on the REORG connect path. v4.5.x never ran it here, but
+    // refused every bad-identity block at ARRIVAL whatever its parent; v4.6.0's
+    // arrival verdict acts only when the parent is on the active chain (LF-1), so
+    // a stored fork child could connect through the reorg loop unjudged. Gated at
+    // THIS block's height (connect_checks.cpp idiom): below v460ActivationHeight
+    // this path is byte-identical to v4.5.3/4. Identity only (CheckDFMPIdentity):
+    // MIK form, identity = SHA3(pubkey), registration lookup, MIK signature,
+    // registration PoW. Not the heat half, which is tip-relative and whose
+    // identity-DB undo is incomplete across reorgs. Same assume-valid evidence as
+    // the normal path (fIBD_dfmp, fAnchored). cs_main is held (ActivateBestChain);
+    // the check takes CIdentityDB::m_mutex, a leaf, and nothing else.
+    if (skipValidation) {
+        switch (ReorgPathIdentityOutcome(block, blockHash, pindex->nHeight, dfmpActivationHeight,
+                                         fIBD_dfmp, fAnchored)) {
+        case ReorgIdentityOutcome::PASS:
+            break;
+        case ReorgIdentityOutcome::REFUSE_RETRYABLE:
+            // INVARIANT: REFUSE_RETRYABLE is reachable only when
+            // DFMP::g_identityDb is null (pow.cpp, gated on the block's own base
+            // PoW) or the v460 state is UNKNOWN (connect_checks.cpp). A running
+            // production node never sees either: BOTH nodes fail closed at startup
+            // (`return 1` when InitializeDFMP fails: dilithion-node.cpp ~2985,
+            // dilv-node.cpp ~2912), and the only other site that nulls the
+            // DB is ShutdownDFMP (dfmp.cpp), which runs after the NodeContext
+            // shutdown and the maintenance-thread join, so no reorg connect is
+            // live. Hence the rollback ConnectTip(oldTip, skip=true) cannot hit
+            // this arm in production; do not add a restore-anyway branch here.
+            // Evidence for "v460 UNKNOWN never occurs in a running node":
+            //  - V460RulesState (consensus/activation.h) returns UNKNOWN only for
+            //    null params; it has no height-based UNKNOWN case.
+            //  - ReorgPathIdentityOutcome (connect_checks.cpp) returns PASS for
+            //    nHeight <= 0 / pre-DFMP before it consults the v460 state, so a
+            //    non-positive height never reaches the lookup.
+            //  - Dilithion::g_chainParams is assigned at startup (node/dilithion-
+            //    node.cpp ~2393-2399, node/dilv-node.cpp ~2329-2332), before
+            //    InitializeDFMP and before any block connects, and is nulled only on
+            //    the shutdown / error-exit paths (dilithion-node.cpp >= 10038,
+            //    dilv-node.cpp >= 9483).
+            std::cerr << "[Chain] Verdict NOT persisted: identity database unavailable at height "
+                      << pindex->nHeight << " [reorg path] - node state fault, block left retryable." << std::endl;
+            return false;                           // F6 policy: refuse, persist nothing
+        case ReorgIdentityOutcome::REFUSE_BRAND:
+            std::cerr << "[Chain] ERROR: Block " << pindex->nHeight
+                      << " failed MIK validation at connection time [reorg path]" << std::endl;
+            BrandDFMPFamilyFailure();               // anchor-indeterminate suppressed inside
+            return false;
+        }
+    }
 
     if (!skipValidation) {
-        int dfmpActivationHeight = Dilithion::g_chainParams ?
-            Dilithion::g_chainParams->dfmpActivationHeight : 0;
-
         // Only validate MIK for post-DFMP blocks (skip genesis - it predates any mining identity)
         if (pindex->nHeight > 0 && pindex->nHeight >= dfmpActivationHeight) {
-            if (!CheckProofOfWorkDFMP(block, blockHash, block.nBits, pindex->nHeight, dfmpActivationHeight)) {
+            bool fDfmpStateUnavailable = false;
+            if (!CheckProofOfWorkDFMP(block, blockHash, block.nBits, pindex->nHeight, dfmpActivationHeight,
+                                      fIBD_dfmp, fAnchored, &fDfmpStateUnavailable)) {
+                // OUR identity DB is missing — that is a
+                // node-state fault, not a verdict about the block. Refuse the
+                // connect, persist nothing, leave it retryable. Same policy as
+                // the MIK-expiration (F3) and UTXO-unavailable (F4) arms.
+                if (fDfmpStateUnavailable) {
+                    std::cerr << "[Chain] Verdict NOT persisted: identity database "
+                                 "unavailable at height " << pindex->nHeight
+                              << " — node state fault, block left retryable." << std::endl;
+                    return false;
+                }
+
                 std::cerr << "[Chain] ERROR: Block " << pindex->nHeight
                           << " failed MIK validation at connection time" << std::endl;
                 std::cerr << "[Chain] Hash: " << blockHash.GetHex().substr(0, 16) << "..." << std::endl;
 
-                // BUG #255: Mark block as permanently failed (authoritative validation)
-                pindex->nStatus |= CBlockIndex::BLOCK_FAILED_VALID;
-                std::cerr << "[Chain] Block marked BLOCK_FAILED_VALID - will not retry" << std::endl;
-
-                if (pdb != nullptr) {
-                    pdb->WriteBlockIndex(blockHash, *pindex);
-                }
+                // BUG #255: Mark block as permanently failed (authoritative
+                // validation). Round-2c F2: suppressed when the anchor proof
+                // was INDETERMINATE — see BrandDFMPFamilyFailure.
+                BrandDFMPFamilyFailure();
 
                 return false;
             }
@@ -3297,17 +5749,46 @@ bool CChainState::ConnectTip(CBlockIndex* pindex, const CBlock& block, bool skip
         // After activation, reference blocks from expired MIK identities are
         // rejected. Depends on identity DB (GetLastMined), so must be inside
         // !skipValidation gate. IBD blocks below assumeValid are exempt.
+        //
+        // CheckMIKExpiration now FAILS
+        // CLOSED on every parse failure (empty vtx / bad varint / coinbase
+        // deser / non-coinbase-form / no MIK data / no identity DB) instead of
+        // returning true. It stays INSIDE !skipValidation deliberately: it is
+        // NOT reorg-safe — GetLastMined/GetFirstSeen read the identity DB,
+        // whose undo is incomplete across a multi-block reorg (same reason
+        // CheckProofOfWorkDFMP stays here), so running it on a reorg connect
+        // could FALSELY reject a canonical block. Reorg-connected blocks are
+        // still covered by the reorg-safe tracker/attestation checks below.
+        //
+        // The fail-closed
+        // "identity DB unavailable" arm is NOT a statement about the block —
+        // branding it BLOCK_FAILED_VALID would permanently exile valid blocks
+        // on a node whose identity DB failed to load, and no restart could
+        // undo it. Distinguish the two verdicts and treat state-unavailable
+        // exactly like the null-UTXO-set guard above: refuse, log, leave
+        // retryable. Latent today (mikExpirationActivationHeight = 999,999,999
+        // on every network) — fixed BEFORE the rule can ever activate.
         if (block.IsVDFBlock() && !assumeValid && pindex->nHeight > 0) {
             std::string expirationError;
-            if (!CheckMIKExpiration(block, pindex->nHeight, expirationError)) {
+            bool fExpirationStateUnavailable = false;
+            if (!CheckMIKExpiration(block, pindex->nHeight, expirationError,
+                                    &fExpirationStateUnavailable)) {
+                if (fExpirationStateUnavailable) {
+                    std::cerr << "[Chain] ERROR: Block " << pindex->nHeight
+                              << " REFUSED: MIK-expiration rule cannot be evaluated"
+                              << std::endl;
+                    std::cerr << "[Chain] " << expirationError << std::endl;
+                    std::cerr << "[Chain] Node state problem, not a block verdict — "
+                              << "block left retryable (NOT marked BLOCK_FAILED_VALID)"
+                              << std::endl;
+                    return false;
+                }
+
                 std::cerr << "[Chain] ERROR: Block " << pindex->nHeight
                           << " REJECTED: MIK expired" << std::endl;
                 std::cerr << "[Chain] " << expirationError << std::endl;
 
-                pindex->nStatus |= CBlockIndex::BLOCK_FAILED_VALID;
-                if (pdb != nullptr) {
-                    pdb->WriteBlockIndex(blockHash, *pindex);
-                }
+                BrandDFMPFamilyFailure();
                 return false;
             }
         }
@@ -3355,10 +5836,7 @@ bool CChainState::ConnectTip(CBlockIndex* pindex, const CBlock& block, bool skip
                       << " REJECTED: DNA hash mismatch" << std::endl;
             std::cerr << "[Chain] " << dnaError << std::endl;
 
-            pindex->nStatus |= CBlockIndex::BLOCK_FAILED_VALID;
-            if (pdb != nullptr) {
-                pdb->WriteBlockIndex(blockHash, *pindex);
-            }
+            BrandDFMPFamilyFailure();
             return false;
         }
     }
@@ -3389,16 +5867,93 @@ bool CChainState::ConnectTip(CBlockIndex* pindex, const CBlock& block, bool skip
                       << " REJECTED: attestation check failed" << std::endl;
             std::cerr << "[Chain] " << attestError << std::endl;
 
-            pindex->nStatus |= CBlockIndex::BLOCK_FAILED_VALID;
-            if (pdb != nullptr) {
-                pdb->WriteBlockIndex(blockHash, *pindex);
-            }
+            BrandDFMPFamilyFailure();
             return false;
         }
     }
 
     // ========================================================================
-    // COOLDOWN-TRACKER CONSENSUS CHECKS (run for ALL block connects)
+    // WINDOW CAP / COOLDOWN / CONSECUTIVE MINER (run for ALL block connects)
+    // ========================================================================
+    // DilV and regtest (VDFWindowRulesEnabled): ONE function,
+    // EvaluateVDFWindowRules, judges the block on its OWN ancestry from
+    // hash-verified per-block facts (D-DIL-2026-09-24-4). The same function
+    // decides the replacement preflight and the local miner. No verdict here
+    // reads CCooldownTracker, the tip's chain or CBlockIndex::nTime; the
+    // tracker keeps serving RPC and diagnostics only.
+    //   REJECT_*          a verdict about the block: branded like the rest of
+    //                     the DFMP family.
+    //   STATE_UNAVAILABLE a fact this node could not read or verify: refuse,
+    //                     persist nothing, leave the block retryable; the
+    //                     repair (erase mismatched bytes, re-fetch) is queued.
+    // The assume-valid gate above is the only exemption; there is no new
+    // activation height.
+    const bool vdfWindowRules = VDFWindowRulesEnabled(Dilithion::g_chainParams);
+    if (vdfWindowRules && block.IsVDFBlock() && pindex->nHeight > 0) {
+        if (!assumeValid) {
+            std::string windowWhy;
+            const VDFWindowVerdict windowVerdict = EvaluateVDFWindowRulesForBlock(
+                pindex, block, VDFWindowMode::CONSENSUS, windowWhy);
+            if (windowVerdict == VDFWindowVerdict::STATE_UNAVAILABLE) {
+                std::cerr << "[Chain] Verdict NOT persisted: window-cap/cooldown/consecutive rules "
+                             "could not be evaluated at height " << pindex->nHeight << " -- "
+                          << windowWhy << ". Block left retryable." << std::endl;
+                // Tells a caller that must distinguish it (the rollback
+                // reconnect, the refused-target record) that THIS refusal was
+                // a missing fact, not a verdict.
+                m_lastConnectVDFFactUnavailable = true;
+                return false;
+            }
+            if (windowVerdict != VDFWindowVerdict::PASS) {
+                std::cerr << "[Chain] ERROR: Block " << pindex->nHeight << " REJECTED: "
+                          << VDFWindowVerdictName(windowVerdict)
+                          << (skipValidation ? " [reorg path]" : "") << std::endl;
+                std::cerr << "[Chain] " << windowWhy << std::endl;
+                BrandDFMPFamilyFailure();
+                return false;
+            }
+            // Rollout monitor (contract section 7 R3 / AC-18). LOGGED, NEVER
+            // ENFORCED: the PRODUCTION verdict (today's direct-extension view,
+            // the one a not-yet-upgraded node applies when this block reaches it
+            // first). The block's own fact is already recorded, so this reuses
+            // it; a verdict other than PASS here is the rollout signal.
+            {
+                VDFBlockFact own;
+                if (m_vdfFacts.GetFact(pindex, own) == VDFFactStatus::OK) {
+                    VDFWindowTrace prodTrace;
+                    const VDFWindowVerdict prod = EvaluateVDFWindowRules(
+                        pindex->pprev, own, *Dilithion::g_chainParams, VDFWindowMode::PRODUCTION,
+                        m_vdfFacts, &prodTrace);
+                    const uint64_t judged = m_vdfShadowJudged.fetch_add(1, std::memory_order_relaxed) + 1;
+                    if (prod != VDFWindowVerdict::PASS) {
+                        const uint64_t fails =
+                            m_vdfShadowProductionFail.fetch_add(1, std::memory_order_relaxed) + 1;
+                        std::cout << "[VDF-Window] PRODUCTION " << VDFWindowVerdictName(prod)
+                                  << " at height " << pindex->nHeight << " block "
+                                  << blockHash.GetHex().substr(0, 16)
+                                  << "... (accepted by the consensus rule; a not-yet-upgraded node "
+                                  << "rejects it on first arrival): " << prodTrace.detail
+                                  << " [production failures " << fails << " of " << judged << "]"
+                                  << std::endl;
+                    }
+                    if (judged % 1000 == 0) {
+                        std::cout << "[VDF-Window] monitor: " << judged << " block(s) judged, "
+                                  << m_vdfShadowProductionFail.load(std::memory_order_relaxed)
+                                  << " fail the production view" << std::endl;
+                    }
+                }
+            }
+        } else {
+            // Assume-valid history is not judged, but later windows read its
+            // facts: record them from the verified bytes in hand (a failure
+            // here only means the fact is derived from storage later).
+            m_vdfFacts.RecordFromBlock(pindex, block);
+        }
+    }
+
+    // ========================================================================
+    // LEGACY COOLDOWN-TRACKER CONSENSUS CHECKS — Testnet() only
+    // (networks where VDFWindowRulesEnabled is false).
     // ========================================================================
     // BUG #280 FIX: These checks use the cooldown tracker which is properly
     // maintained during reorgs via OnBlockDisconnected/OnBlockConnected
@@ -3419,13 +5974,13 @@ bool CChainState::ConnectTip(CBlockIndex* pindex, const CBlock& block, bool skip
     //       Single self-correcting cooldown rule. Cooldown drains by 1 block
     //       per cooldownTimeDecaySeconds of wall-clock — no exemption tiers,
     //       no stall bypass needed because cooldowns naturally clear over
-    //       time. See spec .claude/contracts/v4_2_time_decay_cooldown_spec.md.
+    //       time. See the v4.2 time-decay cooldown spec (internal).
     //
     //   Legacy v4.1 (below timeDecayCooldownActivationHeight):
     //       Block-count cooldown + V2 stall-exemption tiers. Comment for
     //       this path is INSIDE the `else` branch below — kept verbatim for
     //       historical-block validation but no new design discussion.
-    if (block.IsVDFBlock() && g_node_context.cooldown_tracker && !assumeValid) {
+    if (!vdfWindowRules && block.IsVDFBlock() && g_node_context.cooldown_tracker && !assumeValid) {
         // ====================================================================
         // v4.2.0 — TIME-DECAY COOLDOWN PATH (replaces stall-exemption tier system)
         // ====================================================================
@@ -3434,10 +5989,10 @@ bool CChainState::ConnectTip(CBlockIndex* pindex, const CBlock& block, bool skip
         // tier 1/2 logic below is BYPASSED — under the new rule no exemption is
         // ever needed because cooldowns naturally drain with wall-clock time.
         //
-        // CheckVDFCooldown calls cooldown_tracker.IsInCooldown(mik, height,
+        // LegacyTrackerCheckVDFCooldown calls cooldown_tracker.IsInCooldown(mik, height,
         // blockTimestamp) which branches internally: above activation it uses
         // the time-decay formula, below activation the legacy block-only path.
-        // CheckConsecutiveMiner and CheckMIKWindowCap continue to run unchanged
+        // LegacyTrackerCheckConsecutiveMiner and LegacyTrackerCheckMIKWindowCap continue to run unchanged
         // below this block — they enforce orthogonal invariants that time-decay
         // does NOT subsume (HIGH-1 fix, see spec §4.2).
         int timeDecayActivationHeight = Dilithion::g_chainParams ?
@@ -3447,17 +6002,14 @@ bool CChainState::ConnectTip(CBlockIndex* pindex, const CBlock& block, bool skip
             // v4.2.0 path — single check, no exemption tiers.
             std::string cooldownError;
             int64_t blockTs = static_cast<int64_t>(block.nTime);
-            if (!CheckVDFCooldown(block, pindex->nHeight,
+            if (!LegacyTrackerCheckVDFCooldown(block, pindex->nHeight,
                                    *g_node_context.cooldown_tracker, cooldownError,
                                    blockTs)) {
                 std::cerr << "[Chain] ERROR: Block " << pindex->nHeight
                           << " REJECTED: time-decay cooldown active" << std::endl;
                 std::cerr << "[Chain] " << cooldownError << std::endl;
 
-                pindex->nStatus |= CBlockIndex::BLOCK_FAILED_VALID;
-                if (pdb != nullptr) {
-                    pdb->WriteBlockIndex(blockHash, *pindex);
-                }
+                BrandDFMPFamilyFailure();
                 return false;
             }
         } else {
@@ -3551,17 +6103,14 @@ bool CChainState::ConnectTip(CBlockIndex* pindex, const CBlock& block, bool skip
                 std::string cooldownError;
                 // Pass block.nTime for time-based cooldown expiry
                 int64_t blockTs = static_cast<int64_t>(block.nTime);
-                if (!CheckVDFCooldown(block, pindex->nHeight,
+                if (!LegacyTrackerCheckVDFCooldown(block, pindex->nHeight,
                                        *g_node_context.cooldown_tracker, cooldownError,
                                        blockTs)) {
                     std::cerr << "[Chain] ERROR: Block " << pindex->nHeight
                               << " REJECTED: cooldown violation" << std::endl;
                     std::cerr << "[Chain] " << cooldownError << std::endl;
 
-                    pindex->nStatus |= CBlockIndex::BLOCK_FAILED_VALID;
-                    if (pdb != nullptr) {
-                        pdb->WriteBlockIndex(blockHash, *pindex);
-                    }
+                    BrandDFMPFamilyFailure();
                     return false;
                 }
             }
@@ -3574,18 +6123,26 @@ bool CChainState::ConnectTip(CBlockIndex* pindex, const CBlock& block, bool skip
     // After activation, reject VDF blocks where the same MIK identity
     // has mined more than 3 consecutive blocks.  Prevents private fork
     // chain construction by a single miner.  Solo miner exemption applies.
-    if (block.IsVDFBlock() && g_node_context.cooldown_tracker && !assumeValid) {
+    if (!vdfWindowRules && block.IsVDFBlock() && g_node_context.cooldown_tracker && !assumeValid) {
         std::string consecError;
-        if (!CheckConsecutiveMiner(block, pindex, pdb,
-                                   *g_node_context.cooldown_tracker, consecError)) {
+        bool consecStateUnavailable = false;
+        if (!LegacyTrackerCheckConsecutiveMiner(block, pindex, pdb,
+                                   *g_node_context.cooldown_tracker, consecError,
+                                   &consecStateUnavailable)) {
+            // The walk could not READ its
+            // inputs (no block DB, an unreadable / unparseable parent, or no
+            // chain params). Not a verdict — refuse, persist nothing.
+            if (consecStateUnavailable) {
+                std::cerr << "[Chain] Verdict NOT persisted: consecutive-miner rule could not be "
+                             "evaluated at height " << pindex->nHeight << " — " << consecError
+                          << ". Block left retryable." << std::endl;
+                return false;
+            }
             std::cerr << "[Chain] ERROR: Block " << pindex->nHeight
                       << " REJECTED: consecutive miner violation" << std::endl;
             std::cerr << "[Chain] " << consecError << std::endl;
 
-            pindex->nStatus |= CBlockIndex::BLOCK_FAILED_VALID;
-            if (pdb != nullptr) {
-                pdb->WriteBlockIndex(blockHash, *pindex);
-            }
+            BrandDFMPFamilyFailure();
             return false;
         }
     }
@@ -3596,21 +6153,18 @@ bool CChainState::ConnectTip(CBlockIndex* pindex, const CBlock& block, bool skip
     // Reject blocks where the miner's MIK has already mined the maximum
     // allowed blocks in the trailing window.  Exemptions: solo miner,
     // liveness timeout (chain stall).
-    if (block.IsVDFBlock() && g_node_context.cooldown_tracker && !assumeValid) {
+    if (!vdfWindowRules && block.IsVDFBlock() && g_node_context.cooldown_tracker && !assumeValid) {
         int64_t prevTime = pindex->pprev ? static_cast<int64_t>(pindex->pprev->nTime) : 0;
         int64_t blkTime = static_cast<int64_t>(block.nTime);
         std::string capError;
-        if (!CheckMIKWindowCap(block, pindex->nHeight,
+        if (!LegacyTrackerCheckMIKWindowCap(block, pindex->nHeight,
                                 *g_node_context.cooldown_tracker,
                                 prevTime, blkTime, capError)) {
             std::cerr << "[Chain] ERROR: Block " << pindex->nHeight
                       << " REJECTED: window cap exceeded" << std::endl;
             std::cerr << "[Chain] " << capError << std::endl;
 
-            pindex->nStatus |= CBlockIndex::BLOCK_FAILED_VALID;
-            if (pdb != nullptr) {
-                pdb->WriteBlockIndex(blockHash, *pindex);
-            }
+            BrandDFMPFamilyFailure();
             return false;
         }
     }
@@ -3630,6 +6184,105 @@ bool CChainState::ConnectTip(CBlockIndex* pindex, const CBlock& block, bool skip
                       << " REJECTED: registration rate limit exceeded" << std::endl;
             std::cerr << "[Chain] " << rateLimitError << std::endl;
 
+            BrandDFMPFamilyFailure();
+            return false;
+        }
+    }
+
+    // ========================================================================
+    // C-R3: UNIFIED CONNECT-PATH BLOCK VALIDATOR (last gate before ApplyBlock)
+    // ========================================================================
+    // A single READ-ONLY consensus gate that closes the class of checks the
+    // connect path historically skipped (they were enforced only on the mempool
+    // path, which a self-mined / never-relayed block bypasses): merkle-root
+    // commitment, spend-signature verification bound to the coin's committed
+    // scriptPubKey, per-tx value conservation, coinbase value <= subsidy + fees,
+    // in-block double-spend, and coinbase maturity. It runs for ALL connects,
+    // including reorg/skipValidation, so a bad fork block cannot be connected
+    // through ActivateBestChainStep either. It builds a per-block output overlay
+    // so an in-block-chained spend (child spends a same-block parent) is NOT
+    // falsely rejected. It is read-only: on failure ConnectTip returns before
+    // ApplyBlock mutates anything.
+    //
+    // fVerifyScripts: the expensive (~2 ms/input) ML-DSA signature step is gated
+    // on a DEDICATED script-assume-valid height (chainParams->scriptAssumeValidHeight)
+    // — NOT on the DFMP knob (dfmpAssumeValidHeight / the `assumeValid` variable
+    // above, which gates only the DFMP/MIK/cooldown/DNA skip). Value conservation,
+    // merkle, double-spend and maturity stay ALWAYS-ON regardless of either knob.
+    //
+    // HIGH-1 (round-2 decoupling): reusing dfmpAssumeValidHeight (44000 DIL /
+    // 44233 DilV, raise-only on the live chains) for the signature gate meant a
+    // relaunch's IBD skipped ML-DSA verification for blocks 1..AVH (theft) AND
+    // partitioned IBD-vs-synced nodes. scriptAssumeValidHeight defaults to 0 on
+    // every network and every relaunch, so ConnectPathVerifyScripts returns true
+    // for every block => signatures verified from height 1, and a future raise of
+    // dfmpAssumeValidHeight can never silently disable them. The IBD guard inside
+    // ConnectPathMaySkipScriptVerify additionally ensures a tip block always
+    // verifies whenever a checkpoint-anchored scriptAssumeValidHeight is ever set
+    // > 0. Fail-safe: unavailable sync coordinator => fInitialBlockDownload=false,
+    // and a null chainParams => scriptAssumeValidHeight 0 => verify.
+    if (pUTXOSet != nullptr) {
+        std::string connectError;
+        const bool fInitialBlockDownload =
+            g_node_context.sync_coordinator &&
+            g_node_context.sync_coordinator->IsInitialBlockDownload();
+        const bool fVerifyScripts = ConnectPathVerifyScripts(
+            Dilithion::g_chainParams, pindex->nHeight, fInitialBlockDownload);
+        bool fConnectStateUnavailable = false;
+        if (!ConnectBlockChecks(block, *pUTXOSet, pindex->nHeight,
+                                fVerifyScripts, connectError,
+                                &fConnectStateUnavailable)) {
+            // ================================================================
+            // Review finding.
+            // ================================================================
+            // The pre-fold rationale here was: "By the time ConnectTip runs,
+            // the parent is the tip and the UTXO set is current, so an
+            // input-not-found is a genuine invalid spend." Two things make
+            // that unsafe as a blanket rule, and the evidence is in the code:
+            //
+            //  1. CUTXOSet::GetUTXO returned a bare false for FOUR conditions:
+            //     db-not-open, a non-NotFound LevelDB status (IO error /
+            //     corruption), a record that fails to deserialize, and a
+            //     genuine miss. Only the last is a statement about the block.
+            //     Branding on the first three permanently exiles VALID blocks
+            //     on a damaged chainstate — precisely the outcome BUG #277
+            //     went out of its way to avoid at the ApplyBlock site below.
+            //
+            //  2. The "parent is the tip, UTXO set is current" premise does not
+            //     hold on the REORG path. ActivateBestChainStep calls
+            //     ConnectTip(..., skipValidation=true) AFTER DisconnectTip has
+            //     rolled the UTXO set back; the rollback-reconnect arm then
+            //     re-connects previously-canonical blocks the same way. If the
+            //     roll-back left the set damaged, this gate would brand a
+            //     canonical block BLOCK_FAILED_VALID and then mark every
+            //     descendant BLOCK_FAILED_CHILD — unrecoverable without a
+            //     resync, from a transient cause.
+            //
+            // Resolution: keep branding for every genuine consensus rejection
+            // (including a true NOT_FOUND input — spending a non-existent
+            // output is a block verdict, on the reorg path as much as at the
+            // tip), and route ONLY the "UTXO layer cannot answer" case to the
+            // BUG #277 non-permanent path: count it toward the consecutive-
+            // failure threshold, signal rebuild if it persists, leave the
+            // block retryable.
+            if (fConnectStateUnavailable) {
+                std::cerr << "[Chain] ERROR: Block " << pindex->nHeight
+                          << " REFUSED by connect-path validator: " << connectError
+                          << std::endl;
+                std::cerr << "[Chain] Chainstate problem, not a block verdict — "
+                          << "block left retryable (NOT marked BLOCK_FAILED_VALID)"
+                          << std::endl;
+
+                // CON-11: single hoisted policy. See RecordUTXOFailure.
+                RecordUTXOFailure(pindex->nHeight);
+                return false;
+            }
+
+            std::cerr << "[Chain] ERROR: Block " << pindex->nHeight
+                      << " REJECTED by connect-path validator: " << connectError << std::endl;
+
+            // Genuine consensus failure — mark permanently failed (do not retry),
+            // mirroring the MIK/DNA/attestation reject blocks above.
             pindex->nStatus |= CBlockIndex::BLOCK_FAILED_VALID;
             if (pdb != nullptr) {
                 pdb->WriteBlockIndex(blockHash, *pindex);
@@ -3639,26 +6292,35 @@ bool CChainState::ConnectTip(CBlockIndex* pindex, const CBlock& block, bool skip
     }
 
     // ====================================================================
-    // ⚠️ ORDERING IS DELIBERATE — LP-4 (below, cheap) RUNS BEFORE LP-10 (VDF).
-    // Both PRs independently placed their check 'immediately before ApplyBlock',
-    // so they collided on merge. LP-4's merkle recompute + duplicate-tx scan are
-    // microsecond, side-effect-free, structural checks on the block's own bytes.
-    // LP-10's Wesolowski verify is ~44 ms of class-group arithmetic and its own
-    // comment states it is placed LAST for exactly that DoS reason. Running the
-    // cheap structural checks first preserves BOTH rationales; inverting them
-    // would spend 44 ms on blocks the microsecond check already rejects.
     // LP-4: MERKLE-ROOT DEFENSE-IN-DEPTH (CVE-2012-2459, restore D1)
     // ====================================================================
+    // ORDERING (corrected 2026-09-13, reconcile). This block sits AFTER
+    // ConnectBlockChecks and BEFORE the VDF gate below. Until then it sat
+    // BELOW the VDF gate while its comment claimed it ran first.
+    //  - With a UTXO set attached (every production path), ConnectBlockChecks
+    //    has already recomputed the merkle root (connect_checks.cpp:77, CHECK 1)
+    //    and rejected duplicate txids (connect_checks.cpp:147), so this block
+    //    is REDUNDANT there. Placed after ConnectBlockChecks, it changes neither
+    //    a verdict nor the logged rejection reason in production.
+    //  - It is the ONLY merkle guard when ConnectBlockChecks does not run
+    //    (pUTXOSet == nullptr, reachable only under the test-only
+    //    SetTestAllowConnectWithoutUTXOSet flag). Its purpose is to be a guard
+    //    independent of the UTXO layer, so it must not depend on ordering luck:
+    //    above the ~44 ms Wesolowski verify, a block the microsecond structural
+    //    check rejects is rejected for MERKLE on every configuration and never
+    //    pays for the VDF verify. vdf_consensus_test pins that order.
+    //
     // Recompute the merkle root from this block's own transactions and
     // compare it to the header-committed hashMerkleRoot (which PoW binds).
     // This is the principled, mechanism-independent guard against the
-    // CVE-2012-2459 merkle-malleability attack: a forged block keeps a valid
-    // header but supplies a DIFFERENT block.vtx that reproduces the same root
-    // via last-node duplication. The orphan arrival path already does this
-    // (block_processing.cpp:1115); the tip-connect path historically did not,
-    // leaving CVE closure to rest INCIDENTALLY on ApplyBlock's UTXO double-
-    // spend catch. Restoring D1 here makes the defense refactor-proof (e.g.
-    // survives any future assume-valid / UTXO-skip fast path).
+    // CVE-2012-2459 merkle malleability: the body must be the one the header
+    // commits to. The orphan arrival path does this
+    // (block_processing.cpp:1509/1521), as does the arrival content gate
+    // (block_processing.cpp:1142/1144). When LP-4 landed, the tip-connect path
+    // did not, leaving CVE closure to rest INCIDENTALLY on ApplyBlock's UTXO
+    // double-spend catch. Keeping D1 here, independent of the UTXO layer,
+    // makes the defense refactor-proof (e.g. survives any future
+    // assume-valid / UTXO-skip fast path).
     //
     // UNCONDITIONAL by design: runs for ALL ConnectTip calls, including
     // skipValidation=true reorg reconnects, with NO assume-valid exemption.
@@ -3668,7 +6330,7 @@ bool CChainState::ConnectTip(CBlockIndex* pindex, const CBlock& block, bool skip
     // ADDITIVE and rejects nothing currently accepted. It only adds a cheap,
     // side-effect-free rejection point ahead of UTXO application.
     //
-    // Mirrors the orphan-path defense (block_processing.cpp:1115/1127): the
+    // Mirrors the orphan-path defense (block_processing.cpp:1509/1521): the
     // recompute (D1) catches mutations that alter the root (tampered/reordered/
     // truncated txs), while the duplicate-tx check (D2) catches the specific
     // CVE-2012-2459 last-node-duplication shape, whose forged tx list
@@ -3718,33 +6380,68 @@ bool CChainState::ConnectTip(CBlockIndex* pindex, const CBlock& block, bool skip
         }
     }
 
-    // LP-10 (CRITICAL/incident, subsumes LP-8): VDF Wesolowski proof +
-    // coinbase MIK-signature verification — the authoritative enforcement
-    // point on the production connect path.
-    // ====================================================================
-    // Before this fix, CheckVDFProof and the VDF-block MIK signature were
-    // NOT verified on any production connect path (they lived only in dead
-    // CBlockValidator::CheckBlock; CheckProofOfWorkDFMP early-returns true
-    // for VDF blocks). A forged vdfOutput/proof or MIK signature was accepted.
+    // ========================================================================
+    // VDF PROOF-OF-WORK ENFORCEMENT (v4+ Wesolowski proof) — reorg-safe.
+    // ========================================================================
+    // Every accept path must verify the VDF proof via CheckVDFProof. This is
+    // the single call that makes good on the
+    // "VDF proof validated in CheckVDFProof / at ConnectBlock" deferral comments
+    // scattered across the header/PoW/fork paths.
     //
-    // Both checks are STRUCTURAL (no chain/identity-state dependence beyond a
-    // reorg-safe reference-pubkey lookup that degrades to pass-on-missing), so
-    // they run for ALL connect paths INCLUDING skipValidation=true reorg
-    // reconnects — VDF block selection is effectively a reorg every block, so
-    // a reorg-connected forged block must not bypass this.
+    // Placement rationale:
+    //  - REORG-SAFE: sits OUTSIDE every `if (!skipValidation)` block, in the
+    //    same region as the sibling reorg-safe checks (CheckDNAHashEquality /
+    //    CheckMIKAttestations), so it runs for normal connects AND reorg /
+    //    fork-activation connects (skipValidation=true). A VDF block with an
+    //    invalid proof arriving as a reorg candidate must be refused, so it MUST
+    //    run on reorg connects too.
+    //  - DoS ORDERING: placed LAST — after the cheap PoW/MIK/DNA/attestation/
+    //    cooldown gates, after ConnectBlockChecks (merkle/value/signatures) and
+    //    after LP-4's UTXO-independent merkle block above, and immediately
+    //    BEFORE ApplyBlock mutates the UTXO set — so a junk
+    //    block is culled by the µs/ms checks before the ~44 ms class-group
+    //    verify. CheckVDFProof itself also does its µs-cheap commitment/format
+    //    checks before the expensive create_discriminant + Wesolowski step.
+    //  - Context-independent: needs only block + height + prevHash + iterations,
+    //    so it is correct here regardless of identity-DB / tracker undo state.
     //
-    // Activation-gated by vdfProofEnforcementHeight: below it, blocks are
-    // grandfathered (the existing chain is never retroactively re-verified);
-    // at/above it, a forged proof or signature is rejected. Runs BEFORE
-    // ApplyBlock so a forged block never mutates the UTXO set.
-    if (block.IsVDFBlock()) {
-        std::string vdfProofError;
-        if (!CheckVDFProofConnect(block, pindex->nHeight,
-                                  block.hashPrevBlock, vdfProofError)) {
+    // The IBD assume-valid skip is gated on the DEDICATED vdfAssumeValidHeight
+    // (default 0 => verify every block from height 1; a tip/reorg block is never
+    // skipped). ConnectPathCheckVDF encapsulates the gate + the verify.
+    {
+        const bool fInitialBlockDownloadVDF =
+            g_node_context.sync_coordinator &&
+            g_node_context.sync_coordinator->IsInitialBlockDownload();
+        std::string vdfError;
+        const ConnectGateVerdict vdfVerdict = ConnectPathCheckVDF(
+            block, pindex->nHeight, block.hashPrevBlock,
+            fInitialBlockDownloadVDF, vdfError);
+
+        // CON-23 tri-state, same routing as the timestamp gate above.
+        //
+        // NOTE (measured 2026-09-07): this STATE_UNAVAILABLE arm is currently
+        // UNREACHABLE. ConnectPathCheckTimestampGap at :1514 already refuses on
+        // params == nullptr, so ConnectTip never reaches here in that state.
+        // Kept as defence in depth against a future reordering of the gates;
+        // the reachable site is the arrival preflight in block_processing.cpp.
+        // STATE_UNAVAILABLE is a statement about OUR NODE (chainparams absent),
+        // never about the block: refuse the connect, persist NOTHING, leave it
+        // retryable. Stamping here would permanently exile a valid block for a
+        // local condition — the CON-11 defect class.
+        if (vdfVerdict == ConnectGateVerdict::STATE_UNAVAILABLE) {
+            std::cerr << "[Chain] Verdict NOT persisted: VDF rule could not be "
+                         "evaluated at height " << pindex->nHeight << " — " << vdfError
+                      << ". Block left retryable." << std::endl;
+            return false;
+        }
+        if (vdfVerdict == ConnectGateVerdict::REJECT) {
             std::cerr << "[Chain] ERROR: Block " << pindex->nHeight
                       << " REJECTED: VDF proof verification failed" << std::endl;
-            std::cerr << "[Chain] " << vdfProofError << std::endl;
+            std::cerr << "[Chain] " << vdfError << std::endl;
 
+            // Forged/invalid VDF proof is a genuine consensus failure — mark
+            // permanently failed so it is never retried (mirrors the MIK/DNA/
+            // attestation/connect-validator reject blocks above).
             pindex->nStatus |= CBlockIndex::BLOCK_FAILED_VALID;
             if (pdb != nullptr) {
                 pdb->WriteBlockIndex(blockHash, *pindex);
@@ -3752,8 +6449,27 @@ bool CChainState::ConnectTip(CBlockIndex* pindex, const CBlock& block, bool skip
             return false;
         }
 
+        // VDF coinbase MIK signature — same seam, same tri-state routing.
+        // Ported from LP-10 (2026-09-13): CheckProofOfWorkDFMP
+        // early-returns for VDF blocks, so nothing else on this path verifies a
+        // VDF block's coinbase MIK signature. Gated OFF by
+        // vdfMIKSigEnforcementHeight (999999999 on every network) pending a
+        // history replay — see the chainparams comment.
         std::string mikSigError;
-        if (!CheckVDFBlockMIKSignature(block, pindex->nHeight, mikSigError)) {
+        const ConnectGateVerdict mikVerdict =
+            ConnectPathCheckVDFMIKSig(block, pindex->nHeight, mikSigError);
+
+        // STATE_UNAVAILABLE is a statement about OUR NODE (chainparams absent,
+        // or the identity DB incomplete mid-reorg), never about the block:
+        // refuse the connect, persist NOTHING, leave it retryable. LP-10
+        // fail-OPENED here; stamping instead would be the CON-11 defect class.
+        if (mikVerdict == ConnectGateVerdict::STATE_UNAVAILABLE) {
+            std::cerr << "[Chain] Verdict NOT persisted: VDF MIK signature could not "
+                         "be evaluated at height " << pindex->nHeight << " — "
+                      << mikSigError << ". Block left retryable." << std::endl;
+            return false;
+        }
+        if (mikVerdict == ConnectGateVerdict::REJECT) {
             std::cerr << "[Chain] ERROR: Block " << pindex->nHeight
                       << " REJECTED: VDF block MIK signature invalid" << std::endl;
             std::cerr << "[Chain] " << mikSigError << std::endl;
@@ -3776,19 +6492,9 @@ bool CChainState::ConnectTip(CBlockIndex* pindex, const CBlock& block, bool skip
             // UTXO lookup failures indicate UTXO set corruption (e.g., after OOM crash),
             // NOT that the block is actually invalid. Marking it permanently failed
             // prevents the node from ever syncing past this point.
-            // Instead, track consecutive failures. If persistent, signal corruption
-            // so the IBD coordinator can trigger a full chain resync.
-            int failures = ++m_consecutive_utxo_failures;
-            std::cerr << "[Chain] UTXO failure #" << failures << " at height " << pindex->nHeight
-                      << " (threshold=" << MAX_UTXO_FAILURES_BEFORE_REBUILD << ")" << std::endl;
-
-            if (failures >= MAX_UTXO_FAILURES_BEFORE_REBUILD) {
-                std::cerr << "[Chain] CRITICAL: " << failures << " consecutive UTXO failures detected!"
-                          << std::endl;
-                std::cerr << "[Chain] UTXO set appears corrupted. Signaling auto-recovery."
-                          << std::endl;
-                m_utxo_needs_rebuild.store(true);
-            }
+            // CON-11: single hoisted policy, identical to the connect-path
+            // validator site above. See RecordUTXOFailure.
+            RecordUTXOFailure(pindex->nHeight);
 
             return false;
         }
@@ -3797,7 +6503,12 @@ bool CChainState::ConnectTip(CBlockIndex* pindex, const CBlock& block, bool skip
     // Reset UTXO failure counter on success
     m_consecutive_utxo_failures.store(0);
 
-    std::cout << " done" << std::endl;
+    // OPS-5: this was a bare " done" fragment on the hot path (once per
+    // connected block — ~93k times over a full sync, ~24% of total log
+    // volume). No "Doing X..." half exists anywhere in this function to fold
+    // it into (grep-confirmed) and each cout call already lands on its own
+    // timestamped line, so the pairing this was meant to read as was already
+    // lost by the time it reached a log file. Dropped.
 
     // Step 2: Update pnext pointer on parent
     if (pindex->pprev != nullptr) {
@@ -3895,12 +6606,15 @@ bool CChainState::DisconnectTip(CBlockIndex* pindex, bool force_skip_utxo) {
     // nStatus; caller holds cs_main. Unconditional — this runs once per
     // disconnected block, not per RPC poll.
     m_chainTipsCacheDirty = true;
+    m_lastDisconnectVDFRepairQueued = false;
 
+#ifdef DILITHION_TEST_HOOKS
     // Phase 5 TEST-ONLY override hook (chain_case_2_5_equivalence_tests).
-    // Production never sets this; default-empty std::function falls through.
+    // COMPILED OUT of production chain.o (see chain.h, DILITHION_TEST_HOOKS).
     if (m_testDisconnectTipOverride) {
         return m_testDisconnectTipOverride(pindex);
     }
+#endif
 
     // ============================================================================
     // CS-005: Chain Reorganization Rollback - DisconnectTip Implementation
@@ -3918,9 +6632,41 @@ bool CChainState::DisconnectTip(CBlockIndex* pindex, bool force_skip_utxo) {
 
         // Step 1: Load block data from database (needed for UTXO undo)
         if (pdb != nullptr) {
-            if (pdb->ReadBlock(pindex->GetBlockHash(), block)) {
+            std::string notTheBlock;
+            const bool read = pdb->ReadBlock(pindex->GetBlockHash(), block);
+            if (read && VDFStoredBytesAreTheBlock(pindex, block, notTheBlock)) {
                 block_loaded = true;
-            } else if (!force_skip_utxo) {
+            } else if (read) {
+                // N3 (W fold round 5): bytes that are verifiably NOT this block
+                // are never consumed AND never skipped past, with or without
+                // force_skip_utxo: a disconnect without undo over a body that
+                // is not the block would leave the UTXO set holding that
+                // block's outputs. Refused before any change. The bytes were
+                // re-verified and erased under cs_main (OnVDFFactFault) and are
+                // re-fetched; nothing consumed them.
+                std::cerr << "[Chain] Disconnect REFUSED at height " << pindex->nHeight
+                          << ": the stored bytes are not this block (" << notTheBlock
+                          << "). Nothing changed; the honest bytes are re-fetched." << std::endl;
+                m_lastDisconnectVDFRepairQueued = true;
+                return false;
+            } else if (!force_skip_utxo || VDFWindowRulesEnabled(Dilithion::g_chainParams)) {
+                // N2 (W fold round 5): unreadable bytes the disconnect must
+                // consume take the same repair as a missing fact (re-fetch
+                // queued, repair recorded) on networks running the window
+                // rules. The caller keeps the activation target.
+                //
+                // Fold round 6: on those networks this holds WITH
+                // force_skip_utxo too. Unreadable bytes fail closed exactly as
+                // bytes that are read but are not the block do (N3, above): a
+                // disconnect without undo would leave the UTXO set holding the
+                // block's outputs, and unreadable must never be weaker than
+                // wrong. Elsewhere (DIL) force_skip_utxo keeps its IBD-recovery
+                // meaning (the branch below).
+                if (VDFWindowRulesEnabled(Dilithion::g_chainParams)) {
+                    OnVDFFactFault(pindex, VDFFactStatus::MISSING,
+                                   "block bytes unreadable when a disconnect needed them");
+                    m_lastDisconnectVDFRepairQueued = true;
+                }
                 std::cerr << "[Chain] ERROR: Failed to load block from database for disconnect at height "
                           << pindex->nHeight << std::endl;
                 return false;
@@ -3997,11 +6743,9 @@ bool CChainState::DisconnectTip(CBlockIndex* pindex, bool force_skip_utxo) {
         // Step 5: Unmark block as on main chain
         pindex->nStatus &= ~CBlockIndex::BLOCK_VALID_CHAIN;
 
-        // Cache values for callbacks (called outside lock)
         disconnectHeight = pindex->nHeight;
         disconnectHash = pindex->GetBlockHash();
     }
-    // cs_main released here
 
     // Return non-coinbase transactions to mempool for re-mining
     // UTXO inputs have been restored by UndoBlock above, so txs are valid again
@@ -4071,7 +6815,8 @@ bool CChainState::DisconnectTip(CBlockIndex* pindex, bool force_skip_utxo) {
     return true;
 }
 
-int CChainState::DisconnectToHeight(int targetHeight, CBlockchainDB& db, int batchSize) {
+int CChainState::DisconnectToHeight(int targetHeight, CBlockchainDB& db, int batchSize,
+                                    bool allowDeep) {
     std::unique_lock<std::recursive_mutex> lock(cs_main);
 
     // Perf fix 2026-07-12: this loop reassigns pindexTip directly (not via
@@ -4091,6 +6836,29 @@ int CChainState::DisconnectToHeight(int targetHeight, CBlockchainDB& db, int bat
         }
     }
 
+    // REORG-DEPTH FINALITY CAP (REORG_DEPTH_FINALITY_DESIGN §6.1, suspenders).
+    // Consensus::MAX_REORG_DEPTH is a HARD finality bound, but historically it was
+    // enforced ONLY on the in-band ActivateBestChain path (chain.cpp:881). The
+    // automatic IBD/fork-recovery callers reach THIS chokepoint directly and were
+    // bounded only by the checkpoint floor above. Header work on VDF is not a
+    // sufficient authority for a deep reorg. This
+    // guard makes the cap the standing finality bound on EVERY automatic disconnect.
+    // Default allowDeep=false closes the CLASS (both known recovery sites + any
+    // future automatic caller); only explicit operator actions (invalidateblock /
+    // startup revalidation) pass allowDeep=true, and they stay checkpoint-bounded by
+    // the floor above. The >cap case is routed by the callers to the operator-gated
+    // full-rebuild flow (re-IBD from genesis re-applies checkpoints; genesis-up
+    // activation is cap-exempt), which is the correct posture for a >60 divergence.
+    if (!allowDeep) {
+        const int depth = pindexTip->nHeight - targetHeight;  // > 0, guaranteed above
+        if (depth > Consensus::MAX_REORG_DEPTH) {
+            std::cerr << "[DisconnectToHeight] Refusing automatic disconnect of " << depth
+                      << " blocks (> MAX_REORG_DEPTH=" << Consensus::MAX_REORG_DEPTH
+                      << "); route to operator rebuild" << std::endl;
+            return -1;
+        }
+    }
+
     int totalDisconnected = 0;
     int remaining = pindexTip->nHeight - targetHeight;
 
@@ -4106,12 +6874,31 @@ int CChainState::DisconnectToHeight(int targetHeight, CBlockchainDB& db, int bat
         }
         uint256 forkPointHash = pWalk ? pWalk->GetBlockHash() : uint256();
 
-        m_reorgWAL->BeginReorg(forkPointHash,
-                               pindexTip->GetBlockHash(),
-                               uint256(),  // target tip unknown (IBD will find it)
-                               disconnectHashes,
-                               std::vector<uint256>());  // connect blocks unknown
-        m_reorgWAL->EnterDisconnectPhase();
+        // A record held from a failed pointer write is released first; if it
+        // cannot be, BeginReorg refuses and the disconnect is refused with it.
+        // The refusal used to be ignored: the loop then ran with no record of
+        // its own, and the CompleteReorg at the end deleted the HELD record
+        // while the held flag stayed set (the pointer still stale on disk).
+        ReleaseHeldReorgWAL();
+        if (!m_reorgWAL->BeginReorg(forkPointHash,
+                                    pindexTip->GetBlockHash(),
+                                    uint256(),  // target tip unknown (IBD will find it)
+                                    disconnectHashes,
+                                    std::vector<uint256>())) {  // connect blocks unknown
+            // A write that failed leaves its record marked active; close that
+            // one. A held record, or the record of a DisconnectToHeight that is
+            // between batches with cs_main released, is the reason for the
+            // refusal and must stay (see CloseRecordOfRefusedBegin).
+            CloseRecordOfRefusedBegin();
+            std::cerr << "[DisconnectToHeight] Failed to write reorg WAL - refusing to "
+                      << "disconnect; nothing was changed" << std::endl;
+            return -1;
+        }
+        // A failed phase write refuses the disconnect as a failed begin does:
+        // nothing has been disconnected, and the record is closed.
+        if (!EnterReorgWALDisconnectPhase()) {
+            return -1;
+        }
     }
 
     while (pindexTip && pindexTip->nHeight > targetHeight) {
@@ -4123,7 +6910,13 @@ int CChainState::DisconnectToHeight(int targetHeight, CBlockchainDB& db, int bat
             if (!DisconnectTip(pindexTip, false /* force_skip_utxo */)) {
                 std::cerr << "[DisconnectToHeight] DisconnectTip failed at height "
                           << pindexTip->nHeight << std::endl;
-                if (m_reorgWAL) m_reorgWAL->AbortReorg();
+                // Blocks above this one may already be disconnected while the
+                // pointer on disk still names an older tip. Aborting the record
+                // here left that torn state with no record at all; the exit
+                // writes the pointer for the tip the UTXO set holds and then
+                // completes the record, or holds it when the write fails. The
+                // failure is still reported (-1): the callers fail-stop on it.
+                SettleDisconnectToHeightExit(db, totalDisconnected);
                 return -1;
             }
 
@@ -4134,9 +6927,14 @@ int CChainState::DisconnectToHeight(int targetHeight, CBlockchainDB& db, int bat
             batchCount++;
         }
 
-        // Persist progress after each batch
+        // Persist progress after each batch. A write that fails is not an exit
+        // by itself: the record begun above covers the loop, and every exit
+        // below writes the tip again and settles the record.
         if (pindexTip) {
-            db.WriteBestBlock(pindexTip->GetBlockHash());
+            if (!WriteBestBlockForRollbackStop(pindexTip->GetBlockHash(), &db)) {
+                std::cerr << "[DisconnectToHeight] WARNING: could not persist the best-block pointer at height "
+                          << pindexTip->nHeight << "; the reorg WAL record stays open" << std::endl;
+            }
         }
         if (m_reorgWAL) {
             m_reorgWAL->UpdateDisconnectProgress(static_cast<uint32_t>(totalDisconnected));
@@ -4155,15 +6953,14 @@ int CChainState::DisconnectToHeight(int targetHeight, CBlockchainDB& db, int bat
         }
     }
 
-    // Final persist
-    if (pindexTip) {
-        db.WriteBestBlock(pindexTip->GetBlockHash());
-    }
-
-    // WAL: Mark disconnect phase complete (connect phase handled by normal IBD)
-    if (m_reorgWAL) {
-        m_reorgWAL->CompleteReorg();
-    }
+    // Final exit. The last batch ended with a pointer write; when it landed the
+    // record is completed, when it did not the write is tried again (once) and
+    // the record is completed if that lands and HELD if it does not. It used to
+    // be completed either way, leaving the pointer behind the UTXO set with no
+    // record. The disconnect itself succeeded, so its count is still returned;
+    // the next successful best-block write releases a held record.
+    // (WAL: the connect phase is handled by normal IBD.)
+    SettleDisconnectToHeightExit(db, totalDisconnected);
 
     return totalDisconnected;
 }
@@ -4403,6 +7200,23 @@ std::vector<uint256> CChainState::ResolveLocatorHashes(int headersHeight,
     return out;
 }
 
+std::vector<ActivatedAncestor> CChainState::GetActivatedAncestors(const uint256& startHash, int maxDepth) const {
+    std::vector<ActivatedAncestor> out;
+    std::lock_guard<std::recursive_mutex> lock(cs_main);
+    auto it = mapBlockIndex.find(startHash);
+    const CBlockIndex* p = (it == mapBlockIndex.end()) ? nullptr : it->second.get();
+    while (p != nullptr && static_cast<int>(out.size()) < maxDepth) {
+        ActivatedAncestor a;
+        a.hash = p->GetBlockHash();
+        a.header = p->header;
+        a.height = p->nHeight;
+        a.chainWork = p->nChainWork;
+        out.push_back(std::move(a));
+        p = p->pprev;
+    }
+    return out;
+}
+
 std::vector<uint256> CChainState::GetAncestorHashes(const std::vector<int>& heights,
                                                     int* tipHeightOut) const {
     // P2P-16. The whole point is that the walk happens INSIDE this lock and only
@@ -4453,7 +7267,7 @@ std::string CChainState::OffCanonicalReason() const {
     // rejected leaf to m_setBlockIndexCandidates, so the old predicate fired on
     // a healthy on-canonical node → cry-wolf monitor.py alerts. Genuine drift
     // detection (distinct from depth-rejection) is a v2 item (F7 anchored-root).
-    // v4.6 fold (A/HIGH-2, Will's call 2026-08-15: wire it for real): the
+    // v4.6 fold (A/HIGH-2, 2026-08-15: wire it for real): the
     // off-canonical LATCH also drives the signal. The legacy activation path
     // rejects a too-deep reorg WITHOUT flagging a rebuild (no auto-recovery
     // there — that behavioral parity is a separate decision), so before this
@@ -4565,7 +7379,14 @@ void CChainState::RegisterTipUpdateCallback(TipUpdateCallback callback) {
 
 void CChainState::NotifyTipUpdate(const CBlockIndex* pindex) {
     // NOTE: Caller must already hold cs_main lock.
-    // All four call sites are inside ActivateBestChain, which owns the guard.
+    // Every call site runs inside ActivateBestChain, which owns the guard and
+    // declares the one TipNotifyDrain (census, W fold round 4): its legacy
+    // Cases 2, 2.5 (success and rewind) and 3 directly; the new-path dispatch,
+    // directly and inside ActivateBestChainStep (whose only caller is
+    // ActivateBestChain); and
+    // StopRollbackAtConsistentTip, whose only callers are ActivateBestChain's
+    // three rollback-stop arms. Ten call sites at CASE25-P (the earlier count of seven
+    // had drifted); grep "NotifyTipUpdate(" to re-count.
     //
     // P2P-14/15: this SNAPSHOTS and returns. It does not invoke callbacks —
     // invoking them here is what created the cs_main → cs_headers edge that
@@ -4581,12 +7402,12 @@ void CChainState::NotifyTipUpdate(const CBlockIndex* pindex) {
 
     // UNDRAINED-QUEUE CANARY.
     //
-    // All four NotifyTipUpdate call sites (chain.cpp:684, :749, :803, :1324)
-    // are inside ActivateBestChain, which declares the one TipNotifyDrain. So
-    // the queue is bounded by the notifications of a single activation — a
-    // handful — and is emptied before that function returns.
+    // Every NotifyTipUpdate call site (the ten counted above) is inside
+    // ActivateBestChain, which declares the one TipNotifyDrain. So the queue is
+    // bounded by the notifications of a single activation — a handful — and is
+    // emptied before that function returns.
     //
-    // The failure this guards is a FUTURE one: someone adds a fifth call site
+    // The failure this guards is a FUTURE one: someone adds a call site
     // in a scope with no TipNotifyDrain. That notification would be queued and
     // never fired, so a tip update would be silently dropped and the queue
     // would grow without bound. Both halves of that are invisible — no crash,
@@ -4702,7 +7523,8 @@ void CChainState::RecordUndoFailure(const uint256& blockHash, int height) {
                   << " consecutive=" << failures
                   << ". Triggering auto_rebuild." << std::endl;
         // v4.3.3 F16: BUG #277 persistent UndoBlock failure → UndoFailure cause.
-        FlagChainRebuild(ChainRebuildReason::UndoFailure);
+        // CON-11: LOCAL fault -> fail-stop, never a wipe. See HaltActivation.
+        HaltActivation("persistent UndoBlock failure (undo data missing or unreadable)", pindexTip ? pindexTip->nHeight : -1);
     }
 }
 
@@ -4982,55 +7804,128 @@ void CChainState::MarkBlockAsFailed(CBlockIndex* pindex)
     }
 }
 
-void CChainState::MarkBlockAsValid(CBlockIndex* pindex)
+bool CChainState::MarkBlockAsValid(CBlockIndex* pindex)
 {
-    if (!pindex) return;
+    if (!pindex) return true;
     std::lock_guard<std::recursive_mutex> lock(cs_main);
 
     // Perf fix 2026-07-12: flips nStatus on already-indexed entries below,
     // outside AddBlockIndex's dirty-flag hook.
     m_chainTipsCacheDirty = true;
 
-    // Clear failure flags on the target.
-    pindex->nStatus &= ~CBlockIndex::BLOCK_FAILED_MASK;
-
-    // Clear BLOCK_FAILED_CHILD on descendants. NOTE: BLOCK_FAILED_VALID on
-    // a descendant stays — that flag means the descendant ITSELF failed
-    // validation independently, not that an ancestor did. Reconsider only
-    // unblocks the ancestry-implied failure.
+    // The clear is computed in memory FIRST, recording every changed
+    // record (target first, then descendants in walk order) with its prior
+    // status, then persisted as ONE batched, synced write (the equivalent of
+    // Core's WriteBatchSync over the dirty block indexes).
     //
-    // Phase 5 BLOCKER 2 fix (red-team audit 2026-04-26): an
-    // independently-FAILED_VALID descendant must act as a BARRIER for
-    // further propagation. Its OWN descendants may legitimately be
-    // BLOCK_FAILED_CHILD because of the independently-failed sub-tree
-    // root, NOT because of the originally-reconsidered ancestor. If we
-    // propagated "reconsidered" through the still-invalid descendant
-    // we'd incorrectly clear FAILED_CHILD on grandchildren that should
-    // stay marked.
-    std::set<CBlockIndex*> reconsidered{pindex};
-    bool changed = true;
-    while (changed) {
-        changed = false;
-        for (const auto& kv : mapBlockIndex) {
-            CBlockIndex* p = kv.second.get();
-            if (reconsidered.count(p) > 0) continue;
-            if (!p->pprev) continue;
-            if (reconsidered.count(p->pprev) > 0) {
-                p->nStatus &= ~CBlockIndex::BLOCK_FAILED_CHILD;
-                // Only propagate "reconsidered" if this descendant is no
-                // longer invalid after clearing FAILED_CHILD. An
-                // independently-failed descendant blocks the walk so its
-                // own sub-tree retains its inherited-failure flags.
-                if (!p->IsInvalid()) {
-                    reconsidered.insert(p);
-                    changed = true;
+    // Contract: on false, memory is unchanged. Disk is unchanged, OR (when
+    // leveldb reports a failure after the log append) the WHOLE batch may be
+    // recovered at restart; never a partial batch. Memory is never laxer than
+    // disk either way. (The ClearStampOfRemovedBytes caller keeps its target
+    // owed on false; MarkBlockAsValid does not own the owed set.)
+    //
+    // Exception safety (R1 LB-1): each entry is recorded in `before` and
+    // `records` BEFORE its nStatus is mutated, and the walk plus the batch
+    // write run under one catch that restores every recorded status and
+    // rethrows. An exception (bad_alloc in an emplace, a throw out of the
+    // write) during the clear-and-persist step therefore never leaves memory
+    // laxer than disk. This covers that step only: RecomputeCandidates() below
+    // runs after the commit and is not covered.
+    std::vector<std::pair<uint256, const CBlockIndex*>> records;
+    std::vector<std::pair<CBlockIndex*, uint32_t>> before;
+
+    try {
+        // Clear failure flags on the target.
+        const uint32_t targetStatusBefore = pindex->nStatus;
+        if ((targetStatusBefore & ~CBlockIndex::BLOCK_FAILED_MASK) != targetStatusBefore) {
+            before.emplace_back(pindex, targetStatusBefore);
+            records.emplace_back(pindex->GetBlockHash(), pindex);
+            pindex->nStatus &= ~CBlockIndex::BLOCK_FAILED_MASK;
+        }
+
+        // Clear BLOCK_FAILED_CHILD on descendants. NOTE: BLOCK_FAILED_VALID on
+        // a descendant stays — that flag means the descendant ITSELF failed
+        // validation independently, not that an ancestor did. Reconsider only
+        // unblocks the ancestry-implied failure.
+        //
+        // Phase 5 BLOCKER 2 fix (red-team audit 2026-04-26): an
+        // independently-FAILED_VALID descendant must act as a BARRIER for
+        // further propagation. Its OWN descendants may legitimately be
+        // BLOCK_FAILED_CHILD because of the independently-failed sub-tree
+        // root, NOT because of the originally-reconsidered ancestor. If we
+        // propagated "reconsidered" through the still-invalid descendant
+        // we'd incorrectly clear FAILED_CHILD on grandchildren that should
+        // stay marked.
+        std::set<CBlockIndex*> reconsidered{pindex};
+        bool changed = true;
+        while (changed) {
+            changed = false;
+            for (const auto& kv : mapBlockIndex) {
+                CBlockIndex* p = kv.second.get();
+                if (reconsidered.count(p) > 0) continue;
+                if (!p->pprev) continue;
+                if (reconsidered.count(p->pprev) > 0) {
+                    const uint32_t statusBefore = p->nStatus;
+                    if ((statusBefore & ~CBlockIndex::BLOCK_FAILED_CHILD) != statusBefore) {
+                        before.emplace_back(p, statusBefore);
+                        records.emplace_back(p->GetBlockHash(), p);
+                        p->nStatus &= ~CBlockIndex::BLOCK_FAILED_CHILD;
+                    }
+                    // Only propagate "reconsidered" if this descendant is no
+                    // longer invalid after clearing FAILED_CHILD. An
+                    // independently-failed descendant blocks the walk so its
+                    // own sub-tree retains its inherited-failure flags.
+                    if (!p->IsInvalid()) {
+                        reconsidered.insert(p);
+                        changed = true;
+                    }
                 }
             }
         }
+
+        // pdb == nullptr: no DB attached, nothing to persist; returns true.
+        if (pdb != nullptr && !records.empty()) {
+            bool written;
+#ifdef DILITHION_TEST_HOOKS
+            if (m_testBlockIndexWriteVeto && !m_testBlockIndexWriteVeto(records))
+                written = false;
+            else
+#endif
+                written = pdb->WriteBlockIndexBatch(records);
+            if (!written) {
+                for (const auto& b : before) b.first->nStatus = b.second;
+                // Best-effort diagnostics: GetHex allocates and stream ops can
+                // throw; that must not turn the designed `return false` into an
+                // exception (the caller's owed-retry would be skipped).
+                try {
+                    for (const auto& r : records) {
+                        std::cerr << "[Chain] CRITICAL: could not persist the cleared failure flags of block "
+                                  << r.first.GetHex()
+                                  << "; memory is restored to the failure flags, and on disk the batch either did not"
+                                     " apply or applies whole at restart (never partially)" << std::endl;
+                    }
+                } catch (...) {}
+                return false;
+            }
+        }
+    } catch (...) {
+        for (const auto& b : before) b.first->nStatus = b.second;
+        // Best-effort diagnostic AFTER the restore: it can itself throw (GetHex
+        // allocates) and must not replace the original exception.
+        try {
+            std::cerr << "[Chain] CRITICAL: exception while clearing failure flags (block "
+                      << pindex->GetBlockHash().GetHex()
+                      << "); every status restored in memory, nothing cleared; rethrowing" << std::endl;
+        } catch (...) {}
+        throw;
     }
 
     // Candidate set must be rebuilt — newly-eligible leaves may now qualify.
+    // This runs AFTER the commit. An exception here leaves memory == disk
+    // (cleared and persisted) with the tips cache dirty; restoration is
+    // deliberately not attempted because the commit is durable.
     RecomputeCandidates();
+    return true;
 }
 
 CBlockIndex* CChainState::FindMostWorkChainImpl()
@@ -5097,7 +7992,8 @@ CBlockIndex* CChainState::FindMostWorkChainImpl()
             // INVARIANT ASSUMPTION (Cursor pre-impl S4, 2026-05-04): F5's
             // intermediates-only design relies on F3 actually running and
             // catching a missing-data leaf. F3 in ActivateBestChainStep is
-            // gated on `(pdb || m_testReadBlockOverride)`. In production
+            // gated on `pdb != nullptr` (or, in DILITHION_TEST_HOOKS builds
+            // only, a set m_testReadBlockOverride). In production
             // pdb is always non-null (constructed at node startup before
             // any reorg can happen), so the invariant holds. In test
             // scaffolds where neither pdb nor a test override is wired,
@@ -5122,7 +8018,7 @@ CBlockIndex* CChainState::FindMostWorkChainImpl()
             // with the next-best candidate.
             if (!pindexNew->IsInvalid()) {
                 pindexNew->nStatus |= CBlockIndex::BLOCK_FAILED_CHILD;
-                // Perf fix 2026-07-12 (port-reviewer GAP-2): mutates an
+                // Perf fix 2026-07-12: mutates an
                 // already-indexed leaf's status directly. Currently only
                 // reached via ActivateBestChain (already dirty at its top),
                 // but FindMostWorkChainImpl is also exposed standalone
@@ -5153,15 +8049,35 @@ CBlockIndex* CChainState::FindMostWorkChainImpl()
 //   3. Disconnect-loop: walk pindexTip back to fork, DisconnectTip each
 //   4. WAL: EnterConnectPhase
 //   5. Connect-loop: walk fork forward to pindexMostWork, ConnectTip each
+//      (CASE25-P fold 1: a block on the chain the ActivateBestChain call
+//      started from is connected with skipValidation=true, as the legacy
+//      re-apply does; every other block is fully validated)
 //   6. WAL: CompleteReorg on success / AbortReorg on any failure
 //
 // Failure handling:
 //   * DisconnectTip failure → AbortReorg, return false (hard failure)
-//   * ConnectTip failure   → MarkBlockAsFailed(p), set fInvalidFound=true,
-//                            AbortReorg, return TRUE (caller retries with
-//                            FindMostWorkChain — the failed leaf has been
-//                            removed from candidates by MarkBlockAsFailed)
+//   * ConnectTip JUDGED the block (it is stamped BLOCK_FAILED_VALID)
+//                          → MarkBlockAsFailed(p), set fInvalidFound=true,
+//                            AbortReorg, return TRUE, whether or not blocks
+//                            were disconnected first (CASE25-P). The caller
+//                            retries with FindMostWorkChain — the failed leaf
+//                            has been removed from candidates by
+//                            MarkBlockAsFailed, and the chain that was
+//                            unwound for it is still a candidate, so the best
+//                            valid chain is selected again (Bitcoin Core's
+//                            shape). The tip is consistent at return: it is
+//                            rewound and persisted after every step.
+//   * ConnectTip failed WITHOUT judging the block (a statement about this
+//     node, CON-11)        → nothing marked, AbortReorg; return false if
+//                            disconnects were committed (the caller stops at
+//                            the consistent tip), TRUE with fInvalidFound
+//                            false otherwise (the caller stops, no spin).
 //   * Block-load failure   → AbortReorg, return false (hard failure)
+//   * Replacement proof gate declines before any disconnect (a plan whose new
+//     tip replaces the tip in the VDF distribution): REJECT is a verdict
+//     (stamped, fInvalidFound=true, return TRUE); STATE_UNAVAILABLE is not
+//     (recorded for re-activation, return TRUE with fInvalidFound false).
+//     Nothing was disconnected either way.
 //
 // WAL call-site mapping (per plan §5.3 — re-verified Day 3 PM 2026-04-26):
 //   * BeginReorg                   — line ~ActivateBestChainStep entry
@@ -5174,7 +8090,8 @@ CBlockIndex* CChainState::FindMostWorkChainImpl()
 
 bool CChainState::ActivateBestChainStep(CBlockIndex* pindexMostWork,
                                         std::shared_ptr<const CBlock> pblock_optional,
-                                        bool& fInvalidFound)
+                                        bool& fInvalidFound,
+                                        const CBlockIndex* pindexStartingTip)
 {
     std::lock_guard<std::recursive_mutex> lock(cs_main);
     fInvalidFound = false;
@@ -5294,18 +8211,26 @@ bool CChainState::ActivateBestChainStep(CBlockIndex* pindexMostWork,
     // it from the candidate set on the next FindMostWorkChainImpl call if
     // the missing block doesn't show up.
     //
-    // Test-override symmetry: m_testReadBlockOverride is consulted with the
-    // same per-block precedence as the connect loop below. Caller's optional
-    // shared_ptr (pblock_optional) covers exactly one block and MUST be the
-    // last connect entry (pindexMostWork) — that block's data is in-hand by
-    // construction, so we skip the readability check for it.
-    if (pdb || m_testReadBlockOverride) {
+    // Test-override symmetry (DILITHION_TEST_HOOKS builds only):
+    // m_testReadBlockOverride is consulted with the same per-block precedence
+    // as the connect loop below. Caller's optional shared_ptr
+    // (pblock_optional) covers exactly one block and MUST be the last connect
+    // entry (pindexMostWork) — that block's data is in-hand by construction,
+    // so we skip the readability check for it.
+    bool havePreValidationSource = (pdb != nullptr);
+#ifdef DILITHION_TEST_HOOKS
+    if (m_testReadBlockOverride) havePreValidationSource = true;
+#endif
+    if (havePreValidationSource) {
         CBlock blockCheck;
         for (CBlockIndex* p : disconnect) {
             bool ok = false;
+#ifdef DILITHION_TEST_HOOKS
             if (m_testReadBlockOverride) {
                 ok = m_testReadBlockOverride(p->GetBlockHash(), blockCheck);
-            } else {
+            } else
+#endif
+            {
                 ok = pdb->ReadBlock(p->GetBlockHash(), blockCheck);
             }
             if (!ok) {
@@ -5314,6 +8239,15 @@ bool CChainState::ActivateBestChainStep(CBlockIndex* pindexMostWork,
                           << "... at h=" << p->nHeight << ". Aborting reorg cleanly." << std::endl;
                 // Clean abort: no WAL begin, no chainstate mutation, no
                 // m_chain_needs_rebuild. Caller / outer loop retries.
+                //
+                // CASE25-P (M1, arm 1): bytes the reorg needs cannot be read.
+                // Where the window rules run this is the same condition as a
+                // missing fact, so it takes the same repair: the re-fetch is
+                // queued and the target is re-activated when the bytes arrive,
+                // exactly as the legacy reorg does at its pre-validation. It
+                // is also how the re-selection of the old chain after a judged
+                // failure records an old chain whose bytes went missing.
+                NoteVDFBytesUnreadableForReorg(p, pindexMostWork);
                 return false;
             }
         }
@@ -5321,17 +8255,92 @@ bool CChainState::ActivateBestChainStep(CBlockIndex* pindexMostWork,
             // Caller's in-hand block is guaranteed-readable by construction.
             if (pblock_optional && pblock_optional->GetHash() == p->GetBlockHash()) continue;
             bool ok = false;
+#ifdef DILITHION_TEST_HOOKS
             if (m_testReadBlockOverride) {
                 ok = m_testReadBlockOverride(p->GetBlockHash(), blockCheck);
-            } else {
+            } else
+#endif
+            {
                 ok = pdb->ReadBlock(p->GetBlockHash(), blockCheck);
             }
             if (!ok) {
                 std::cerr << "[Chain] ActivateBestChainStep: PRE-VALIDATION failed for "
                           << "connect block " << p->GetBlockHash().GetHex().substr(0, 16)
                           << "... at h=" << p->nHeight << ". Aborting reorg cleanly." << std::endl;
-                // Clean abort. Same semantics as above.
+                // Clean abort. Same semantics as above (M1, arm 1).
+                NoteVDFBytesUnreadableForReorg(p, pindexMostWork);
                 return false;
+            }
+        }
+    }
+
+    // 3.6) CASE25-P: the proof gate BEFORE any disconnect, for a plan whose new
+    // tip replaces the active tip in the VDF distribution: a VDF block at the
+    // tip's height with the same chain work (a sibling, or the tip of an
+    // equal-work side branch; legacy Case 2.5 and Case 3b). The selector's
+    // lottery ordering puts the lower vdfOutput first, and a candidate that
+    // only copies an honest block and lowers vdfOutput carries a proof that no
+    // longer verifies; until here that was found by ConnectTip only AFTER the
+    // valid tip was disconnected. The gate is the proof check ConnectTip itself
+    // applies (ConnectPathCheckVDF), run once on the leaf:
+    //  - REJECT: a verdict on the block. The gate stamps it BLOCK_FAILED_VALID
+    //    and persists it; MarkBlockAsFailed then drops it (and any descendant)
+    //    from the candidate set and sets fInvalidFound, so the caller selects
+    //    again. The gate persists the stamp and MarkBlockAsFailed only repeats
+    //    the in-memory status bit, so nothing is stamped twice. Nothing was
+    //    disconnected: the tip is untouched.
+    //  - STATE_UNAVAILABLE: a statement about this node. Nothing is stamped;
+    //    the candidate is recorded for re-activation (as the legacy sites do)
+    //    and the step declines (fInvalidFound stays false, so the caller stops
+    //    with the tip unchanged).
+    // Only the leaf is gated, as at legacy Case 3b: a bad ancestor on a side
+    // branch is judged by ConnectTip and recovered by the judged-failure path
+    // below. The port path never calls ShouldReplaceVDFTip (its one caller is
+    // legacy Case 2.5), so there is no earlier stamp to rely on or to repeat.
+    if (pindexTip != nullptr && !disconnect.empty() && Dilithion::g_chainParams != nullptr &&
+        pindexMostWork->nHeight >= Dilithion::g_chainParams->vdfLotteryActivationHeight &&
+        pindexMostWork->nHeight == pindexTip->nHeight &&
+        pindexMostWork->nVersion >= 4 && pindexTip->nVersion >= 4 &&
+        !pindexMostWork->header.vdfOutput.IsNull() && !pindexTip->header.vdfOutput.IsNull() &&
+        !ChainWorkGreaterThan(pindexMostWork->nChainWork, pindexTip->nChainWork) &&
+        !ChainWorkGreaterThan(pindexTip->nChainWork, pindexMostWork->nChainWork)) {
+        CBlock leafLocal;
+        const CBlock* leaf = nullptr;
+        if (pblock_optional && pblock_optional->GetHash() == pindexMostWork->GetBlockHash()) {
+            leaf = pblock_optional.get();
+        } else {
+            bool read = false;
+#ifdef DILITHION_TEST_HOOKS
+            if (m_testReadBlockOverride) {
+                read = m_testReadBlockOverride(pindexMostWork->GetBlockHash(), leafLocal);
+            } else
+#endif
+            if (pdb != nullptr) {
+                read = pdb->ReadBlock(pindexMostWork->GetBlockHash(), leafLocal);
+            }
+            if (read) leaf = &leafLocal;
+        }
+        // No bytes to judge (the pre-validation above had no source to read
+        // from): nothing to gate on, and ConnectTip would fail the same way.
+        if (leaf != nullptr) {
+            std::string gateErr;
+            bool gateUnavailable = false;
+            if (!VDFReplacementProofGate(pindexMostWork, *leaf, gateErr, &gateUnavailable)) {
+                if (gateUnavailable) {
+                    NoteVDFFactRefusedTarget(pindexMostWork);
+                    std::cerr << "[Chain] ActivateBestChainStep: replacement candidate at height "
+                              << pindexMostWork->nHeight << " declined BEFORE any disconnect: the "
+                              << "proof rule cannot be evaluated on this node (" << gateErr
+                              << "). Not a verdict: nothing stamped, tip unchanged; recorded for "
+                              << "re-activation." << std::endl;
+                    return true;
+                }
+                std::cerr << "[Chain] ActivateBestChainStep: replacement candidate at height "
+                          << pindexMostWork->nHeight << " refused BEFORE any disconnect (" << gateErr
+                          << "). Tip unchanged." << std::endl;
+                MarkBlockAsFailed(pindexMostWork);
+                fInvalidFound = true;
+                return true;
             }
         }
     }
@@ -5350,11 +8359,27 @@ bool CChainState::ActivateBestChainStep(CBlockIndex* pindexMostWork,
         const uint256 oldTipHash = pindexTip ? pindexTip->GetBlockHash() : uint256();
         const uint256 newTipHash = pindexMostWork->GetBlockHash();
 
+        // A record held from a failed pointer write is released first, as at the
+        // legacy entry and DisconnectToHeight: the release writes the pointer of
+        // pindexTip (the block the UTXO set holds) and only a pointer that landed
+        // deletes the record. If it cannot be released, BeginReorg below refuses
+        // and the held record stays (see CloseRecordOfRefusedBegin); before this,
+        // a record held by a DisconnectToHeight refused every port step until the
+        // next DisconnectToHeight or a restart.
+        ReleaseHeldReorgWAL();
         if (!m_reorgWAL->BeginReorg(forkHash, oldTipHash, newTipHash,
                                     disconnectHashes, connectHashes)) {
+            // A write that failed leaves its record marked active; close that
+            // one. A held record, or one open for another operation, must stay.
+            // Same rule as the legacy reorg and DisconnectToHeight.
+            CloseRecordOfRefusedBegin();
             return false;
         }
-        m_reorgWAL->EnterDisconnectPhase();
+        // A failed phase write refuses the step as a failed begin does: nothing
+        // has been disconnected, and the record is closed.
+        if (!EnterReorgWALDisconnectPhase()) {
+            return false;
+        }
     }
 
     // 5) Disconnect loop.
@@ -5383,7 +8408,8 @@ bool CChainState::ActivateBestChainStep(CBlockIndex* pindexMostWork,
                       << (any_disconnect_committed ? "chain partially rewound. " : "")
                       << "Triggering auto_rebuild." << std::endl;
             // v4.3.3 F16: DisconnectTip mid-reorg → DisconnectTipFailure cause.
-            FlagChainRebuild(ChainRebuildReason::DisconnectTipFailure);
+            // CON-11: LOCAL fault -> fail-stop, never a wipe. See HaltActivation.
+            HaltActivation("DisconnectTip failed mid-reorg", pindexTip ? pindexTip->nHeight : -1);
             return false;
         }
         any_disconnect_committed = true;
@@ -5401,20 +8427,29 @@ bool CChainState::ActivateBestChainStep(CBlockIndex* pindexMostWork,
         // bounded by cooldown rules + per-MIK caps.
         // Test override takes precedence (consistent with legacy tail write
         // semantic at the end of this function); production path requires pdb.
-        if (pindexTip && (m_testWriteBestBlockOverride || pdb)) {
-            bool wbb_ok = false;
-            if (m_testWriteBestBlockOverride) {
-                wbb_ok = m_testWriteBestBlockOverride(pindexTip->GetBlockHash());
-            } else {
-                wbb_ok = pdb->WriteBestBlock(pindexTip->GetBlockHash());
-            }
+        bool haveBestBlockSink = (pdb != nullptr);
+#ifdef DILITHION_TEST_HOOKS
+        if (m_testWriteBestBlockOverride) haveBestBlockSink = true;
+#endif
+        if (pindexTip && haveBestBlockSink) {
+            const bool wbb_ok = WriteBestBlockForRollbackStop(pindexTip->GetBlockHash());
             if (!wbb_ok) {
                 std::cerr << "[CRITICAL] ActivateBestChainStep: WriteBestBlock "
                           << "failed at disconnect step h=" << pindexTip->nHeight
-                          << ". Triggering auto_rebuild." << std::endl;
-                if (m_reorgWAL) m_reorgWAL->AbortReorg();
+                          << ". Activation is HALTED and the reorg WAL is KEPT: the pointer "
+                          << "names an earlier step while the UTXO set is one block away, so a "
+                          << "restart refuses to adopt it and asks for -reindex. Nothing is wiped."
+                          << std::endl;
+                // The record is HELD, not aborted: aborting it left the pointer at
+                // the previous step, the UTXO set one block away and no record, so
+                // a restart adopted the stale pointer. The halt keeps this process
+                // from advancing; the next successful best-block write (after a
+                // restart that gets past the record, or DisconnectToHeight's
+                // release) retires the record.
+                if (m_reorgWAL) m_reorgWALHeldForBestBlock = true;
                 // v4.3.3 F16: WriteBestBlock failure → WriteBestBlockFailure cause.
-                FlagChainRebuild(ChainRebuildReason::WriteBestBlockFailure);
+                // CON-11: LOCAL fault -> fail-stop, never a wipe. See HaltActivation.
+                HaltActivation("failed to persist the best-block during a reorg disconnect", pindexTip ? pindexTip->nHeight : -1);
                 return false;
             }
         }
@@ -5434,21 +8469,26 @@ bool CChainState::ActivateBestChainStep(CBlockIndex* pindexMostWork,
         const CBlock* pblock = nullptr;
         if (pblock_optional && pblock_optional->GetHash() == p->GetBlockHash()) {
             pblock = pblock_optional.get();
-        } else if (m_testReadBlockOverride) {
+        }
+#ifdef DILITHION_TEST_HOOKS
+        else if (m_testReadBlockOverride) {
             // Phase 5 Day 4 V1 TEST-ONLY: serve block from in-memory test map.
-            // Production never sets this; default-empty std::function falls
-            // through to the real pdb->ReadBlock path below.
+            // COMPILED OUT of production chain.o (see chain.h,
+            // DILITHION_TEST_HOOKS); production always takes the pdb path.
             if (!m_testReadBlockOverride(p->GetBlockHash(), localBlock)) {
                 if (m_reorgWAL) m_reorgWAL->AbortReorg();
                 if (any_disconnect_committed) {
                     // BLOCKER #1 fix: disconnects committed; chain truncated.
                     // v4.3.3 F16: ReadBlock failure → ReadBlockFailure cause.
-                    FlagChainRebuild(ChainRebuildReason::ReadBlockFailure);
+                    // CON-11: LOCAL fault -> fail-stop, never a wipe. See HaltActivation.
+                    HaltActivation("failed to read a block from local storage", pindexTip ? pindexTip->nHeight : -1);
                 }
                 return false;
             }
             pblock = &localBlock;
-        } else {
+        }
+#endif
+        else {
             if (!pdb || !pdb->ReadBlock(p->GetBlockHash(), localBlock)) {
                 std::cerr << "[Chain] ActivateBestChainStep: ReadBlock failed for "
                           << p->GetBlockHash().GetHex().substr(0, 16) << "..." << std::endl;
@@ -5461,43 +8501,158 @@ bool CChainState::ActivateBestChainStep(CBlockIndex* pindexMostWork,
                               << disconnectedCount << " disconnect(s). Triggering auto_rebuild."
                               << std::endl;
                     // v4.3.3 F16: ReadBlock failure → ReadBlockFailure cause.
-                    FlagChainRebuild(ChainRebuildReason::ReadBlockFailure);
+                    // CON-11: LOCAL fault -> fail-stop, never a wipe. See HaltActivation.
+                    HaltActivation("failed to read a block from local storage", pindexTip ? pindexTip->nHeight : -1);
                 }
                 return false;
             }
             pblock = &localBlock;
         }
 
-        if (!ConnectTip(p, *pblock)) {
-            // Validation failure on a SPECIFIC block: mark it failed.
-            std::cerr << "[Chain] ActivateBestChainStep: ConnectTip failed at height "
-                      << p->nHeight << " — marking block failed" << std::endl;
-            MarkBlockAsFailed(p);
-            fInvalidFound = true;
+        // CASE25-P fold 1: a block on the chain this ActivateBestChain call
+        // started from (the starting tip or one of its ancestors) was connected
+        // and validated before, so it is connected again with
+        // skipValidation=true, as the legacy re-apply does (the block was
+        // validated when it first connected). The reason is the one documented
+        // at ConnectTip's skipValidation note: the identity DB has incomplete
+        // undo across a multi-block unwind, so the full MIK / DFMP checks can
+        // judge a block they accepted the first time. ConnectTip still runs the
+        // proof gate and the window rules, and re-applies the UTXO delta and the
+        // undo data. This is what makes "the best valid chain is selected again"
+        // safe after a judged failure. Every other block (the new branch, and
+        // any third chain) keeps full validation.
+        // (GetAncestor returns null above the tip's own height, so a block
+        // higher than the starting tip is never on it.)
+        const bool reconnectOfStartingChain =
+            pindexStartingTip != nullptr &&
+            pindexStartingTip->GetAncestor(p->nHeight) == p;
+        if (!ConnectTip(p, *pblock, reconnectOfStartingChain)) {
+            // ================================================================
+            // CON-11: the SAME stamp-conditional rule as the legacy Case-3
+            // handler. This path is STRICTLY WIDER than legacy Case-3 and must
+            // not be left uncovered: MarkBlockAsFailed propagates
+            // BLOCK_FAILED_CHILD to EVERY descendant in mapBlockIndex (not
+            // merely the remaining connect list) and erases them all from
+            // m_setBlockIndexCandidates. Gating only the legacy site would
+            // leave the identical defect fully reachable here.
+            // ================================================================
+            const bool fGenuineVerdict =
+                (p->nStatus & CBlockIndex::BLOCK_FAILED_VALID) != 0;
+
+            if (fGenuineVerdict) {
+                std::cerr << "[Chain] ActivateBestChainStep: ConnectTip failed at height "
+                          << p->nHeight << " — marking block failed" << std::endl;
+                MarkBlockAsFailed(p);
+            } else {
+                std::cerr << "[Chain] ActivateBestChainStep: ConnectTip failed at height "
+                          << p->nHeight << " WITHOUT judging the block — node-state fault, "
+                          << "not a verdict. Nothing marked; candidate left intact." << std::endl;
+            }
+
+            // fInvalidFound MUST carry the same predicate, and this is
+            // load-bearing for TERMINATION, not just for the constraint.
+            // The caller's activation loop does `if (fInvalidFound) continue;`
+            // and re-selects via FindMostWorkChainImpl(); its own comment says
+            // termination relies on the failed leaf having been "marked +
+            // dropped". Setting the flag while MarkBlockAsFailed is skipped
+            // would leave the leaf both unmarked AND still in
+            // m_setBlockIndexCandidates, so the loop would re-select the same
+            // leaf and spin — driving m_consecutive_utxo_failures into the
+            // one-way rebuild latch. With the flag conditioned, an unstamped
+            // failure instead breaks the loop (no committed disconnects) or
+            // returns false (committed disconnects); a genuine verdict retries
+            // next-best exactly as before.
+            //
+            // NOT done: an unconditional erase from m_setBlockIndexCandidates.
+            // It buys no termination once this flag is conditioned, and
+            // dropping an UNJUDGED block from the candidate set is a silent
+            // suppression of a possibly-valid fork.
+            fInvalidFound = fGenuineVerdict;
             if (m_reorgWAL) m_reorgWAL->AbortReorg();
 
-            // BLOCKER #1 fix (red-team audit 2026-04-26): if we already
-            // disconnected blocks before this failure, the chain has been
-            // truncated and there is no way to recover without re-fetching
-            // the disconnected blocks (Patch B's job). The plain
-            // MarkBlockAsFailed + retry pattern works ONLY when the failure
-            // was on a sibling/forked candidate — when it was on a block
-            // that REQUIRED prior disconnects, retry via FindMostWorkChain
-            // returns to the same candidate (or no candidate) and the chain
-            // is left silently shortened. Surface m_chain_needs_rebuild so
-            // the operator-consent recovery path (auto_rebuild marker →
-            // wrapper wipes datadir → resync) takes over.
-            if (any_disconnect_committed) {
+            // CASE25-P (M1, arm 2): ConnectTip refused for a window-rule fact
+            // this node lacks. That is not a verdict (nothing is stamped), so
+            // the plan's target is recorded and re-activated when the fact's
+            // repair arrives, as every legacy connect site does. ConnectTip
+            // resets the flag on entry, so it describes this call only.
+            if (!fGenuineVerdict && m_lastConnectVDFFactUnavailable) {
+                NoteVDFFactRefusedTarget(pindexMostWork);
+            }
+
+            // What the failure leaves behind depends on whether the chain was
+            // unwound first. This loop rewinds `pindexTip = p->pprev` and
+            // persists the best-block after every successful disconnect and
+            // every successful connect, so at this point the chainstate is
+            // CONSISTENT whatever happened: at the fork point, or at the last
+            // block of the new branch that did connect.
+            //
+            // CASE25-P, JUDGED: the failed block is a verdict on THAT block
+            // (stamped and, with its descendants, dropped from the candidate
+            // set by MarkBlockAsFailed above). It says nothing against the
+            // chain that was unwound for it: those blocks are on disk, valid,
+            // and still candidates (ActivateBestChain keeps the old tip in the
+            // set). So this is the shape Bitcoin Core has (ActivateBestChainStep
+            // marks the block invalid and RETURNS TRUE; the caller selects the
+            // best valid chain again, and reconnects the old chain through the
+            // same ConnectTip): no rebuild flag, no tip notification here (the
+            // caller tells consumers the final tip once), fInvalidFound is set,
+            // return true. If the old chain then cannot be restored, the node
+            // stops at the consistent tip it reached and the cause is
+            // classified where it arises (M1 / Amendment of 2026-10-31): the
+            // rebuild flag fires only when a block that was connected again has
+            // no undo record (ActivateBestChain).
+            //
+            // UNJUDGED (CON-11, unchanged): a statement about THIS NODE. The
+            // tip is already rewound and persisted, the disconnected blocks
+            // are re-fetchable, a wipe is not a remedy; return false so the
+            // caller stops.
+            //
+            // History: this block used to flag the rebuild for the judged arm
+            // on the premise that there was "no way to recover without
+            // re-fetching the disconnected blocks (Patch B's job)". For a
+            // judged failure that premise is false: the same pre-validation
+            // above proved every disconnected block readable, and the old tip
+            // is a candidate. The flag turned one bad block on this path into
+            // the loss of a correct chain (CASE25).
+            //
+            // HIGH-2 (red-team on 0c23e17a): this block used to call
+            // FlagChainRebuild UNCONDITIONALLY, eleven lines after
+            // fGenuineVerdict was computed to gate MarkBlockAsFailed. So the
+            // exact input class MEDIUM-6 protects at legacy Case 2.5 — tip
+            // disconnected, ConnectTip failed, block NOT judged — still wiped
+            // the operator's datadir here. The two sites held OPPOSITE policies
+            // for the same physical state. This is the sites-not-the-class shape
+            // again; the predicate is reused rather than re-derived.
+            if (any_disconnect_committed && !fGenuineVerdict) {
                 std::cerr << "[CRITICAL] ConnectTip failed after committing "
-                          << disconnectedCount << " disconnect(s). Chain truncated; "
-                          << "triggering auto_rebuild." << std::endl;
-                // v4.3.3 F16: ConnectTip-after-disconnect → ConnectTipFailure cause.
-                FlagChainRebuild(ChainRebuildReason::ConnectTipFailure);
+                          << disconnectedCount << " disconnect(s) WITHOUT judging the block "
+                          << "(height " << p->nHeight << "). This is a statement about THIS "
+                          << "NODE — unavailable state, I/O, or database — not evidence the "
+                          << "block is invalid. NOT triggering auto_rebuild: the chain is "
+                          << "truncated but CONSISTENT (the tip was rewound and persisted on "
+                          << "each disconnect above) and the disconnected blocks are "
+                          << "re-fetchable, so a datadir wipe is not the remedy (CON-11)."
+                          << std::endl;
+                // R3c (round-4): same reasoning as the legacy Case 2.5 arm. The
+                // disconnect loop above rewound pindexTip per step; this exit
+                // returns false without telling any tip consumer, so they keep
+                // a tip this node no longer has. Notify BEFORE returning.
+                NotifyTipUpdate(pindexTip);
                 return false;
             }
-            // Pure no-disconnect-yet failure (e.g., genesis activation
-            // failure or reconnect from current tip): caller can safely
-            // re-enter FindMostWorkChain.
+            if (any_disconnect_committed) {
+                std::cerr << "[Chain] ActivateBestChainStep: ConnectTip JUDGED block "
+                          << p->GetBlockHash().GetHex().substr(0, 16) << "... at height "
+                          << p->nHeight << " invalid after " << disconnectedCount
+                          << " disconnect(s). It is stamped. The chain is CONSISTENT at height "
+                          << (pindexTip ? pindexTip->nHeight : -1) << " and nothing is flagged or "
+                          << "wiped: the best valid chain is selected again, which re-connects "
+                          << "the chain that was unwound if it is still the best." << std::endl;
+            }
+            // Judged failure (after committed disconnects or not), or an
+            // unjudged failure before any disconnect: caller can safely
+            // re-enter FindMostWorkChain. (For the unjudged no-disconnect arm
+            // fInvalidFound is false, so the caller stops rather than spins.)
             return true;
         }
         // Advance tip after each successful connect.
@@ -5511,20 +8666,24 @@ bool CChainState::ActivateBestChainStep(CBlockIndex* pindexMostWork,
         // v4.3.1: persist DB best-block on every tip mutation. Same rationale
         // as disconnect-loop write above. With per-step writes, the tail
         // post-loop write below is redundant on success but harmless.
-        if (pindexTip && (m_testWriteBestBlockOverride || pdb)) {
-            bool wbb_ok = false;
-            if (m_testWriteBestBlockOverride) {
-                wbb_ok = m_testWriteBestBlockOverride(pindexTip->GetBlockHash());
-            } else {
-                wbb_ok = pdb->WriteBestBlock(pindexTip->GetBlockHash());
-            }
+        bool haveBestBlockSink = (pdb != nullptr);
+#ifdef DILITHION_TEST_HOOKS
+        if (m_testWriteBestBlockOverride) haveBestBlockSink = true;
+#endif
+        if (pindexTip && haveBestBlockSink) {
+            const bool wbb_ok = WriteBestBlockForRollbackStop(pindexTip->GetBlockHash());
             if (!wbb_ok) {
                 std::cerr << "[CRITICAL] ActivateBestChainStep: WriteBestBlock "
                           << "failed at connect step h=" << p->nHeight
-                          << ". Triggering auto_rebuild." << std::endl;
-                if (m_reorgWAL) m_reorgWAL->AbortReorg();
+                          << ". Activation is HALTED and the reorg WAL is KEPT: the pointer "
+                          << "names the previous step while the UTXO set holds this block, so a "
+                          << "restart refuses to adopt it and asks for -reindex. Nothing is wiped."
+                          << std::endl;
+                // HELD, not aborted (see the disconnect step above).
+                if (m_reorgWAL) m_reorgWALHeldForBestBlock = true;
                 // v4.3.3 F16: WriteBestBlock connect-step failure.
-                FlagChainRebuild(ChainRebuildReason::WriteBestBlockFailure);
+                // CON-11: LOCAL fault -> fail-stop, never a wipe. See HaltActivation.
+                HaltActivation("failed to persist the best-block during a reorg connect", pindexTip ? pindexTip->nHeight : -1);
                 return false;
             }
         }
@@ -5548,13 +8707,17 @@ bool CChainState::ActivateBestChainStep(CBlockIndex* pindexMostWork,
     // because the per-step writes above already would have caught any
     // I/O failure mid-loop and aborted with auto_rebuild.
     if (pindexTip) {
-        if (m_testWriteBestBlockOverride) {
-            (void)m_testWriteBestBlockOverride(pindexTip->GetBlockHash());
-        } else if (pdb) {
-            (void)pdb->WriteBestBlock(pindexTip->GetBlockHash());
-        }
+        // (Override first, else pdb, and remembered on success: the same sink
+        // the per-step writes use. With neither, the write reports false and the
+        // step goes on; the settle below then holds the record.)
+        (void)WriteBestBlockForRollbackStop(pindexTip->GetBlockHash());
     }
-    if (m_reorgWAL) m_reorgWAL->CompleteReorg();
+    // Settled against the pointer, as at every other exit: the record is
+    // completed when the best-block pointer names the tip the UTXO set holds
+    // (every per-step write above lands that, and so does this one), and HELD
+    // when it does not (a chainstate with no pointer sink, where no write ever
+    // landed). It used to be completed whatever the pointer held.
+    SettleReorgWALAtTip(/*walBegun=*/true);
     return true;
 }
 
@@ -5599,9 +8762,8 @@ bool CChainState::ReconsiderBlockImpl(const uint256& hash)
 
     // MarkBlockAsValid clears failure flags and calls RecomputeCandidates
     // internally — newly-eligible leaves are re-added to the candidate set.
-    MarkBlockAsValid(pindex);
-
     // NOTE: re-selection (calling ActivateBestChain) is the caller's job —
-    // see InvalidateBlockImpl.
-    return true;
+    // see InvalidateBlockImpl. F2: false also means "the clear did not
+    // persist" (nothing changed in memory or on disk).
+    return MarkBlockAsValid(pindex);
 }

@@ -1,4 +1,22 @@
 <?php
+
+if (!function_exists('dil_rpc_pw')) {
+  function dil_rpc_pw($port) {
+    static $cache = array();
+    if (isset($cache[$port])) return $cache[$port];
+    // Optional php-readable creds file (rpc passwords only). Format: <port>=<password>.
+    $conf = '/etc/dilithion/explorer-rpc-creds';
+    $pw = 'rpc';
+    if (is_readable($conf)) {
+      foreach (file($conf) as $line) {
+        $line = trim($line); if ($line === '' || $line[0] === '#') continue;
+        $kv = explode('=', $line, 2); if (count($kv) === 2 && (int)$kv[0] === (int)$port && $kv[1] !== '') { $pw = $kv[1]; break; }
+      }
+    }
+    return $cache[$port] = $pw;
+  }
+}
+
 /**
  * Shared RPC helper for Dilithion Block Explorer API
  * Proxies JSON-RPC calls to DIL (127.0.0.1:8332) or DilV (127.0.0.1:9332)
@@ -43,7 +61,7 @@ function dilithionRPC($method, $params = []) {
         curl_setopt($_rpcCurlHandle, CURLOPT_HTTPHEADER, [
             'Content-Type: application/json',
             'X-Dilithion-RPC: 1',
-            'Authorization: Basic ' . base64_encode('rpc:rpc'),
+            'Authorization: Basic ' . base64_encode('rpc:' . dil_rpc_pw($port)),  // chain-aware credential lookup
             'Connection: keep-alive'
         ]);
     }

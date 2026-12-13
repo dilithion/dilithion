@@ -8,6 +8,7 @@
 #include <sstream>
 #include <ctime>
 #include <cmath>
+#include <mutex>
 
 // Deferred reclamation: this thread resolves CBlockIndex*, so it checkpoints.
 // g_chainstate is defined in src/core/globals.cpp and declared per-TU (the idiom
@@ -43,7 +44,11 @@ void CCachedChainStats::Stop() {
         return;
     }
 
-    m_shutdown.store(true);
+    {
+        std::lock_guard<std::mutex> lock(m_wait_mutex);
+        m_shutdown.store(true);
+    }
+    m_wait_cv.notify_all();
     m_running.store(false);
 
     if (m_thread.joinable()) {
@@ -100,7 +105,9 @@ void CCachedChainStats::UpdateThread() {
         // in this round is still live, and the loop re-enters before the next one.
         {
             EpochOfflineScope offline(&g_chainstate);
-            std::this_thread::sleep_for(std::chrono::milliseconds(UPDATE_INTERVAL_MS));
+            std::unique_lock<std::mutex> lock(m_wait_mutex);
+            m_wait_cv.wait_for(lock, std::chrono::milliseconds(UPDATE_INTERVAL_MS),
+                               [this] { return m_shutdown.load(); });
         }
     }
 }

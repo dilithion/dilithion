@@ -1,0 +1,10 @@
+name: x
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  a:
+    runs-on: ubuntu-22.04
+    steps:
+    - run: echo hi

@@ -183,22 +183,43 @@ class StateDB:
 
     def insert_deposit(self, chain: str, native_txid: str, native_vout: int,
                        amount: int, base_address: str, block_height: int,
-                       block_hash: str, sender_address: str = None) -> bool:
-        """Insert a new deposit. Returns False if duplicate (idempotent)."""
+                       block_hash: str, sender_address: str = None,
+                       status: str = "pending") -> bool:
+        """Insert a new deposit (status set in the same statement). Returns False if duplicate."""
         try:
             self.conn.execute(
                 """INSERT INTO deposits
                    (chain, native_txid, native_vout, amount, base_address,
-                    block_height, block_hash, sender_address)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                    block_height, block_hash, sender_address, status)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (chain, native_txid, native_vout, amount, base_address,
-                 block_height, block_hash, sender_address)
+                 block_height, block_hash, sender_address, status)
             )
             self.conn.commit()
             return True
         except sqlite3.IntegrityError:
             logger.debug(f"Duplicate deposit ignored: {native_txid}:{native_vout}")
             return False
+
+    def reserve_range_deposit(self, native_txid: str, native_vout: int):
+        """Move an existing pending or over_limit deposit to reserved_range.
+
+        Returns the old status when a row was moved, else None. Rows in any other
+        status are history and are not touched.
+        """
+        row = self.conn.execute(
+            "SELECT id, status FROM deposits WHERE native_txid = ? AND native_vout = ?",
+            (native_txid, native_vout)
+        ).fetchone()
+        if not row or row["status"] not in ("pending", "over_limit"):
+            return None
+        cursor = self.conn.execute(
+            """UPDATE deposits SET status = 'reserved_range', updated_at = CURRENT_TIMESTAMP
+               WHERE id = ? AND status IN ('pending', 'over_limit')""",
+            (row["id"],)
+        )
+        self.conn.commit()
+        return row["status"] if cursor.rowcount == 1 else None
 
     def mark_deposit_refunding(self, deposit_id: int) -> bool:
         """Atomic CAS: transition from 'over_limit' to 'refunding'.

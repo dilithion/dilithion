@@ -1,0 +1,109 @@
+# L5 R3 six-arm TSan record (base 7a5374e9 + FOLD_R3 commits 1-2). Linux WSL Ubuntu-24.04, g++ -fsanitize=thread, setarch -R.
+# Built from a WSL-native rsync copy (fr3_tsan) with Linux librandomx/libzmq; Windows-built dilithium .o not reused.
+# --- tsan_run.summary (runner stdout) ---
+TSAN_SYMS=34
+TSAN_SYMS_DYNAMIC=34  LIBTSAN_LINKED=1
+================ ARM: registered ================
+EXIT=0
+INVERSION_REPORTS=0  DATA_RACE_REPORTS=0
+[p2p14-tsan] EDGE-A ProcessHeaders accepted=200  EDGE-B callback fired=200
+[p2p14-tsan] REACH forward-edge: threadA headers landed=200/200 (>0 means ProcessNewHeader ran under cs_headers)
+================ ARM: unregistered ================
+EXIT=0
+INVERSION_REPORTS=0  DATA_RACE_REPORTS=0
+[p2p14-tsan] EDGE-A ProcessHeaders accepted=200  EDGE-B callback fired=0
+[p2p14-tsan] REACH forward-edge: threadA headers landed=200/200 (>0 means ProcessNewHeader ran under cs_headers)
+================ ARM: accessor-unsafe ================
+EXIT=66
+INVERSION_REPORTS=0  DATA_RACE_REPORTS=1
+[p2p1415-accessor] reads=11914 writes=4000
+EVIDENCE ARM: 1 data race(s) from the pre-fix pointer-escape pattern (expected)
+================ ARM: accessor-safe ================
+EXIT=0
+INVERSION_REPORTS=0  DATA_RACE_REPORTS=0
+[p2p1415-accessor] reads=14519 writes=4000
+================ ARM: invalidate-if ================
+EXIT=0
+INVERSION_REPORTS=0  DATA_RACE_REPORTS=0
+[p2p14-tsan] EDGE-A ProcessHeaders accepted=200  EDGE-B callback fired=200
+[p2p14-tsan] REACH forward-edge: threadA headers landed=200/200 (>0 means ProcessNewHeader ran under cs_headers)
+[p2p14-tsan] EDGE-C InvalidateHeaderIf committed=200 (production DFMPIdentityFailIsActionable, cs_headers -> cs_main)
+================ ARM: inverted-control ================
+EXIT=124
+VERDICT: HUNG - a real deadlock, not merely an observed inversion
+INVERSION_REPORTS=2  DATA_RACE_REPORTS=0
+CONTROL FIRED: the inverted edge was reported/hung
+================ SUMMARY ================
+arm                EXIT  inversions  data-races  reach
+registered            0           0           0  A=200 B=200
+unregistered          0           0           0  A=200 B=0
+accessor-unsafe      66           0           1  reads=11914 writes=4000
+accessor-safe         0           0           0  reads=14519 writes=4000
+invalidate-if         0           0           0  A=200 B=200 C_committed=200
+inverted-control    124           2           0  A=0 B=0 X=0
+RESULT: PASS - clean arms clean, evidence arm exited 0, control fired
+RUN_RC=0
+
+# --- inverted-control: first TSan report (head) ---
+WARNING: ThreadSanitizer: lock-order-inversion (potential deadlock) (pid=550)
+  Cycle in lock order graph: M0 (0x7264000016c8) => M1 (0x7fffffffd7e0) => M0
+
+  Mutex M1 acquired here while holding mutex M0 in main thread:
+    #0 pthread_mutex_lock ../../../../src/libsanitizer/tsan/tsan_interceptors_posix.cpp:1341 (libtsan.so.2+0x59a13) (BuildId: 2a13a7710e361d06f7babbea53065ca2be93f738)
+    #1 CChainState::HasBlockIndex(uint256 const&) const <null> (p2p14_lock_inversion_tsan_tests+0x5bd81e) (BuildId: e8df317e3c7984ae817f8e34051b8a39152b40b3)
+    #2 dilithion::consensus::port::ChainSelectorAdapter::ProcessNewHeader(CBlockHeader const&) <null> (p2p14_lock_inversion_tsan_tests+0xf4d0b) (BuildId: e8df317e3c7984ae817f8e34051b8a39152b40b3)
+    #3 CHeadersManager::ProcessHeaders(int, std::vector<CBlockHeader, std::allocator<CBlockHeader> > const&) <null> (p2p14_lock_inversion_tsan_tests+0x28218d) (BuildId: e8df317e3c7984ae817f8e34051b8a3
+    #4 main <null> (p2p14_lock_inversion_tsan_tests+0x9e90c) (BuildId: e8df317e3c7984ae817f8e34051b8a39152b40b3)
+
+  Mutex M0 previously acquired by the same thread here:
+    #0 pthread_mutex_lock ../../../../src/libsanitizer/tsan/tsan_interceptors_posix.cpp:1341 (libtsan.so.2+0x59a13) (BuildId: 2a13a7710e361d06f7babbea53065ca2be93f738)
+    #1 CHeadersManager::ProcessHeaders(int, std::vector<CBlockHeader, std::allocator<CBlockHeader> > const&) <null> (p2p14_lock_inversion_tsan_tests+0x28156b) (BuildId: e8df317e3c7984ae817f8e34051b8a3
+    #2 main <null> (p2p14_lock_inversion_tsan_tests+0x9e90c) (BuildId: e8df317e3c7984ae817f8e34051b8a39152b40b3)
+
+  Mutex M0 acquired here while holding mutex M1 in thread T2:
+    #0 pthread_mutex_lock ../../../../src/libsanitizer/tsan/tsan_interceptors_posix.cpp:1341 (libtsan.so.2+0x59a13) (BuildId: 2a13a7710e361d06f7babbea53065ca2be93f738)
+    #1 CHeadersManager::InvalidateHeader(uint256 const&) <null> (p2p14_lock_inversion_tsan_tests+0x279fce) (BuildId: e8df317e3c7984ae817f8e34051b8a39152b40b3)
+    #2 std::thread::_State_impl<std::thread::_Invoker<std::tuple<main::{lambda()#5}> > >::_M_run() <null> (p2p14_lock_inversion_tsan_tests+0x5f2cb1) (BuildId: e8df317e3c7984ae817f8e34051b8a39152b40b3)
+    #3 <null> <null> (libstdc++.so.6+0xecdb3) (BuildId: 753c6c8608b61d4e67be8f0c890e03e0aa046b8b)
+
+  Mutex M1 previously acquired by the same thread here:
+    #0 pthread_mutex_lock ../../../../src/libsanitizer/tsan/tsan_interceptors_posix.cpp:1341 (libtsan.so.2+0x59a13) (BuildId: 2a13a7710e361d06f7babbea53065ca2be93f738)
+    #1 std::thread::_State_impl<std::thread::_Invoker<std::tuple<main::{lambda()#5}> > >::_M_run() <null> (p2p14_lock_inversion_tsan_tests+0x5f2c82) (BuildId: e8df317e3c7984ae817f8e34051b8a39152b40b3)
+    #2 <null> <null> (libstdc++.so.6+0xecdb3) (BuildId: 753c6c8608b61d4e67be8f0c890e03e0aa046b8b)
+
+  Thread T2 (tid=553, running) created by main thread at:
+    #0 pthread_create ../../../../src/libsanitizer/tsan/tsan_interceptors_posix.cpp:1022 (libtsan.so.2+0x5ac1a) (BuildId: 2a13a7710e361d06f7babbea53065ca2be93f738)
+    #1 std::thread::_M_start_thread(std::unique_ptr<std::thread::_State, std::default_delete<std::thread::_State> >, void (*)()) <null> (libstdc++.so.6+0xeceb0) (BuildId: 753c6c8608b61d4e67be8f0c890e0
+    #2 __libc_start_call_main ../sysdeps/nptl/libc_start_call_main.h:58 (libc.so.6+0x2a1c9) (BuildId: a4a7992a8e66555c8141ab2a08a8465ff6e0ea65)
+
+SUMMARY: ThreadSanitizer: lock-order-inversion (potential deadlock) (./p2p14_lock_inversion_tsan_tests+0x5bd81e) (BuildId: e8df317e3c7984ae817f8e34051b8a39152b40b3) in CChainState::H
+==================
+
+# --- accessor-unsafe: first data race (head) ---
+WARNING: ThreadSanitizer: data race (pid=444)
+  Write of size 4 at 0x724400000104 by thread T2 (mutexes: write M0):
+    #0 CChainState::AddBlockIndex(uint256 const&, std::unique_ptr<CBlockIndex, std::default_delete<CBlockIndex> >) <null> (p2p14_lock_inversion_tsan_tests+0x5c675e) (BuildId: e8df317e3c7984ae817f8e340
+    #1 std::thread::_State_impl<std::thread::_Invoker<std::tuple<main::{lambda()#2}> > >::_M_run() <null> (p2p14_lock_inversion_tsan_tests+0x5f3404) (BuildId: e8df317e3c7984ae817f8e34051b8a39152b40b3)
+    #2 <null> <null> (libstdc++.so.6+0xecdb3) (BuildId: 753c6c8608b61d4e67be8f0c890e03e0aa046b8b)
+
+  Previous read of size 4 at 0x724400000104 by thread T1:
+    #0 std::thread::_State_impl<std::thread::_Invoker<std::tuple<main::{lambda()#1}> > >::_M_run() <null> (p2p14_lock_inversion_tsan_tests+0x5f21ce) (BuildId: e8df317e3c7984ae817f8e34051b8a39152b40b3)
+    #1 <null> <null> (libstdc++.so.6+0xecdb3) (BuildId: 753c6c8608b61d4e67be8f0c890e03e0aa046b8b)
+
+
+# --- mutation M-TSAN-1 (thread C holds cs_main BEFORE DFMPIdentityFailIsActionable; invalidate-if must REPORT) ---
+1729629fb33822d5aa061e98ae38bc935d7b6098a3215ad8c9853728b9b4c270  ./p2p14_harness.orig
+MUT_BUILD_RC=0
+MUT_EXIT=124 INVERSIONS=2 RACES=0
+WARNING: ThreadSanitizer: lock-order-inversion (potential deadlock) (pid=1778)
+  Cycle in lock order graph: M0 (0x7264000016c8) => M1 (0x7fffffffd810) => M0
+
+  Mutex M1 acquired here while holding mutex M0 in main thread:
+    #0 pthread_mutex_lock ../../../../src/libsanitizer/tsan/tsan_interceptors_posix.cpp:1341 (libtsan.so.2+0x59a13) (BuildId: 2a13a7710e361d06f7babbea53065ca2be93f738)
+    #1 CChainState::HasBlockIndex(uint256 const&) const <null> (p2p14_lock_inversion_tsan_tests+0x5bd82e) (BuildId: 5cc4cff09b917d9d73fc36e4e6ea2bea528c63aa)
+    #2 dilithion::consensus::port::ChainSelectorAdapter::ProcessNewHeader(CBlockHeader const&) <null> (p2p14_lock_inversion_tsan_tests+0xf4d1b) (BuildId: 5cc4cff09b917d9d73fc36e4e6ea2bea528c63aa)
+    #3 CHeadersManager::ProcessHeaders(int, std::vector<CBlockHeader, std::allocator<CBlockHeader> > const&) <null> (p2p14_lock_inversion_tsan_tests+0x28219d) (BuildId: 5cc4cff09b917d9d73fc36e4e6ea2be
+    #4 main <null> (p2p14_lock_inversion_tsan_tests+0x9e91c) (BuildId: 5cc4cff09b917d9d73fc36e4e6ea2bea528c63aa)
+1729629fb33822d5aa061e98ae38bc935d7b6098a3215ad8c9853728b9b4c270  src/test/p2p14_lock_inversion_tsan_tests.cpp
+RESTORE_BUILD_RC=0
+RESTORED_EXIT=0 INVERSIONS=0 RACES=0

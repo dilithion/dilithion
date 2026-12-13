@@ -5,7 +5,7 @@
 #define DILITHION_PRIMITIVES_TRANSACTION_H
 
 #include <primitives/block.h>
-#include <atomic>
+#include <primitives/hash_memo.h>
 #include <cstdint>
 #include <vector>
 #include <memory>
@@ -15,6 +15,36 @@
  *  preimage builder) reuses THIS one canonical encoder instead of hand-rolling
  *  a duplicate — see FIX-1 HIGH-1. There must be exactly one CompactSize encoder. */
 void SerializeCompactSize(std::vector<uint8_t>& data, uint64_t size);
+
+/** Malleability closure (finding #5): the single-source minimality rule for
+ *  CompactSize decoders. A CompactSize MUST be encoded in its shortest form,
+ *  or the two byte-strings for one value become a wire-hygiene / relay-dedup
+ *  ambiguity. All three decoders (CDataStream::ReadCompactSize,
+ *  DeserializeCompactSize, and the block tx-count decoder in validation.cpp,
+ *  which now delegates here) share THIS one range check so they cannot drift.
+ *
+ *  @param prefix  the leading discriminator byte that was read
+ *  @param value   the value decoded from the bytes that followed it
+ *  @return true iff `prefix` is the shortest encoding that can represent `value`.
+ *
+ *  Soft-fork tightening: rejects a strict subset of previously-accepted
+ *  encodings; nothing previously-invalid becomes valid. Safe on a fresh
+ *  canonical genesis by construction (no honest producer emits non-minimal). */
+inline bool CompactSizeIsCanonical(uint8_t prefix, uint64_t value) {
+    if (prefix < 253)      return true;                    // 1-byte form: value == prefix, always minimal
+    if (prefix == 253)     return value >= 253;            // 3-byte form must carry >= 253
+    if (prefix == 254)     return value > 0xFFFFULL;       // 5-byte form must carry > 0xFFFF
+    /* prefix == 255 */    return value > 0xFFFFFFFFULL;   // 9-byte form must carry > 0xFFFFFFFF
+}
+
+/** Deserialize a compact size (Bitcoin-style varint) from a byte range, with
+ *  minimal-encoding enforcement (finding #5). Exported (non-static) so the
+ *  block tx-count decoder in validation.cpp reuses THIS one decoder instead of
+ *  hand-rolling a third copy that drifts. Advances `data` past the bytes read.
+ *  Returns false (setting *error, if provided) on truncation or non-minimal
+ *  encoding. */
+bool DeserializeCompactSize(const uint8_t*& data, const uint8_t* end,
+                            uint64_t& size, std::string* error);
 
 /**
  * An outpoint - a combination of a transaction hash and an index n into its vout
@@ -120,20 +150,21 @@ public:
     uint32_t nLockTime;
 
     /** Construct a CTransaction with default values. */
-    CTransaction() : nVersion(1), nLockTime(0), hash_state(HASH_EMPTY) {}
+    CTransaction() : nVersion(1), nLockTime(0), hash_memo() {}
 
     /** Construct a CTransaction with specified values. */
     CTransaction(int32_t nVersionIn, std::vector<CTxIn> vinIn, std::vector<CTxOut> voutIn, uint32_t nLockTimeIn)
-        : nVersion(nVersionIn), vin(vinIn), vout(voutIn), nLockTime(nLockTimeIn), hash_state(HASH_EMPTY) {}
+        : nVersion(nVersionIn), vin(vinIn), vout(voutIn), nLockTime(nLockTimeIn), hash_memo() {}
 
     /** Copy constructor.
-     *  Deliberately does NOT carry the source's cached hash across: the copy
-     *  is the publication boundary (MakeTransactionRef copy-constructs into a
+     *  Deliberately does NOT carry the source's cached hash across (the memo
+     *  is value-initialised, not copied): the copy is the publication
+     *  boundary (MakeTransactionRef copy-constructs into a
      *  shared_ptr<const CTransaction>), and recomputing from the copied fields
      *  guarantees a published ref can never inherit a cache that went stale
      *  on a mutable builder-side local. */
     CTransaction(const CTransaction& tx)
-        : nVersion(tx.nVersion), vin(tx.vin), vout(tx.vout), nLockTime(tx.nLockTime), hash_state(HASH_EMPTY) {}
+        : nVersion(tx.nVersion), vin(tx.vin), vout(tx.vout), nLockTime(tx.nLockTime), hash_memo() {}
 
     /** Assignment operator */
     CTransaction& operator=(const CTransaction& tx) {
@@ -147,13 +178,15 @@ public:
 
     /** Return the txid (SHA3-256 of Serialize()), memoised.
      *
-     *  BKL-01 / issue #167: the memo is filled with a compute-once protocol so
-     *  that any number of threads may call GetHash() concurrently on one shared
-     *  `const CTransaction` (the CTransactionRef case) without a data race:
-     *  exactly one caller wins the HASH_EMPTY -> HASH_COMPUTING transition and
-     *  is the sole writer of `hash_cached`; it publishes with a release-store of
-     *  HASH_VALID, which every fast-path acquire-load pairs with. Losers return
-     *  their own locally computed (identical) value and never touch the cache.
+     *  BKL-01 / issue #167: the memo is a CHashMemo (primitives/hash_memo.h,
+     *  shared with CBlockHeader since CON-19) filled with a compute-once
+     *  protocol so that any number of threads may call GetHash() concurrently
+     *  on one shared `const CTransaction` (the CTransactionRef case) without a
+     *  data race: exactly one caller wins the EMPTY -> COMPUTING transition
+     *  and is the sole writer of the cached bytes; it publishes with a
+     *  release-store of VALID, which every fast-path acquire-load pairs with.
+     *  Losers return their own locally computed (identical) value and never
+     *  touch the cache.
      *
      *  The memo is invalidated by every member function that mutates the
      *  transaction (SetNull, Deserialize, operator=; constructors start empty).
@@ -218,17 +251,11 @@ public:
     bool Deserialize(const uint8_t* data, size_t len, std::string* error = nullptr, size_t* bytesConsumed = nullptr);
 
 private:
-    /** Memo states for the txid cache. Transitions: EMPTY -> COMPUTING (by the
-     *  single CAS winner) -> VALID (release-store by that same winner); any
-     *  mutating member resets to EMPTY. */
-    enum : uint8_t { HASH_EMPTY = 0, HASH_COMPUTING = 1, HASH_VALID = 2 };
+    /** The txid memo (BKL-01). Every mutating member resets it; the copy
+     *  constructor value-initialises it (publication boundary, see above). */
+    mutable CHashMemo<uint256> hash_memo;
 
-    /** Cached txid. Written only by the thread that won the EMPTY->COMPUTING
-     *  CAS in GetHash(); read only after an acquire-load observed HASH_VALID. */
-    mutable uint256 hash_cached;
-    mutable std::atomic<uint8_t> hash_state;
-
-    void InvalidateHashCache() { hash_state.store(HASH_EMPTY, std::memory_order_release); }
+    void InvalidateHashCache() { hash_memo.Invalidate(); }
 };
 
 /** A reference to a transaction (shared pointer for efficiency). */

@@ -53,4 +53,19 @@ inline int8_t HexDigit(char c) {
     return -1;
 }
 
+/**
+ * Escape a client-derived value for a plain-text (console / debug) log line.
+ *
+ * Every control character -- below 0x20, and 0x7F -- is written as \xNN, so the
+ * value cannot end the line and start a forged one, and cannot send terminal
+ * control sequences. Everything else passes through unchanged, so an honest
+ * value logs byte-identically.
+ *
+ * Adapted from Bitcoin Core v28.0 BCLog::LogEscapeMessage (src/logging.cpp).
+ * Core escapes a WHOLE message and therefore keeps '\n' (its line terminator);
+ * this escapes one interpolated FIELD, which has no business carrying a line
+ * break, so '\n' is escaped too.
+ */
+std::string LogEscape(const std::string& str);
+
 #endif

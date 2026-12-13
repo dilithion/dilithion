@@ -1,4 +1,22 @@
 <?php
+
+if (!function_exists('dil_rpc_pw')) {
+  function dil_rpc_pw($port) {
+    static $cache = array();
+    if (isset($cache[$port])) return $cache[$port];
+    // Optional php-readable creds file (rpc passwords only). Format: <port>=<password>.
+    $conf = '/etc/dilithion/explorer-rpc-creds';
+    $pw = 'rpc';
+    if (is_readable($conf)) {
+      foreach (file($conf) as $line) {
+        $line = trim($line); if ($line === '' || $line[0] === '#') continue;
+        $kv = explode('=', $line, 2); if (count($kv) === 2 && (int)$kv[0] === (int)$port && $kv[1] !== '') { $pw = $kv[1]; break; }
+      }
+    }
+    return $cache[$port] = $pw;
+  }
+}
+
 /**
  * Block Explorer API - Seed Node Status (Live)
  *
@@ -17,25 +35,56 @@
  */
 
 require_once __DIR__ . "/rpc.php";
+require_once __DIR__ . "/metrics_helpers.php";
 
 $config = getChainConfig();
 $chain = $config['chain'];
 $rpcPort = $config['rpc_port'];
 
-// 3-second cache
-$cacheFile = __DIR__ . "/../cache/nodes-{$chain}.json";
-if (file_exists($cacheFile)) {
-    $cacheAge = time() - filemtime($cacheFile);
-    if ($cacheAge < 3) {
-        $cached = file_get_contents($cacheFile);
-        if ($cached !== false) {
-            $data = json_decode($cached, true);
-            if ($data !== null) {
-                $data['cached'] = true;
-                $data['cacheAge'] = $cacheAge;
-                sendJSON($data);
-            }
-        }
+// 15-second cache + single-flight. Without single-flight, every cache expiry
+// races N FPM workers into the same fan-out (12 RPCs across 4 seeds), bursting
+// the seed rate-limiter (10 tokens / 1 RPS per IP) and making remote seeds
+// flicker offline in the UI. Pattern is the same as PR #49 stats.php.
+$cacheFile = _explorerCacheDir() . "/nodes-{$chain}.json";
+
+function _serveCache(string $file, int $maxAge, bool $allowStale = false): bool {
+    if (!file_exists($file)) return false;
+    $age = time() - filemtime($file);
+    if (!$allowStale && $age >= $maxAge) return false;
+    $cached = file_get_contents($file);
+    if ($cached === false) return false;
+    $data = json_decode($cached, true);
+    if ($data === null) return false;
+    $data['cached'] = true;
+    $data['cacheAge'] = $age;
+    sendJSON($data);
+    return true;
+}
+
+if (_serveCache($cacheFile, 15)) { /* unreachable; sendJSON exits */ }
+
+// _acquireSingleFlight() returns null both when another worker holds the lock
+// (contention) and when the lock file cannot be opened at all (cache dir or lock
+// file not writable). The two need opposite handling: contention serves a stale
+// cache or the "contended" stub, but a non-writable cache would make EVERY
+// request look contended and the page would show a permanent "all nodes
+// offline". So tell them apart first. A non-writable cache is served live
+// (uncached, unlocked) with one warning in the PHP error log per request.
+$cacheDir      = dirname($cacheFile);
+$lockFile      = "{$cacheFile}.lock";
+$cacheWritable = is_dir($cacheDir) && is_writable($cacheDir)
+              && (!file_exists($lockFile) || is_writable($lockFile));
+$lock = null;
+if (!$cacheWritable) {
+    error_log("explorer nodes.php: cache dir or lock file not writable ({$cacheDir}); serving uncached data");
+} else {
+    $lock = _acquireSingleFlight($cacheFile);
+    if (!$lock) {
+        // Another worker is recomputing — serve whatever cache we have, even if
+        // older than the 15s window. Better stale than stampede.
+        if (_serveCache($cacheFile, PHP_INT_MAX, true)) { /* exits */ }
+        // No cache at all and contended → return empty rather than stampede.
+        sendJSON(['nodes' => [], 'chain' => $chain, 'consensusHeight' => 0, 'contended' => true]);
     }
 }
 
@@ -75,7 +124,7 @@ foreach ($seedNodes as $i => $node) {
     curl_setopt($ch, CURLOPT_HTTPHEADER, [
         'Content-Type: application/json',
         'X-Dilithion-RPC: 1',
-        'Authorization: Basic ' . base64_encode('rpc:rpc'),
+        'Authorization: Basic ' . base64_encode('rpc:' . (($node['host'] === '127.0.0.1') ? dil_rpc_pw($rpcPort) : 'rpc')),  // local node uses the configured credential; other hosts use the default
     ]);
     curl_multi_add_handle($multiHandle, $ch);
     $curlHandles[$i] = $ch;
@@ -153,5 +202,6 @@ $response = [
     'timestamp' => time(),
 ];
 
-@file_put_contents($cacheFile, json_encode($response));
+if ($cacheWritable) { @file_put_contents($cacheFile, json_encode($response)); }
+_releaseSingleFlight($lock);
 sendJSON($response);

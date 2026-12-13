@@ -9,6 +9,7 @@
 #include <vector>
 #include <string>
 #include <iosfwd>
+#include <primitives/hash_memo.h>
 
 /** 256-bit hash */
 class uint256 {
@@ -130,11 +131,6 @@ public:
     uint256 vdfOutput;       // 32 bytes - VDF computation result
     uint256 vdfProofHash;    // 32 bytes - SHA3-256(full VDF proof)
 
-    // IBD OPTIMIZATION: Cache the hash to avoid recomputation
-    // This is mutable because GetHash() is logically const but caches the result
-    mutable uint256 cachedHash;
-    mutable bool fHashCached{false};
-
     // VDF block version threshold.
     static constexpr int32_t VDF_VERSION = 4;
 
@@ -149,8 +145,7 @@ public:
         nNonce = 0;
         vdfOutput = uint256();
         vdfProofHash = uint256();
-        fHashCached = false;
-        cachedHash = uint256();
+        InvalidateCache();
     }
 
     bool IsNull() const { return (nBits == 0); }
@@ -164,16 +159,58 @@ public:
     /** Serialize the header into a byte vector (version-aware). */
     std::vector<uint8_t> SerializeHeader() const;
 
-    // GetHash() - RandomX for legacy, SHA3-256 for VDF blocks
-    // OPTIMIZATION: Cached - first call is slow for legacy (50-100ms), subsequent instant
+    /** Return the block hash (RandomX of the 80-byte header for legacy
+     *  blocks, SHA3-256 of the 144-byte header for VDF blocks), memoised.
+     *
+     *  CON-19 (sibling of BKL-01): the memo used to be a `mutable uint256` +
+     *  plain `mutable bool fHashCached`, so N threads sharing one header
+     *  (CBlockIndex::header, HeaderWithChainWork, a CBlock held by shared_ptr
+     *  in the validation queue) raced on the flag and on the 32 hash bytes.
+     *  It is now a CHashMemo (primitives/hash_memo.h): any number of threads
+     *  may call GetHash() concurrently on one shared header; exactly one fills
+     *  the cache and publishes it with release semantics; the rest return
+     *  their own identical recompute. First call is slow for legacy headers
+     *  (RandomX), subsequent calls are instant.
+     *
+     *  The memo is NOT invalidated by direct writes to the public fields. A
+     *  site that writes any field after this header may have been hashed MUST
+     *  call InvalidateCache() before the next GetHash() (the miner's nonce
+     *  write, the VDF miner's timestamp rewrite and genesis mining do; every
+     *  other production writer builds a fresh, never-hashed object). Copies
+     *  (copy-constructor, assignment, CBlock(const CBlockHeader&),
+     *  CBlockIndex::header) carry a published memo across, so a stale memo on
+     *  the source would be inherited — which is why the rule above is on the
+     *  WRITE, not on the copy. */
     uint256 GetHash() const;
+
+    /** Compute the block hash from the current fields without touching the
+     *  memo. Pure: safe from any thread on a const object. GetHash() returns
+     *  exactly this value. */
+    uint256 ComputeHash() const;
 
     // GetFastHash() - SHA3-256 hash for header identification (FAST: <0.01ms)
     // Use for map lookups when you don't need the canonical RandomX hash
     uint256 GetFastHash() const;
 
-    // InvalidateCache() - Call after modifying header fields
-    void InvalidateCache() { fHashCached = false; }
+    /** Drop the memo. Call after modifying any header field on an object that
+     *  may already have been hashed. Exclusive access required (it is a
+     *  mutation, like the field write it follows). */
+    void InvalidateCache() { m_hashMemo.Invalidate(); }
+
+    /** True iff GetHash() would return a published memo without computing. */
+    bool HasCachedHash() const { return m_hashMemo.IsValid(); }
+
+    /** TEST SEAM. Install `h` as the memoised hash without computing it, so a
+     *  unit-test binary that never initialised the RandomX VM can drive code
+     *  that calls GetHash() on legacy headers. Exclusive access required.
+     *  Production code must never call this: a primed hash is not checked
+     *  against the fields. */
+    void SetCachedHashForTest(const uint256& h) { m_hashMemo.Prime(h); }
+
+private:
+    /** CON-19: the block-hash memo. Private so nothing can read the bytes
+     *  without the acquire-load, or write them without the CAS. */
+    mutable CHashMemo<uint256> m_hashMemo;
 };
 
 // ---------------------------------------------------------------------------

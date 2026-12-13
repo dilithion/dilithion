@@ -34,7 +34,9 @@ rpcsslcapath=/path/to/ca.pem  # Optional
 - **WebSocket Protocol**: Full RFC 6455 implementation
 - **Real-Time Communication**: Bidirectional messaging
 - **RPC Integration**: WebSocket connections can send JSON-RPC requests
-- **SSL/TLS Support**: WebSocket over WSS when SSL enabled
+- **TLS**: the WebSocket listener does NOT use the RPC TLS settings (plain ws:// on 127.0.0.1)
+- **Security (v4.6.0)**: Basic credentials at the handshake, RPC per-method permissions and
+  rate limits, Host and Origin allowlists -- see PHASE-4-WEBSOCKET-COMPLETE.md
 - **Broadcast Support**: Server can broadcast to all clients
 - **Ping/Pong**: Automatic keepalive
 

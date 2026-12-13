@@ -1,0 +1,80 @@
+name: Release Assemble
+
+# The release's final job. The six release builds (Linux, Windows, macOS x DIL, DilV) run on their own, on a tag push
+# (public repo) or a dispatch with build_ref=<tag> (private rehearsal). This workflow is dispatched after they finish:
+#   gh workflow run release-assemble.yml -R <repo> -f tag=v4.6.0
+# It resolves the tag to its commit through the API, finds each build's run for the tag (the build log's built_commit must
+# equal that commit), requires exactly the eight assets for the tag, verifies every asset's build attestation (this
+# repository, its own build workflow, the tag's ref and commit, no self-hosted runner), checks each build's own
+# SHA256SUMS-*.txt, writes ONE SHA256SUMS.txt, attests it, and uploads the artifact `release-<tag>`.
+# It fails closed: a missing or failed build, a failed attestation, a stray or missing asset or a checksum disagreement ends
+# the job with nothing uploaded. Logic and tests: scripts/ci/assemble_release.py, scripts/ci/test_assemble_release.py.
+# The release command uploads SHA256SUMS.txt to the GitHub Release and checks a fresh `gh release download` with
+# scripts/ci/verify_release.sh <dir> <tag> before publishing (see that script's header for the rehearsal parameters).
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag whose six builds are assembled (e.g. v4.6.0)'
+        required: true
+        type: string
+      source_event:
+        description: 'How the builds were started: push = tag push (public repo); workflow_dispatch = dispatch with build_ref (private rehearsal)'
+        required: false
+        type: choice
+        options:
+          - push
+          - workflow_dispatch
+        default: push
+      source_ref:
+        description: 'Ref the builds ran from, if not the default (push: refs/tags/<tag>; workflow_dispatch: refs/heads/<branch the build was dispatched from>)'
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+  actions: read
+  id-token: write
+  attestations: write
+
+jobs:
+  assemble:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+
+    steps:
+    - name: Checkout the assembly scripts from this workflow's own commit
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        ref: ${{ github.sha }}
+        sparse-checkout: scripts/ci
+        persist-credentials: false
+
+    - name: Verify the six builds and assemble the release
+      # Values reach the script as environment variables, never spliced into the shell text.
+      env:
+        GH_TOKEN: ${{ github.token }}
+        TAG: ${{ inputs.tag }}
+        SOURCE_EVENT: ${{ inputs.source_event }}
+        REPO: ${{ github.repository }}
+        SOURCE_REF: ${{ inputs.source_ref }}
+        OUT_DIR: ${{ runner.temp }}/release-out
+      run: |
+        args=(--tag "$TAG" --source-event "$SOURCE_EVENT" --repo "$REPO" --out "$OUT_DIR" --pin-signer-workflow)
+        if [ -n "$SOURCE_REF" ]; then args+=(--source-ref "$SOURCE_REF"); fi
+        python3 scripts/ci/assemble_release.py "${args[@]}"
+
+    - name: Attest SHA256SUMS.txt (keyless, GitHub artifact attestation)
+      uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+      with:
+        subject-path: ${{ runner.temp }}/release-out/SHA256SUMS.txt
+
+    - name: Upload the release folder
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: release-${{ inputs.tag }}
+        path: ${{ runner.temp }}/release-out/
+        if-no-files-found: error
+        retention-days: 30

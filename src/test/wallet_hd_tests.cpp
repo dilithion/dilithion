@@ -5,6 +5,14 @@
 #include <wallet/wallet.h>
 #include <wallet/mnemonic.h>
 #include <wallet/hd_derivation.h>
+#include <node/utxo_set.h>
+#include <node/blockchain_storage.h>
+#include <node/block_index.h>
+#include <consensus/chain.h>
+#include <node/wallet_rescan_policy.h>
+#include <test/source_scan_helpers.h>
+#include <filesystem>
+#include <random>
 #include <cstring>
 #include <fstream>
 #include <thread>
@@ -18,6 +26,8 @@
 // that reddens on a legitimate change is one that gets excluded from CI,
 // which is exactly the history these files are recovering from.
 #include <test/hd_pregen.h>
+
+extern CChainState g_chainstate;
 
 BOOST_AUTO_TEST_SUITE(wallet_hd_tests)
 
@@ -255,6 +265,47 @@ BOOST_AUTO_TEST_CASE(export_mnemonic_non_hd_wallet_test) {
     BOOST_CHECK(!wallet.ExportMnemonic(mnemonic));
 }
 
+// R5-2.1: ExportMnemonic's two early refusals (not an HD wallet; locked) used to
+// return before touching the caller's buffer, so a caller that reused a
+// non-empty string kept its previous contents and could read the refusal as
+// data. The buffer must be empty AND its bytes cleansed (not merely cleared).
+namespace {
+std::string StaleSecret() { return std::string(200, 'S'); }  // > SSO, lives on the heap
+// Reads the bytes of the (already cleared) string's retained allocation.
+bool AllocationIsZero(const char* p, size_t n) {
+    for (size_t i = 0; i < n; i++) if (p[i] != 0) return false;
+    return true;
+}
+}
+
+BOOST_AUTO_TEST_CASE(export_mnemonic_refusal_not_hd_empties_caller_buffer_test) {
+    CWallet wallet;  // not an HD wallet: first early refusal
+    std::string buf = StaleSecret();
+    const char* p = buf.data();
+    const size_t n = buf.size();
+    BOOST_CHECK(!wallet.ExportMnemonic(buf));
+    BOOST_CHECK(buf.empty());
+    if (buf.capacity() >= n && buf.data() == p) {
+        BOOST_CHECK(AllocationIsZero(p, n));
+    }
+}
+
+BOOST_AUTO_TEST_CASE(export_mnemonic_refusal_locked_empties_caller_buffer_test) {
+    CWallet wallet;
+    std::string mnemonic;
+    BOOST_REQUIRE(wallet.GenerateHDWallet(mnemonic));
+    BOOST_REQUIRE(wallet.EncryptWallet("R5TwoOneRefusal99!##"));
+    wallet.Lock();  // second early refusal
+    std::string buf = StaleSecret();
+    const char* p = buf.data();
+    const size_t n = buf.size();
+    BOOST_CHECK(!wallet.ExportMnemonic(buf));
+    BOOST_CHECK(buf.empty());
+    if (buf.capacity() >= n && buf.data() == p) {
+        BOOST_CHECK(AllocationIsZero(p, n));
+    }
+}
+
 // ============================================================================
 // Wallet Persistence Tests
 // ============================================================================
@@ -407,6 +458,53 @@ BOOST_AUTO_TEST_CASE(encrypt_hd_wallet_test) {
     // Can export mnemonic
     BOOST_REQUIRE(wallet.ExportMnemonic(exported));
     BOOST_CHECK_EQUAL(exported, mnemonic);
+}
+
+// WAL-3: `walletpassphrase <timeout>` must re-lock the export paths (dumpprivkey /
+// exportmnemonic) the same way it already re-locks spending. Before the fix,
+// GetKeyUnlocked() and ExportMnemonic() gated on the raw fWalletUnlocked bool, which
+// CheckUnlockTimeout() never flipped for anyone in production (zero callers), so a
+// timed-out unlock never expired the export paths. They must now consult
+// _IsUnlockValidNoLock() -- the same time-aware predicate SignTransaction already
+// uses for spends (wallet.cpp ~L5039) -- so a short `walletpassphrase` timeout
+// re-locks exports exactly like it re-locks a spend.
+BOOST_AUTO_TEST_CASE(export_paths_honour_unlock_timeout_test) {
+    CWallet wallet;
+    std::string mnemonic;
+    BOOST_REQUIRE(wallet.GenerateHDWallet(mnemonic));
+
+    CDilithiumAddress addr = wallet.GetNewHDAddress();
+    BOOST_REQUIRE(addr.IsValid());
+
+    std::string passphrase = "WalThreeTimeout99!##";
+    BOOST_REQUIRE(wallet.EncryptWallet(passphrase));
+    wallet.Lock();
+    BOOST_CHECK(wallet.IsLocked());
+
+    // Unlock with a short (2s) timeout -- mirrors the existing Test_TimeoutLock
+    // pattern in wallet_encryption_integration_tests.cpp for the spend path.
+    BOOST_REQUIRE(wallet.Unlock(passphrase, 2));
+    BOOST_CHECK(!wallet.IsLocked());
+
+    // Positive control: before expiry, both export paths succeed unchanged.
+    std::string exportedBefore;
+    BOOST_CHECK(wallet.ExportMnemonic(exportedBefore));
+    BOOST_CHECK_EQUAL(exportedBefore, mnemonic);
+
+    CKey keyBefore;
+    BOOST_CHECK(wallet.GetKey(addr, keyBefore));
+    BOOST_CHECK(keyBefore.IsValid());
+
+    // Let the unlock timeout expire.
+    std::this_thread::sleep_for(std::chrono::seconds(3));
+
+    // Both export paths (the ones dumpprivkey/exportmnemonic call in production)
+    // must now fail, exactly as a spend would past the same timeout.
+    std::string exportedAfter;
+    BOOST_CHECK(!wallet.ExportMnemonic(exportedAfter));
+
+    CKey keyAfter;
+    BOOST_CHECK(!wallet.GetKey(addr, keyAfter));
 }
 
 BOOST_AUTO_TEST_CASE(save_load_encrypted_hd_wallet_test) {
@@ -619,6 +717,712 @@ BOOST_AUTO_TEST_CASE(concurrent_address_generation_test) {
     BOOST_CHECK_EQUAL(path3.ToString(), hdtest::ExternalPath(hd_base + 2));
     BOOST_CHECK_EQUAL(pathc1.ToString(), "m/44'/573'/0'/1'/0'");
     BOOST_CHECK_EQUAL(pathc2.ToString(), "m/44'/573'/0'/1'/1'");
+}
+
+// ============================================================================
+// WAL-1: restore discovers used addresses; --rescan is honoured
+// ============================================================================
+//
+// The node glue (dilithion-node.cpp and dilv-node.cpp) decides with
+// WalletRescan::ShouldFullRescan and discovers with WalletRescan::DiscoverBeforeScan
+// (node/wallet_rescan_policy.h). These tests drive those same functions with a real
+// CWallet and CUTXOSet, and scan both binaries' source so neither can drift.
+
+namespace {
+
+const char* kWal1Mnemonic =
+    "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon absorb";
+
+struct Wal1Fixture {
+    CUTXOSet utxo;
+    std::string path;
+    CDilithiumAddress recvFar;    // external index well past the pre-derived window
+    CDilithiumAddress changeLow;  // internal index 3 (restore pre-derives no change addresses)
+    CBlock block;                 // block 1: one transaction paying both addresses
+    uint256 blockHash;
+
+    Wal1Fixture() {
+        static int n = 0;
+        path = (std::filesystem::temp_directory_path() /
+                ("wal1_utxo_" + std::to_string(std::random_device{}()) + "_" + std::to_string(n++)))
+                   .string();
+        std::filesystem::create_directories(path);
+        BOOST_REQUIRE(utxo.Open(path, true));
+
+        // Derive the two "used in the past" addresses from the same phrase in a
+        // separate wallet, then pay each of them in one block that is also in the
+        // UTXO set.
+        CWallet source;
+        BOOST_REQUIRE(source.RestoreHDWallet(kWal1Mnemonic));
+        recvFar = source.DeriveAddress("m/44'/573'/0'/0'/25'");
+        changeLow = source.DeriveAddress("m/44'/573'/0'/1'/3'");
+        BOOST_REQUIRE(recvFar.IsValid());
+        BOOST_REQUIRE(changeLow.IsValid());
+
+        CTransaction tx;
+        tx.nVersion = 1;
+        tx.nLockTime = 0;
+        std::vector<uint8_t> scriptSig = {0x04, 0x01, 0x00, 0x00, 0x00};
+        tx.vin.push_back(CTxIn(COutPoint(), scriptSig));  // coinbase-form input
+        tx.vout.push_back(CTxOut(7 * COIN, ScriptFor(recvFar)));
+        tx.vout.push_back(CTxOut(5 * COIN, ScriptFor(changeLow)));
+        CTransactionRef txRef = MakeTransactionRef(tx);
+
+        std::vector<uint8_t> vtx = {0x01};  // compact-size count = 1
+        const std::vector<uint8_t> txBytes = txRef->Serialize();
+        vtx.insert(vtx.end(), txBytes.begin(), txBytes.end());
+        block.nVersion = 1;
+        block.vtx = vtx;
+        memset(blockHash.data, 0x77, 32);
+
+        // Present in the (on-disk) UTXO set as ordinary outputs (no maturity wait).
+        for (uint32_t i = 0; i < 2; ++i) {
+            BOOST_REQUIRE(utxo.AddUTXO(COutPoint(txRef->GetHash(), i), tx.vout[i], 1, false));
+        }
+        BOOST_REQUIRE(utxo.Flush());  // ForEach iterates the on-disk set
+    }
+    ~Wal1Fixture() {
+        utxo.Close();
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+    }
+
+    static std::vector<uint8_t> ScriptFor(const CDilithiumAddress& addr) {
+        const std::vector<uint8_t> pkh = CWallet::GetPubKeyHashFromAddress(addr);
+        BOOST_REQUIRE(!pkh.empty());
+        const std::vector<uint8_t> script = WalletCrypto::CreateScriptPubKey(pkh);
+        BOOST_REQUIRE(WalletCrypto::ExtractPubKeyHash(script) == pkh);
+        return script;
+    }
+};
+
+bool WalletHas(const CWallet& w, const CDilithiumAddress& a) {
+    for (const auto& have : w.GetAddresses()) {
+        if (have == a) return true;
+    }
+    return false;
+}
+
+} // namespace
+
+// AC-17: a restored wallet whose phrase was used at external index 25 and internal
+// index 3 finds both through the shared discovery step, and the balance includes both.
+BOOST_AUTO_TEST_CASE(wal1_restore_discovers_used_external_and_change_addresses) {
+    Wal1Fixture f;
+    CWallet wallet;
+    BOOST_REQUIRE(wallet.RestoreHDWallet(kWal1Mnemonic));
+
+    BOOST_REQUIRE(!WalletHas(wallet, f.recvFar));   // beyond the pre-derived window
+    BOOST_REQUIRE(!WalletHas(wallet, f.changeLow)); // no change addresses pre-derived
+    BOOST_CHECK_EQUAL(wallet.GetAvailableBalance(f.utxo, 1000), 0);
+
+    const size_t discovered = WalletRescan::DiscoverBeforeScan(
+        wallet, f.utxo, /*restoredThisBoot=*/true, /*configRescan=*/false);
+
+    BOOST_CHECK_EQUAL(discovered, 2u);
+    BOOST_CHECK(WalletHas(wallet, f.recvFar));
+    BOOST_CHECK(WalletHas(wallet, f.changeLow));
+
+    // The scan that follows discovery (here: block 1 connecting) now sees the
+    // payments to both addresses, so the balance includes both (AC-17, AC-19).
+    wallet.blockConnected(f.block, 1, f.blockHash);
+    BOOST_CHECK_EQUAL(wallet.GetAvailableBalance(f.utxo, 1000), 12 * COIN);
+}
+
+// AC-19 (why the order matters): the same block seen BEFORE discovery finds nothing,
+// because the wallet does not yet own the two addresses it pays.
+BOOST_AUTO_TEST_CASE(wal1_scan_before_discovery_misses_the_payments) {
+    Wal1Fixture f;
+    CWallet wallet;
+    BOOST_REQUIRE(wallet.RestoreHDWallet(kWal1Mnemonic));
+    wallet.blockConnected(f.block, 1, f.blockHash);
+    BOOST_CHECK_EQUAL(wallet.GetAvailableBalance(f.utxo, 1000), 0);
+}
+
+// AC-18: --rescan on an existing, fully synced wallet takes the full-scan branch
+// AND runs discovery; without either trigger an in-sync wallet does neither.
+BOOST_AUTO_TEST_CASE(wal1_rescan_flag_forces_full_scan_and_discovery) {
+    using WalletRescan::ShouldFullRescan;
+    using WalletRescan::ShouldDiscoverHDChains;
+
+    // In sync, no trigger: neither.
+    BOOST_CHECK(!ShouldFullRescan(false, false, 100, 100));
+    BOOST_CHECK(!ShouldDiscoverHDChains(false, false));
+    // Behind the tip: incremental, not full.
+    BOOST_CHECK(!ShouldFullRescan(false, false, 90, 100));
+    // --rescan on a synced wallet: full scan + discovery.
+    BOOST_CHECK(ShouldFullRescan(false, true, 100, 100));
+    BOOST_CHECK(ShouldDiscoverHDChains(false, true));
+    // Restored this boot: full scan + discovery regardless of heights.
+    BOOST_CHECK(ShouldFullRescan(true, false, 100, 100));
+    BOOST_CHECK(ShouldDiscoverHDChains(true, false));
+    // Long-standing full-scan cases are kept (no discovery for them).
+    BOOST_CHECK(ShouldFullRescan(false, false, -1, 100));
+    BOOST_CHECK(ShouldFullRescan(false, false, 101, 100));
+    BOOST_CHECK(!ShouldDiscoverHDChains(false, false));
+
+    // Existing wallet + --rescan: discovery picks up used addresses it missed.
+    Wal1Fixture f;
+    CWallet wallet;
+    BOOST_REQUIRE(wallet.RestoreHDWallet(kWal1Mnemonic));
+    BOOST_CHECK_EQUAL(
+        WalletRescan::DiscoverBeforeScan(wallet, f.utxo, false, false), 0u);  // no trigger: no-op
+    BOOST_CHECK(!WalletHas(wallet, f.recvFar));
+    BOOST_CHECK_EQUAL(
+        WalletRescan::DiscoverBeforeScan(wallet, f.utxo, false, true), 2u);
+    BOOST_CHECK(WalletHas(wallet, f.recvFar));
+}
+
+// AC-20: a restore with no history discovers nothing and leaves the wallet as it was.
+BOOST_AUTO_TEST_CASE(wal1_restore_without_history_discovers_zero) {
+    CUTXOSet empty;
+    const std::string path = (std::filesystem::temp_directory_path() /
+                              ("wal1_empty_" + std::to_string(std::random_device{}()))).string();
+    std::filesystem::create_directories(path);
+    BOOST_REQUIRE(empty.Open(path, true));
+
+    CWallet wallet;
+    BOOST_REQUIRE(wallet.RestoreHDWallet(kWal1Mnemonic));
+    uint32_t account = 0, extBefore = 0, intBefore = 0, extAfter = 0, intAfter = 0;
+    BOOST_REQUIRE(wallet.GetHDWalletInfo(account, extBefore, intBefore));
+    BOOST_CHECK_EQUAL(WalletRescan::DiscoverBeforeScan(wallet, empty, true, false), 0u);
+    // Nothing used: the chain indexes do not move (the scan only caches look-ahead).
+    BOOST_REQUIRE(wallet.GetHDWalletInfo(account, extAfter, intAfter));
+    BOOST_CHECK_EQUAL(extAfter, extBefore);
+    BOOST_CHECK_EQUAL(intAfter, intBefore);
+
+    empty.Close();
+    std::error_code ec;
+    std::filesystem::remove_all(path, ec);
+}
+
+namespace {
+
+// A two-block chain on the REAL chain state and block store: block 0 pays nobody
+// the wallet owns, block 1 pays the index-25 receive address and the index-3 change
+// address. The wallet is driven by the production load-time sync function, which
+// calls the real CWallet::RescanFromHeight over this chain.
+struct Wal1Chain {
+    Wal1Fixture f;
+    CBlockchainDB db;
+    std::string dbPath;
+    std::string walletPath;
+
+    static std::vector<uint8_t> OneTxVtx(const CTransactionRef& tx) {
+        std::vector<uint8_t> vtx = {0x01};
+        const std::vector<uint8_t> b = tx->Serialize();
+        vtx.insert(vtx.end(), b.begin(), b.end());
+        return vtx;
+    }
+
+    Wal1Chain() {
+        static int n = 0;
+        const std::string tag = std::to_string(std::random_device{}()) + "_" + std::to_string(n++);
+        dbPath = (std::filesystem::temp_directory_path() / ("wal1_chain_" + tag)).string();
+        walletPath = (std::filesystem::temp_directory_path() / ("wal1_wallet_" + tag + ".dat")).string();
+        std::filesystem::create_directories(dbPath);
+        BOOST_REQUIRE(db.Open(dbPath, true));
+        g_chainstate.Cleanup();
+
+        CTransaction cb;
+        cb.nVersion = 1;
+        cb.nLockTime = 0;
+        cb.vin.push_back(CTxIn(COutPoint(), std::vector<uint8_t>{0x04, 0x00, 0x00, 0x00, 0x00}));
+        cb.vout.push_back(CTxOut(1 * COIN, std::vector<uint8_t>(25, 0x11)));
+        CBlock genesis;
+        genesis.nVersion = 1;
+        genesis.vtx = OneTxVtx(MakeTransactionRef(cb));
+        uint256 hash0;
+        memset(hash0.data, 0x66, 32);
+
+        f.block.hashPrevBlock = hash0;
+        BOOST_REQUIRE(db.WriteBlock(hash0, genesis));
+        BOOST_REQUIRE(db.WriteBlock(f.blockHash, f.block));
+
+        CBlockIndex* prev = nullptr;
+        const uint256 hashes[2] = {hash0, f.blockHash};
+        for (int h = 0; h < 2; ++h) {
+            auto idx = std::make_unique<CBlockIndex>();
+            idx->nHeight = h;
+            idx->phashBlock = hashes[h];
+            idx->pprev = prev;
+            idx->nStatus = CBlockIndex::BLOCK_VALID_HEADER | CBlockIndex::BLOCK_HAVE_DATA;
+            CBlockIndex* raw = idx.get();
+            BOOST_REQUIRE(g_chainstate.AddBlockIndex(hashes[h], std::move(idx)));
+            if (prev) prev->pnext = raw;
+            prev = raw;
+        }
+        g_chainstate.SetTip(prev);
+    }
+    ~Wal1Chain() {
+        g_chainstate.Cleanup();
+        db.Close();
+        std::error_code ec;
+        std::filesystem::remove_all(dbPath, ec);
+        std::filesystem::remove(walletPath, ec);
+    }
+    int ChainHeight() const { return g_chainstate.GetHeight(); }
+};
+
+bool HasEntry(const std::vector<CWalletTx>& outs, const CDilithiumAddress& a, int64_t value) {
+    for (const auto& o : outs) {
+        if (o.address == a && o.nValue == value) return true;
+    }
+    return false;
+}
+
+} // namespace
+
+// AC-17/19 through the production sequence: the shared load-time sync runs the real
+// RescanFromHeight over a real chain. A phrase-restored wallet gets BOTH payments (the
+// index-25 receive and the index-3 change) into its balance AND its transaction
+// history, and the entries survive a save and reopen.
+BOOST_AUTO_TEST_CASE(wal1_sync_restore_finds_history_and_persists) {
+    Wal1Chain c;
+    BOOST_REQUIRE_EQUAL(c.ChainHeight(), 1);
+    CWallet wallet;
+    BOOST_REQUIRE(wallet.RestoreHDWallet(kWal1Mnemonic));
+    wallet.SetWalletFile(c.walletPath);
+
+    const WalletRescan::SyncResult r = WalletRescan::SyncWalletAtLoad(
+        wallet, c.f.utxo, g_chainstate, c.db, /*restoredThisBoot=*/true, /*configRescan=*/false,
+        wallet.GetBestBlockHeight(), c.ChainHeight());
+    BOOST_CHECK_EQUAL(r.discovered, 2u);
+    BOOST_CHECK(r.mode == WalletRescan::SyncMode::FULL);
+    BOOST_CHECK(r.scanOk);
+    BOOST_CHECK_EQUAL(wallet.GetBestBlockHeight(), 1);
+    BOOST_CHECK_EQUAL(wallet.GetAvailableBalance(c.f.utxo, 1000), 12 * COIN);
+    BOOST_CHECK(HasEntry(wallet.ListAllOutputs(1000), c.f.recvFar, 7 * COIN));
+    BOOST_CHECK(HasEntry(wallet.ListAllOutputs(1000), c.f.changeLow, 5 * COIN));
+
+    BOOST_REQUIRE(wallet.Save(c.walletPath));
+    CWallet reopened;
+    BOOST_REQUIRE(reopened.Load(c.walletPath));
+    BOOST_CHECK_EQUAL(reopened.GetBestBlockHeight(), 1);
+    BOOST_CHECK(HasEntry(reopened.ListAllOutputs(1000), c.f.recvFar, 7 * COIN));
+    BOOST_CHECK(HasEntry(reopened.ListAllOutputs(1000), c.f.changeLow, 5 * COIN));
+    BOOST_CHECK_EQUAL(reopened.GetAvailableBalance(c.f.utxo, 1000), 12 * COIN);
+}
+
+// The wrong order loses the history: a scan with no discovery first finds nothing,
+// and discovering AFTER the scan adds the addresses but the history stays missing.
+BOOST_AUTO_TEST_CASE(wal1_sync_discovery_after_rescan_misses_history) {
+    Wal1Chain c;
+    CWallet wallet;
+    BOOST_REQUIRE(wallet.RestoreHDWallet(kWal1Mnemonic));
+
+    // Scan first (no discovery trigger; wallet_height -1 forces the full scan).
+    const WalletRescan::SyncResult r = WalletRescan::SyncWalletAtLoad(
+        wallet, c.f.utxo, g_chainstate, c.db, false, false, -1, c.ChainHeight());
+    BOOST_CHECK_EQUAL(r.discovered, 0u);
+    BOOST_CHECK(r.mode == WalletRescan::SyncMode::FULL);
+    // Discovery afterwards: the addresses are now owned, but nothing re-scans.
+    BOOST_CHECK_EQUAL(wallet.ScanHDChains(c.f.utxo), 2u);
+    BOOST_CHECK(WalletHas(wallet, c.f.recvFar));
+    BOOST_CHECK(wallet.ListAllOutputs(1000).empty());
+    BOOST_CHECK(!HasEntry(wallet.ListAllOutputs(1000), c.f.recvFar, 7 * COIN));
+    BOOST_CHECK_EQUAL(wallet.GetAvailableBalance(c.f.utxo, 1000), 0);
+}
+
+// The relay-only load path (an existing wallet.dat that is HD, already at the tip):
+// --rescan discovers and then fully rescans through the same function; with no
+// trigger an in-sync wallet does nothing.
+BOOST_AUTO_TEST_CASE(wal1_sync_existing_hd_wallet_with_rescan_flag) {
+    Wal1Chain c;
+    {
+        CWallet seed;
+        BOOST_REQUIRE(seed.RestoreHDWallet(kWal1Mnemonic));
+        BOOST_REQUIRE(seed.Save(c.walletPath));
+    }
+    CWallet wallet;
+    BOOST_REQUIRE(wallet.Load(c.walletPath));
+    wallet.SetWalletFile(c.walletPath);
+    BOOST_REQUIRE(!WalletHas(wallet, c.f.recvFar));
+
+    // In sync, no trigger: no discovery, no scan.
+    const WalletRescan::SyncResult idle = WalletRescan::SyncWalletAtLoad(
+        wallet, c.f.utxo, g_chainstate, c.db, false, false, c.ChainHeight(), c.ChainHeight());
+    BOOST_CHECK_EQUAL(idle.discovered, 0u);
+    BOOST_CHECK(idle.mode == WalletRescan::SyncMode::NONE);
+    BOOST_CHECK(wallet.ListAllOutputs(1000).empty());
+
+    // --rescan on the same wallet at the tip: discovery, then the full scan.
+    const WalletRescan::SyncResult r = WalletRescan::SyncWalletAtLoad(
+        wallet, c.f.utxo, g_chainstate, c.db, false, true, c.ChainHeight(), c.ChainHeight());
+    BOOST_CHECK_EQUAL(r.discovered, 2u);
+    BOOST_CHECK(r.mode == WalletRescan::SyncMode::FULL);
+    BOOST_CHECK(r.scanOk);
+    BOOST_CHECK(HasEntry(wallet.ListAllOutputs(1000), c.f.recvFar, 7 * COIN));
+    BOOST_CHECK(HasEntry(wallet.ListAllOutputs(1000), c.f.changeLow, 5 * COIN));
+    BOOST_CHECK_EQUAL(wallet.GetAvailableBalance(c.f.utxo, 1000), 12 * COIN);
+}
+
+// A wallet that is behind the tip (no trigger) gets the INCREMENTAL scan, from the
+// block after its best block: here block 1 (the payments) is the only block scanned.
+BOOST_AUTO_TEST_CASE(wal1_sync_behind_tip_scans_incrementally) {
+    Wal1Chain c;
+    CWallet wallet;
+    BOOST_REQUIRE(wallet.RestoreHDWallet(kWal1Mnemonic));
+    BOOST_REQUIRE_EQUAL(wallet.ScanHDChains(c.f.utxo), 2u);  // addresses owned beforehand
+    const WalletRescan::SyncResult r = WalletRescan::SyncWalletAtLoad(
+        wallet, c.f.utxo, g_chainstate, c.db, false, false, /*walletHeight=*/0, c.ChainHeight());
+    BOOST_CHECK(r.mode == WalletRescan::SyncMode::INCREMENTAL);
+    BOOST_CHECK(r.scanOk);
+    BOOST_CHECK_EQUAL(r.discovered, 0u);
+    BOOST_CHECK_EQUAL(wallet.GetBestBlockHeight(), 1);
+    BOOST_CHECK(HasEntry(wallet.ListAllOutputs(1000), c.f.recvFar, 7 * COIN));
+    BOOST_CHECK_EQUAL(wallet.GetAvailableBalance(c.f.utxo, 1000), 12 * COIN);
+}
+
+namespace {
+
+// Sweep-then-restore chain (red-team M-2). One block pays external indexes 0..44 of the
+// phrase, one transaction each, then ONE sweep transaction spends all 45 outputs into
+// external index 45. Only the sweep output is in the UTXO set: every address in the
+// UTXO-only discovery window (20..39) is fully spent, so UTXO discovery finds nothing and
+// only the look-ahead top-up during the rescan can reach index 45.
+struct Wal1SweepChain {
+    static constexpr uint32_t kUsed = 45;  // indexes 0..44 received, 45 holds the swept funds
+    CUTXOSet utxo;
+    CBlockchainDB db;
+    std::string utxoPath, dbPath;
+    std::vector<CDilithiumAddress> addrs;  // external 0..45
+    std::vector<uint256> receiveTxids;     // one per index 0..44
+    uint256 sweepTxid;
+    uint256 blockHash;
+    uint32_t first = 0;  // first received index
+    uint32_t last = 0;   // sweep destination index (one past the last received)
+
+    // Receives at chain indexes [first, first + count), swept in one transaction to
+    // index first + count. chainNo 0 = external, 1 = change.
+    explicit Wal1SweepChain(uint32_t firstIdx = 0, uint32_t count = kUsed, uint32_t chainNo = 0)
+        : first(firstIdx), last(firstIdx + count) {
+        static int n = 0;
+        const std::string tag = std::to_string(std::random_device{}()) + "_" + std::to_string(n++);
+        utxoPath = (std::filesystem::temp_directory_path() / ("wal1_sweep_utxo_" + tag)).string();
+        dbPath = (std::filesystem::temp_directory_path() / ("wal1_sweep_db_" + tag)).string();
+        std::filesystem::create_directories(utxoPath);
+        std::filesystem::create_directories(dbPath);
+        BOOST_REQUIRE(utxo.Open(utxoPath, true));
+        BOOST_REQUIRE(db.Open(dbPath, true));
+        g_chainstate.Cleanup();
+
+        CWallet source;
+        BOOST_REQUIRE(source.RestoreHDWallet(kWal1Mnemonic));
+        for (uint32_t i = 0; i <= last; ++i) {
+            addrs.push_back(source.DeriveAddress("m/44'/573'/0'/" + std::to_string(chainNo) + "'/" + std::to_string(i) + "'"));
+            BOOST_REQUIRE(addrs.back().IsValid());
+        }
+
+        std::vector<CTransactionRef> txs;
+        for (uint32_t i = first; i < last; ++i) {
+            CTransaction tx;
+            tx.nVersion = 1;
+            tx.nLockTime = 0;
+            tx.vin.push_back(CTxIn(COutPoint(), std::vector<uint8_t>{0x04, static_cast<uint8_t>(i), 0x00, 0x00, 0x00}));
+            tx.vout.push_back(CTxOut(1 * COIN, Wal1Fixture::ScriptFor(addrs[i])));
+            txs.push_back(MakeTransactionRef(tx));
+            receiveTxids.push_back(txs.back()->GetHash());
+        }
+        CTransaction sweep;
+        sweep.nVersion = 1;
+        sweep.nLockTime = 0;
+        for (uint32_t i = 0; i < last - first; ++i) {
+            sweep.vin.push_back(CTxIn(COutPoint(receiveTxids[i], 0), std::vector<uint8_t>{0x01, 0x01}));
+        }
+        sweep.vout.push_back(CTxOut(static_cast<int64_t>(last - first) * COIN, Wal1Fixture::ScriptFor(addrs[last])));
+        txs.push_back(MakeTransactionRef(sweep));
+        sweepTxid = txs.back()->GetHash();
+
+        std::vector<uint8_t> vtx = {static_cast<uint8_t>(txs.size())};  // 46 < 253: one byte
+        for (const auto& t : txs) {
+            const std::vector<uint8_t> b = t->Serialize();
+            vtx.insert(vtx.end(), b.begin(), b.end());
+        }
+        CBlock block;
+        block.nVersion = 1;
+        block.vtx = vtx;
+        memset(blockHash.data, 0x55, 32);
+
+        CTransaction cb;
+        cb.nVersion = 1;
+        cb.nLockTime = 0;
+        cb.vin.push_back(CTxIn(COutPoint(), std::vector<uint8_t>{0x04, 0x00, 0x00, 0x00, 0x00}));
+        cb.vout.push_back(CTxOut(1 * COIN, std::vector<uint8_t>(25, 0x11)));
+        CBlock genesis;
+        genesis.nVersion = 1;
+        genesis.vtx = Wal1Chain::OneTxVtx(MakeTransactionRef(cb));
+        uint256 hash0;
+        memset(hash0.data, 0x44, 32);
+        block.hashPrevBlock = hash0;
+        BOOST_REQUIRE(db.WriteBlock(hash0, genesis));
+        BOOST_REQUIRE(db.WriteBlock(blockHash, block));
+
+        BOOST_REQUIRE(utxo.AddUTXO(COutPoint(sweepTxid, 0), sweep.vout[0], 1, false));
+        BOOST_REQUIRE(utxo.Flush());
+
+        CBlockIndex* prev = nullptr;
+        const uint256 hashes[2] = {hash0, blockHash};
+        for (int h = 0; h < 2; ++h) {
+            auto idx = std::make_unique<CBlockIndex>();
+            idx->nHeight = h;
+            idx->phashBlock = hashes[h];
+            idx->pprev = prev;
+            idx->nStatus = CBlockIndex::BLOCK_VALID_HEADER | CBlockIndex::BLOCK_HAVE_DATA;
+            CBlockIndex* raw = idx.get();
+            BOOST_REQUIRE(g_chainstate.AddBlockIndex(hashes[h], std::move(idx)));
+            if (prev) prev->pnext = raw;
+            prev = raw;
+        }
+        g_chainstate.SetTip(prev);
+    }
+    ~Wal1SweepChain() {
+        g_chainstate.Cleanup();
+        db.Close();
+        utxo.Close();
+        std::error_code ec;
+        std::filesystem::remove_all(utxoPath, ec);
+        std::filesystem::remove_all(dbPath, ec);
+    }
+};
+
+} // namespace
+
+// M-2: Core-equivalent look-ahead. A restore of a phrase whose early addresses were all
+// swept finds the funds past the UTXO-only window AND a complete history: all 45
+// receives, every one marked spent by the sweep, and the swept output at index 45.
+BOOST_AUTO_TEST_CASE(wal1_sync_sweep_then_restore_finds_funds_and_full_history) {
+    Wal1SweepChain c;
+    BOOST_REQUIRE_EQUAL(g_chainstate.GetHeight(), 1);
+    CWallet wallet;
+    BOOST_REQUIRE(wallet.RestoreHDWallet(kWal1Mnemonic));
+
+    // Control: UTXO-only discovery on this wallet finds nothing (20..39 are all spent).
+    {
+        CWallet probe;
+        BOOST_REQUIRE(probe.RestoreHDWallet(kWal1Mnemonic));
+        BOOST_CHECK_EQUAL(probe.ScanHDChains(c.utxo), 0u);
+        BOOST_CHECK(!WalletHas(probe, c.addrs[Wal1SweepChain::kUsed]));
+    }
+
+    const WalletRescan::SyncResult r = WalletRescan::SyncWalletAtLoad(
+        wallet, c.utxo, g_chainstate, c.db, /*restoredThisBoot=*/true, /*configRescan=*/false,
+        wallet.GetBestBlockHeight(), g_chainstate.GetHeight());
+    BOOST_CHECK(r.scanOk);
+    BOOST_CHECK(r.mode == WalletRescan::SyncMode::FULL);
+
+    const std::vector<CWalletTx> outs = wallet.ListAllOutputs(1000);
+    size_t spent = 0;
+    for (uint32_t i = 0; i < Wal1SweepChain::kUsed; ++i) {
+        BOOST_CHECK_MESSAGE(HasEntry(outs, c.addrs[i], 1 * COIN), "receive at external index " << i);
+    }
+    for (const auto& o : outs) {
+        if (o.fSpent) ++spent;
+    }
+    BOOST_CHECK_EQUAL(spent, static_cast<size_t>(Wal1SweepChain::kUsed));  // every input recognised
+    BOOST_CHECK(HasEntry(outs, c.addrs[Wal1SweepChain::kUsed],
+                         static_cast<int64_t>(Wal1SweepChain::kUsed) * COIN));
+    BOOST_CHECK_EQUAL(wallet.GetAvailableBalance(c.utxo, 1000),
+                      static_cast<int64_t>(Wal1SweepChain::kUsed) * COIN);
+
+    // The chain index moved past the highest used address.
+    uint32_t account = 0, ext = 0, internal = 0;
+    BOOST_REQUIRE(wallet.GetHDWalletInfo(account, ext, internal));
+    BOOST_CHECK_EQUAL(ext, Wal1SweepChain::kUsed + 1);
+}
+
+namespace {
+// A block whose transactions each pay `value` to one address (distinct coinbase-style inputs).
+CBlock Wal1PayBlock(const std::vector<CDilithiumAddress>& payees, int64_t value, uint8_t tag) {
+    std::vector<uint8_t> vtx = {static_cast<uint8_t>(payees.size())};
+    uint8_t n = 0;
+    for (const auto& a : payees) {
+        CTransaction tx;
+        tx.nVersion = 1;
+        tx.nLockTime = 0;
+        tx.vin.push_back(CTxIn(COutPoint(), std::vector<uint8_t>{0x04, tag, n++, 0x77, 0x00}));
+        tx.vout.push_back(CTxOut(value, Wal1Fixture::ScriptFor(a)));
+        const std::vector<uint8_t> b = MakeTransactionRef(tx)->Serialize();
+        vtx.insert(vtx.end(), b.begin(), b.end());
+    }
+    CBlock block;
+    block.nVersion = 1;
+    block.vtx = vtx;
+    return block;
+}
+
+// Shared body of the M-2 sweep tests for one chain: receives at [first, first + count) swept in
+// one transaction; after restore + full sync every input is recognised, and a LATER payment to a
+// swept-over index is seen on the live (blockConnected) path.
+void Wal1SweepRestoreAndLaterPayment(uint32_t first, uint32_t count, uint32_t chainNo, uint32_t laterIdx) {
+    Wal1SweepChain c(first, count, chainNo);
+    BOOST_REQUIRE_EQUAL(g_chainstate.GetHeight(), 1);
+    CWallet wallet;
+    BOOST_REQUIRE(wallet.RestoreHDWallet(kWal1Mnemonic));
+    const WalletRescan::SyncResult r = WalletRescan::SyncWalletAtLoad(
+        wallet, c.utxo, g_chainstate, c.db, /*restoredThisBoot=*/true, /*configRescan=*/false,
+        wallet.GetBestBlockHeight(), g_chainstate.GetHeight());
+    BOOST_CHECK(r.scanOk);
+    const std::vector<CWalletTx> outs = wallet.ListAllOutputs(1000);
+    size_t spent = 0;
+    for (uint32_t i = first; i < c.last; ++i) {
+        BOOST_CHECK_MESSAGE(HasEntry(outs, c.addrs[i], 1 * COIN), "chain " << chainNo << " receive at index " << i);
+    }
+    for (const auto& o : outs) {
+        if (o.fSpent) ++spent;
+    }
+    BOOST_CHECK_EQUAL(spent, static_cast<size_t>(count));  // every input of the sweep recognised
+    BOOST_CHECK(HasEntry(outs, c.addrs[c.last], static_cast<int64_t>(count) * COIN));
+
+    // A later payment (a sender re-using an old address) is seen.
+    BOOST_REQUIRE(laterIdx >= first && laterIdx < c.last);
+    wallet.blockConnected(Wal1PayBlock({c.addrs[laterIdx]}, 3 * COIN, 0x31), 2, uint256());
+    BOOST_CHECK_MESSAGE(HasEntry(wallet.ListAllOutputs(1000), c.addrs[laterIdx], 3 * COIN),
+                        "later payment to chain " << chainNo << " index " << laterIdx);
+}
+} // namespace
+
+// M-2 (external): payments at external 20..24, all swept in one transaction.
+BOOST_AUTO_TEST_CASE(wal1_sync_sweep_external_20_to_24_then_later_payment_seen) {
+    Wal1SweepRestoreAndLaterPayment(20, 5, 0, 22);
+}
+
+// M-2 (change): change addresses 15..24 swept in one transaction. 20..24 lie past the
+// discovery window of the change chain, so only the top-up from the used 15..19 reaches them.
+BOOST_AUTO_TEST_CASE(wal1_sync_sweep_change_15_to_24_then_later_payment_seen) {
+    Wal1SweepRestoreAndLaterPayment(15, 10, 1, 22);
+}
+
+// M-2, live block processing: a payment to an address inside the window moves the window, so a
+// payment to the newly reachable address in the same block, and then the next one, are seen.
+BOOST_AUTO_TEST_CASE(wal1_live_block_topup_extends_window_in_order) {
+    CWallet source;
+    BOOST_REQUIRE(source.RestoreHDWallet(kWal1Mnemonic));
+    std::vector<CDilithiumAddress> a;
+    for (uint32_t i : {19u, 39u, 59u}) {
+        a.push_back(source.DeriveAddress("m/44'/573'/0'/0'/" + std::to_string(i) + "'"));
+        BOOST_REQUIRE(a.back().IsValid());
+    }
+    CWallet wallet;
+    BOOST_REQUIRE(wallet.RestoreHDWallet(kWal1Mnemonic));
+    BOOST_REQUIRE(WalletHas(wallet, a[0]));     // 19: inside the pre-derived window
+    BOOST_REQUIRE(!WalletHas(wallet, a[1]));    // 39: not yet derived
+    wallet.blockConnected(Wal1PayBlock(a, 1 * COIN, 0x41), 1, uint256());
+    const std::vector<CWalletTx> outs = wallet.ListAllOutputs(1000);
+    BOOST_CHECK(HasEntry(outs, a[0], 1 * COIN));
+    BOOST_CHECK_MESSAGE(HasEntry(outs, a[1], 1 * COIN), "payment to 39 reachable only via top-up from 19");
+    BOOST_CHECK_MESSAGE(HasEntry(outs, a[2], 1 * COIN), "payment to 59 reachable only via top-up from 39");
+}
+
+// T4: the locked-top-up flag is set only when a derivation was actually needed. A locked
+// wallet whose look-ahead window is already full must not raise it (no false "could not look
+// ahead" warning); one whose window is short must.
+BOOST_AUTO_TEST_CASE(wal1_locked_topup_flag_only_when_derivation_needed) {
+    CWallet source;
+    BOOST_REQUIRE(source.RestoreHDWallet(kWal1Mnemonic));
+    std::vector<CDilithiumAddress> a;
+    for (uint32_t i : {19u, 39u}) {
+        a.push_back(source.DeriveAddress("m/44'/573'/0'/0'/" + std::to_string(i) + "'"));
+        BOOST_REQUIRE(a.back().IsValid());
+    }
+    CWallet wallet;
+    BOOST_REQUIRE(wallet.RestoreHDWallet(kWal1Mnemonic));
+    // Unlocked: a payment at 19 tops the window up to 39, so 20..39 are now cached.
+    wallet.blockConnected(Wal1PayBlock({a[0]}, 1 * COIN, 0x41), 1, uint256());
+    BOOST_REQUIRE(WalletHas(wallet, a[1]));
+    BOOST_CHECK(!wallet.HDTopUpSkippedLocked());
+
+    const std::string passphrase = "MyUniqueKey472!##";
+    BOOST_REQUIRE(wallet.EncryptWallet(passphrase));
+    wallet.Lock();
+    BOOST_REQUIRE(wallet.IsLocked());
+
+    // Locked, window already full (20..39 cached): nothing to derive, so no flag.
+    wallet.blockConnected(Wal1PayBlock({a[0]}, 1 * COIN, 0x42), 2, uint256());
+    BOOST_CHECK_MESSAGE(!wallet.HDTopUpSkippedLocked(),
+                        "locked wallet with a full look-ahead must not report a skipped top-up");
+
+    // Locked, payment at 39: 40..59 are not cached and cannot be derived, so the flag is set.
+    wallet.blockConnected(Wal1PayBlock({a[1]}, 1 * COIN, 0x43), 3, uint256());
+    BOOST_CHECK_MESSAGE(wallet.HDTopUpSkippedLocked(),
+                        "locked wallet that needed a derivation must report the skipped top-up");
+    wallet.ClearHDTopUpSkipped();
+    BOOST_CHECK(!wallet.HDTopUpSkippedLocked());
+}
+
+// M-3: a locked (encrypted) wallet cannot derive. Discovery must be reported as SKIPPED
+// with the remedy, never as "discovered 0", and no address is derived.
+BOOST_AUTO_TEST_CASE(wal1_sync_locked_wallet_reports_discovery_skipped) {
+    Wal1Chain c;
+    CWallet wallet;
+    BOOST_REQUIRE(wallet.RestoreHDWallet(kWal1Mnemonic));
+    const std::string passphrase = "MyUniqueKey472!##";
+    BOOST_REQUIRE(wallet.EncryptWallet(passphrase));
+    wallet.Lock();
+    BOOST_REQUIRE(wallet.IsLocked());
+    const size_t before = wallet.GetAddresses().size();
+
+    const WalletRescan::SyncResult r = WalletRescan::SyncWalletAtLoad(
+        wallet, c.f.utxo, g_chainstate, c.db, /*restoredThisBoot=*/false, /*configRescan=*/true,
+        c.ChainHeight(), c.ChainHeight());
+    BOOST_CHECK(r.discoverySkippedLocked);
+    BOOST_CHECK_EQUAL(r.discovered, 0u);
+    BOOST_CHECK_EQUAL(wallet.GetAddresses().size(), before);
+    BOOST_CHECK(!WalletHas(wallet, c.f.recvFar));
+
+    // The stated remedy works: unlock, then the same sync discovers both addresses.
+    BOOST_REQUIRE(wallet.Unlock(passphrase));
+    const WalletRescan::SyncResult again = WalletRescan::SyncWalletAtLoad(
+        wallet, c.f.utxo, g_chainstate, c.db, false, true, c.ChainHeight(), c.ChainHeight());
+    BOOST_CHECK(!again.discoverySkippedLocked);
+    BOOST_CHECK_EQUAL(again.discovered, 2u);
+    BOOST_CHECK(HasEntry(wallet.ListAllOutputs(1000), c.f.recvFar, 7 * COIN));
+}
+
+// AC-19 + mirror: all four load sites (both binaries, full-wallet branch and
+// relay-only branch) go through the ONE shared function, with the full argument list
+// pinned; no site calls the pieces itself.
+BOOST_AUTO_TEST_CASE(wal1_both_binaries_discover_then_rescan_in_order) {
+    for (const char* file : {"dilithion-node.cpp", "dilv-node.cpp"}) {
+        const std::string code = SourceScan::NodeCode(file);
+        BOOST_TEST_MESSAGE("scanning " << file);
+        // Restore sites: command-line phrase and interactive phrase.
+        BOOST_CHECK_EQUAL(SourceScan::CountOf(code, "restored_this_boot = true;"), 2u);
+        BOOST_CHECK_EQUAL(
+            SourceScan::CountOf(code,
+                "WalletRescan::SyncWalletAtLoad(wallet, utxo_set, g_chainstate, blockchain, "
+                "restored_this_boot, config.rescan, wallet_height, chain_height)"),
+            1u);
+        BOOST_CHECK_EQUAL(
+            SourceScan::CountOf(code,
+                "WalletRescan::SyncWalletAtLoad(wallet, utxo_set, g_chainstate, blockchain, "
+                "false, config.rescan, wallet_height, chain_height)"),
+            1u);
+        BOOST_CHECK_EQUAL(SourceScan::CountOf(code, "SyncWalletAtLoad("), 2u);
+        // No site decides, discovers or scans on its own any more. (The rescanwallet
+        // RPC lives in rpc/server.cpp, not here.)
+        BOOST_CHECK_EQUAL(SourceScan::CountOf(code, "ShouldFullRescan("), 0u);
+        BOOST_CHECK_EQUAL(SourceScan::CountOf(code, "DiscoverBeforeScan("), 0u);
+        BOOST_CHECK_EQUAL(SourceScan::CountOf(code, ".RescanFromHeight("), 0u);
+        BOOST_CHECK_EQUAL(SourceScan::CountOf(code, "wallet_height < 0 || wallet_height > chain_height"), 0u);
+        // The `rescan` config-file key still feeds config.rescan.
+        BOOST_CHECK_EQUAL(SourceScan::CountOf(code, "config_parser.GetBool(\"rescan\", false)"), 1u);
+    }
+}
+
+// The shared function itself: discovery strictly precedes either scan (source-position
+// pin on the header, backing the behavioural order test above).
+BOOST_AUTO_TEST_CASE(wal1_sync_function_orders_discovery_before_rescan) {
+    const std::string code = SourceScan::StripComments(
+        SourceScan::ReadFile(SourceScan::FindSrcDir() + "/node/wallet_rescan_policy.h"));
+    const size_t discover = code.find("DiscoverBeforeScan(wallet, utxoSet");
+    const size_t full = code.find("wallet.RescanFromHeight(chainstate, blockchain, 0, chainHeight)");
+    const size_t incr = code.find("wallet.RescanFromHeight(chainstate, blockchain, walletHeight + 1, chainHeight)");
+    BOOST_REQUIRE(discover != std::string::npos);
+    BOOST_REQUIRE(full != std::string::npos);
+    BOOST_REQUIRE(incr != std::string::npos);
+    BOOST_CHECK(discover < full);
+    BOOST_CHECK(discover < incr);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

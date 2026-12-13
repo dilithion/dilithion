@@ -26,12 +26,113 @@
 #include <cstring>
 #include <set>
 #include <stdexcept>
+#include <mutex>
 
 // Deferred reclamation: this thread resolves CBlockIndex* through its injected
 // callbacks, so it checkpoints. g_chainstate is defined in src/core/globals.cpp
 // and declared per-TU (the idiom used by headers_manager.cpp / tx_index.cpp).
 #include <consensus/chain.h>
+#include <consensus/connect_checks.h>  // CheckBlockTemplate (P1 template self-check)
 extern CChainState g_chainstate;
+
+std::optional<CBlockTemplate> BuildSelfCheckedTemplate(const TemplateBuildFn& build,
+                                                       CUTXOSet* utxoSet,
+                                                       std::string* pError)
+{
+    // Bounded: each round evicts one distinct transaction, so a mempool that
+    // keeps producing failures cannot spin the miner. When eviction cannot fix
+    // the template (the failure is not attributable to one transaction, the
+    // UTXO layer could not answer, or the eviction budget is spent), rebuild
+    // ONCE with every mempool transaction left out: a coinbase-only block
+    // reads no UTXO and carries no transaction rule, so mining stays live
+    // through a transient UTXO read error or a policy/consensus drift. Only
+    // if that coinbase-only template also fails is nothing mined (the block
+    // itself is invalid, and mining it would fork this node off).
+    //
+    // Fail closed (fold round 3, P1): with no UTXO set the template cannot be
+    // checked, and an unchecked template is exactly the miner != validator
+    // window this function exists to close (a builder selects from the
+    // mempool, not from the UTXO set, so "nothing can have been selected" is
+    // not a property anything enforces). No template; mining resumes once the
+    // chain state is attached.
+    static constexpr int kMaxEvictions = 32;
+    if (utxoSet == nullptr) {
+        std::cerr << "[Mining] Template self-check unavailable: no UTXO set -- template NOT built" << std::endl;
+        if (pError) {
+            *pError = "template self-check unavailable: no UTXO set";
+        }
+        return std::nullopt;
+    }
+    // Panel LF-6: rebuilds forced by a tip that moved between the (unlocked)
+    // build and the check. Bounded like the evictions; they do not count
+    // against kMaxEvictions.
+    static constexpr int kMaxStaleTipRebuilds = 3;
+    int staleTipRebuilds = 0;
+    TemplateExclusion excluded;
+    for (int attempt = 0;; ++attempt) {
+        std::optional<CBlockTemplate> t = build(excluded);
+        if (!t) {
+            return t;
+        }
+        std::string err;
+        uint256 offending;
+        TemplateCheckResult r;
+        bool staleTip = false;
+        {
+            // The UTXO view must not move under the check (a connect between
+            // two lookups would read a half-applied block).
+            CChainState::MainLockGuard lock(g_chainstate);
+            // Panel LF-6 (2026-10-07): the builder ran WITHOUT cs_main, so the
+            // tip (and the UTXO view the check reads) may have moved since. A
+            // template is checked only against the view it was built on: its
+            // parent must be the tip NOW, under the same hold as the check.
+            // (No tip: nothing to compare. Every production builder refuses a
+            // null tip before building; the self-check arms run without one.)
+            const CBlockIndex* pTip = g_chainstate.GetTip();
+            staleTip = pTip != nullptr && (t->block.hashPrevBlock != pTip->GetBlockHash() ||
+                                           static_cast<int64_t>(t->nHeight) != static_cast<int64_t>(pTip->nHeight) + 1);
+            if (!staleTip) {
+                r = CheckBlockTemplate(t->block, *utxoSet, static_cast<int>(t->nHeight), err, &offending);
+            }
+        }
+        if (staleTip) {
+            if (++staleTipRebuilds <= kMaxStaleTipRebuilds) {
+                std::cerr << "[Mining] Template built at height " << t->nHeight
+                          << " on a tip that has since moved -- rebuilding" << std::endl;
+                --attempt;   // not an eviction round
+                continue;
+            }
+            std::cerr << "[Mining] Template self-check: the tip kept moving under the build -- template NOT mined"
+                      << std::endl;
+            if (pError) {
+                *pError = "template self-check: the tip moved under the build";
+            }
+            return std::nullopt;
+        }
+        if (r == TemplateCheckResult::PASS) {
+            return t;
+        }
+        if (!excluded.all && r == TemplateCheckResult::FAIL_TX && attempt < kMaxEvictions &&
+            excluded.txids.insert(offending).second) {
+            std::cerr << "[Mining] Template self-check failed at height " << t->nHeight
+                      << ": " << err << " -- evicting tx " << offending.GetHex().substr(0, 16)
+                      << "... and rebuilding" << std::endl;
+            continue;
+        }
+        if (!excluded.all) {
+            excluded.all = true;
+            std::cerr << "[Mining] Template self-check failed at height " << t->nHeight
+                      << ": " << err << " -- rebuilding coinbase-only" << std::endl;
+            continue;
+        }
+        std::cerr << "[Mining] Template self-check failed at height " << t->nHeight
+                  << ": " << err << " -- template NOT mined" << std::endl;
+        if (pError) {
+            *pError = "template self-check failed: " + err;
+        }
+        return std::nullopt;
+    }
+}
 
 #ifdef _WIN32
     #include <windows.h>  // For GlobalMemoryStatusEx
@@ -306,7 +407,11 @@ void CMiningController::StopMining() {
     // Worker threads will see this and terminate their loops
 
     // Stop monitoring flag
-    m_monitoring = false;
+    {
+        std::lock_guard<std::mutex> lock(m_monitorMutex);
+        m_monitoring = false;
+    }
+    m_monitorCv.notify_all();
 
     // Wait for worker threads to complete
     for (auto& worker : m_workers) {
@@ -570,6 +675,12 @@ void CMiningController::MiningWorker(uint32_t threadId) {
 
                 // BUG #24 FIX: Set the winning nonce in the block before callback
                 currentBlock.nNonce = nonce32;
+                // CON-19: currentBlock is a COPY of the template (line ~430) and a
+                // copy carries a published hash memo across. If anything ever
+                // hashes the template before it is handed to the miner, the
+                // callback's block.GetHash() would otherwise return the
+                // nonce-0 hash for a block whose nonce we just rewrote.
+                currentBlock.InvalidateCache();
 
                 // MINE-015 FIX: Safely call callback with null check and exception handling
                 // MAINNET: See SetBlockFoundCallback() documentation for safety requirements
@@ -649,8 +760,13 @@ void CMiningController::HashRateMonitor() {
     uint64_t lastTime = GetTimeMillis();
 
     while (m_monitoring) {
-        // Sleep for 1 second
-        std::this_thread::sleep_for(std::chrono::seconds(1));
+        // Wait 1 second, or until StopMining() clears m_monitoring
+        {
+            std::unique_lock<std::mutex> lock(m_monitorMutex);
+            m_monitorCv.wait_for(lock, std::chrono::seconds(1),
+                                 [this] { return !m_monitoring.load(); });
+        }
+        if (!m_monitoring) break;
 
         // Calculate hash rate
         uint64_t currentHashes = m_stats.nHashesComputed;
@@ -882,7 +998,8 @@ std::vector<CTransactionRef> CMiningController::SelectTransactionsForBlock(
     uint32_t nHeight,
     size_t maxBlockSize,
     size_t coinbaseReserve,
-    uint64_t& totalFees
+    uint64_t& totalFees,
+    const TemplateExclusion* excluded
 ) {
     std::vector<CTransactionRef> selectedTxs;
     totalFees = 0;
@@ -934,6 +1051,10 @@ std::vector<CTransactionRef> CMiningController::SelectTransactionsForBlock(
         candidatesProcessed++;
         // Skip coinbase transactions (shouldn't be in mempool, but be safe)
         if (tx->IsCoinBase()) {
+            continue;
+        }
+        // P1: a transaction the template self-check named is left out.
+        if (excluded && excluded->Excludes(tx->GetHash())) {
             continue;
         }
 
@@ -990,7 +1111,7 @@ std::vector<CTransactionRef> CMiningController::SelectTransactionsForBlock(
         // Use CTransactionValidator to perform complete validation:
         // - Basic structural checks
         // - Input validation against UTXO set
-        // - Coinbase maturity check (100 blocks)
+        // - Coinbase maturity check (per coin, CoinbaseMaturityForCoin)
         // - Dilithium signature verification
         // - Script execution
         // - Fee calculation
@@ -1040,6 +1161,27 @@ std::optional<CBlockTemplate> CMiningController::CreateBlockTemplate(
     const CMIKCoinbaseData& mikData,
     std::string& error
 ) {
+    // P1 (v4.6.0 activation discipline): every template passes this node's own
+    // connect checks at its height before it is handed out.
+    return BuildSelfCheckedTemplate(
+        [&](const TemplateExclusion& excluded) {
+            return CreateBlockTemplateUnchecked(mempool, utxoSet, hashPrevBlock, nHeight, nBits,
+                                                minerAddress, mikData, error, excluded);
+        },
+        &utxoSet, &error);
+}
+
+std::optional<CBlockTemplate> CMiningController::CreateBlockTemplateUnchecked(
+    CTxMemPool& mempool,
+    CUTXOSet& utxoSet,
+    const uint256& hashPrevBlock,
+    uint32_t nHeight,
+    uint32_t nBits,
+    const std::vector<uint8_t>& minerAddress,
+    const CMIKCoinbaseData& mikData,
+    std::string& error,
+    const TemplateExclusion& excluded
+) {
     BENCHMARK_START("mining_create_template");
     
     // Validate inputs
@@ -1083,7 +1225,8 @@ std::optional<CBlockTemplate> CMiningController::CreateBlockTemplate(
         nHeight,  // Pass height for coinbase maturity validation
         Consensus::MAX_BLOCK_SIZE,  // BUG-003: single source of truth (4 MB)
         coinbaseReserve,            // BUG-003 Bug B: real coinbase size
-        totalFees
+        totalFees,
+        &excluded                   // P1: evicted by the template self-check
     );
     (void)BENCHMARK_END("mining_select_txs");
 
@@ -1099,6 +1242,14 @@ std::optional<CBlockTemplate> CMiningController::CreateBlockTemplate(
         return std::nullopt;
     }
     (void)BENCHMARK_END("mining_create_coinbase");
+
+    // The coinbase's id must stay out of the reserved range. This builder signs nothing: it
+    // returns no template, and the caller that holds the MIK key signs again (startmining).
+    if (IsUndoRangeTxid(coinbaseTx->ComputeHash())) {
+        error = "coinbase id is in the reserved range";
+        (void)BENCHMARK_END("mining_create_template");
+        return std::nullopt;
+    }
 
     // Step 3: Build complete transaction list (coinbase first)
     std::vector<CTransactionRef> allTxs;

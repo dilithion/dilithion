@@ -3,6 +3,7 @@
 
 #include <consensus/vdf_validation.h>
 #include <consensus/validation.h>
+#include <consensus/connect_checks.h>   // ConnectPathVerifyVDF (assume-valid gate)
 #include <vdf/vdf.h>
 #include <vdf/coinbase_vdf.h>
 #include <vdf/cooldown_tracker.h>
@@ -100,7 +101,13 @@ bool ExtractCoinbaseMIKIdentity(
     if (!validator.DeserializeBlockTransactions(block, txs, err) || txs.empty())
         return false;
 
-    const CTransaction& coinbase = *txs[0];
+    return ExtractMIKIdentityFromCoinbase(*txs[0], mikId);
+}
+
+bool ExtractMIKIdentityFromCoinbase(
+    const CTransaction& coinbase,
+    std::array<uint8_t, 20>& mikId)
+{
     if (!coinbase.IsCoinBase() || coinbase.vin.empty())
         return false;
 
@@ -112,8 +119,16 @@ bool ExtractCoinbaseMIKIdentity(
         return true;
     }
 
-    // Fallback: use payout address for pre-MIK blocks
-    return ExtractCoinbaseAddress(block, mikId);
+    // Fallback: use payout address for pre-MIK blocks. The same bytes
+    // ExtractCoinbaseAddress reads (it re-deserializes the block and takes
+    // txs[0], i.e. this transaction): the first output's P2PKH hash.
+    if (coinbase.vout.empty())
+        return false;
+    const auto& spk = coinbase.vout[0].scriptPubKey;
+    if (spk.size() < 25)
+        return false;
+    std::memcpy(mikId.data(), spk.data() + 3, 20);
+    return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -202,137 +217,169 @@ bool CheckVDFProof(
 }
 
 // ---------------------------------------------------------------------------
-// CheckVDFProofConnect  (LP-10 — activation-gated connect-path wrapper)
+// ConnectPathCheckVDF  (connect-path VDF enforcement seam)
 // ---------------------------------------------------------------------------
 
-bool CheckVDFProofConnect(
+ConnectGateVerdict ConnectPathCheckVDF(
     const CBlock& block,
-    int height,
+    int nHeight,
     const uint256& prevHash,
+    bool fInitialBlockDownload,
     std::string& error)
 {
-    // Activation gate: below the enforcement height, grandfather the block.
-    // The existing chain is NEVER retroactively re-verified.
-    int enforcementHeight = Dilithion::g_chainParams ?
-        Dilithion::g_chainParams->vdfProofEnforcementHeight : 999999999;
-    if (height < enforcementHeight) {
-        return true;
+    // Non-VDF (pre-v4) blocks carry no VDF proof — nothing to verify.
+    if (!block.IsVDFBlock())
+        return ConnectGateVerdict::PASS;
+
+    // Genesis (height 0) is exempt: it is not a mined VDF block.
+    if (nHeight <= 0)
+        return ConnectGateVerdict::PASS;
+
+    // CON-23: chainparams absent => the iteration count is UNKNOWABLE, so this
+    // gate cannot reach a verdict about the block. It must not guess.
+    //
+    // The old code fell through with iters = 0, and because vdfAssumeValidHeight
+    // also defaults to 0 the skip gate does NOT fire — so an HONEST block was
+    // verified against zero iterations, failed, and the call site stamped
+    // BLOCK_FAILED_VALID on it permanently. That is a statement about our node
+    // ("we have no chainparams") written into the block's own record, which is
+    // precisely the CON-11 defect class.
+    //
+    // Mirrors connect_checks.cpp's ConnectPathCheckTimestampGap null-params arm.
+    if (Dilithion::g_chainParams == nullptr) {
+        error = "ConnectPathCheckVDF: chainparams unavailable — VDF iteration "
+                "count unknowable; refusing to judge this block";
+        return ConnectGateVerdict::STATE_UNAVAILABLE;
     }
 
-    // Only VDF blocks carry a Wesolowski proof. RandomX blocks are validated
-    // by CheckProofOfWork / CheckProofOfWorkDFMP and are unaffected here.
-    if (!block.IsVDFBlock()) {
-        return true;
-    }
+    // Assume-valid IBD gate. Default vdfAssumeValidHeight == 0 => this never
+    // skips (verify every block from height 1). It skips ONLY a historical
+    // at/below-boundary block while still in IBD; a tip/reorg block is never
+    // skipped. See ConnectPathVerifyVDF / ConnectPathMaySkipVDFVerify.
+    if (!ConnectPathVerifyVDF(Dilithion::g_chainParams, nHeight, fInitialBlockDownload))
+        return ConnectGateVerdict::PASS;
 
-    uint64_t vdfIterations = Dilithion::g_chainParams ?
-        Dilithion::g_chainParams->vdfIterations : 0;
-
-    return CheckVDFProof(block, height, prevHash, vdfIterations, error);
+    // Authoritative verification: single call covers BOTH the coinbase
+    // commitment (vdfProofHash == SHA3(proof)) and the class-group Wesolowski
+    // proof. Iteration count comes from chainparams (fail-safe: null => 0).
+    // g_chainParams is non-null here — guarded above — so no fail-safe ternary.
+    const uint64_t iters = Dilithion::g_chainParams->vdfIterations;
+    // A failure here IS a verdict about the block: the proof did not verify
+    // against a known iteration count. create_discriminant_wrapper failures stay
+    // REJECT deliberately (design v8 §5.3) — they cannot be split out without a
+    // depends/ change, and that residual is recorded rather than silently
+    // reclassified.
+    return CheckVDFProof(block, nHeight, prevHash, iters, error)
+               ? ConnectGateVerdict::PASS
+               : ConnectGateVerdict::REJECT;
 }
 
 // ---------------------------------------------------------------------------
-// CheckVDFBlockMIKSignature  (LP-10 / subsumes LP-8 — coinbase MIK signature)
+// ConnectPathCheckVDFMIKSig  (VDF coinbase MIK signature, connect-path seam)
 // ---------------------------------------------------------------------------
 //
-// Mirrors the proven MIK-signature path in CheckProofOfWorkDFMP
-// (src/consensus/pow.cpp:245-322), which is SKIPPED for VDF blocks because
-// CheckProofOfWorkDFMP early-returns true for block.IsVDFBlock(). Restores the
-// signature verification for VDF blocks, activation-gated identically to the
-// VDF proof.
-
-bool CheckVDFBlockMIKSignature(
+// PORTED from LP-10's CheckVDFBlockMIKSignature (origin/main) on 2026-09-13,
+// because this CAPABILITY is kept rather than dropped alongside
+// LP-10's proof gate, which ConnectPathCheckVDF supersedes (D-DIL-2026-09-10-1).
+//
+// WHY THE PORT IS NOT A COPY. LP-10's version returned bool and its CALL SITE
+// wrote `pindex->nStatus |= BLOCK_FAILED_VALID` directly. That is the exact
+// pattern four CON-11 review rounds were spent removing: a call site that
+// cannot tell "this block is invalid" from "this node could not answer" stamps
+// a permanent verdict for a local condition. This version returns the tri-state
+// so STATE_UNAVAILABLE can never be recorded as a judgement about the block.
+//
+// WHAT IT VERIFIES: the Dilithium MIK signature over
+// SHA3-256(prevBlockHash || height || timestamp || identity) in the coinbase.
+// CheckProofOfWorkDFMP early-returns for VDF blocks (pow.cpp), so without this
+// nothing on the connect path checks a VDF block's coinbase MIK signature.
+//
+// ⛔ GATED OFF BY DEFAULT (vdfMIKSigEnforcementHeight = 999999999 everywhere).
+// See the chainparams comment: enabling it is a connect-time rule over existing
+// history and needs a full replay of both chains first.
+ConnectGateVerdict ConnectPathCheckVDFMIKSig(
     const CBlock& block,
-    int height,
+    int nHeight,
     std::string& error)
 {
-    // Activation gate: below enforcement height, grandfather.
-    int enforcementHeight = Dilithion::g_chainParams ?
-        Dilithion::g_chainParams->vdfProofEnforcementHeight : 999999999;
-    if (height < enforcementHeight) {
-        return true;
-    }
-
-    // Only applies to VDF blocks. (RandomX blocks have their MIK signature
-    // verified inside CheckProofOfWorkDFMP.)
-    if (!block.IsVDFBlock()) {
-        return true;
-    }
+    // Only VDF blocks carry a coinbase MIK the PoW path does not already check.
+    if (!block.IsVDFBlock())
+        return ConnectGateVerdict::PASS;
 
     // Genesis predates any mining identity.
-    if (height == 0) {
-        return true;
+    if (nHeight <= 0)
+        return ConnectGateVerdict::PASS;
+
+    // CON-23: chainparams absent => the activation height is UNKNOWABLE, so this
+    // gate cannot reach a verdict about the block and must not guess.
+    if (Dilithion::g_chainParams == nullptr) {
+        error = "ConnectPathCheckVDFMIKSig: chainparams unavailable — MIK-signature "
+                "activation height unknowable; refusing to judge this block";
+        return ConnectGateVerdict::STATE_UNAVAILABLE;
     }
 
-    // Deserialize the coinbase.
+    // Activation gate: below the enforcement height the existing chain is
+    // grandfathered and is NEVER retroactively re-verified.
+    if (nHeight < Dilithion::g_chainParams->vdfMIKSigEnforcementHeight)
+        return ConnectGateVerdict::PASS;
+
     CBlockValidator validator;
     std::vector<CTransactionRef> txs;
     std::string deserErr;
     if (!validator.DeserializeBlockTransactions(block, txs, deserErr) || txs.empty()) {
-        error = "CheckVDFBlockMIKSignature: failed to deserialize coinbase: " + deserErr;
-        return false;
+        error = "ConnectPathCheckVDFMIKSig: failed to deserialize coinbase: " + deserErr;
+        return ConnectGateVerdict::REJECT;
     }
 
     const CTransaction& coinbase = *txs[0];
     if (!coinbase.IsCoinBase() || coinbase.vin.empty()) {
-        error = "CheckVDFBlockMIKSignature: first transaction is not a valid coinbase";
-        return false;
+        error = "ConnectPathCheckVDFMIKSig: first transaction is not a valid coinbase";
+        return ConnectGateVerdict::REJECT;
     }
 
-    // Parse MIK from coinbase scriptSig.
     DFMP::CMIKScriptData mikData;
     if (!DFMP::ParseMIKFromScriptSig(coinbase.vin[0].scriptSig, mikData)) {
-        error = "CheckVDFBlockMIKSignature: missing or malformed MIK data in coinbase at height "
-                + std::to_string(height);
-        return false;
+        error = "ConnectPathCheckVDFMIKSig: missing or malformed MIK data in coinbase at height "
+                + std::to_string(nHeight);
+        return ConnectGateVerdict::REJECT;
     }
 
-    // Resolve the pubkey for signature verification.
-    DFMP::Identity identity;
+    DFMP::Identity identity = mikData.identity;
     std::vector<uint8_t> pubkey;
-
-    if (mikData.isRegistration) {
-        // Registration: pubkey embedded in coinbase. Verify identity derivation.
+    if (!mikData.pubkey.empty()) {
         pubkey = mikData.pubkey;
-        DFMP::Identity derived = DFMP::DeriveIdentityFromMIK(pubkey);
-        if (derived != mikData.identity) {
-            error = "CheckVDFBlockMIKSignature: MIK identity mismatch (derived "
-                    + derived.GetHex() + " != claimed " + mikData.identity.GetHex()
-                    + ") at height " + std::to_string(height);
-            return false;
-        }
-        identity = mikData.identity;
     } else {
-        // Reference: look up the stored pubkey from the identity DB.
-        identity = mikData.identity;
-
+        // Reorg-safe, and this arm is a STATEMENT ABOUT OUR NODE, not the block:
+        // during a multi-block reorg undo the identity DB can legitimately be
+        // incomplete. LP-10 returned true here (fail-open). The tri-state lets us
+        // say what is actually true — we could not evaluate — without either
+        // fail-opening or stamping a verdict the evidence does not support.
         if (DFMP::g_identityDb == nullptr ||
             !DFMP::g_identityDb->GetMIKPubKey(identity, pubkey)) {
-            // Reorg-safe: pubkey not resolvable (identity DB missing/incomplete
-            // during multi-block reorg undo). Cannot verify -> do not false-reject.
-            // Same posture as CheckDNAHashEquality and the DFMP assume-valid path.
-            return true;
+            error = "ConnectPathCheckVDFMIKSig: MIK pubkey not resolvable for identity "
+                    + identity.GetHex() + " at height " + std::to_string(nHeight)
+                    + " (identity DB missing or incomplete); refusing to judge this block";
+            return ConnectGateVerdict::STATE_UNAVAILABLE;
         }
     }
 
-    // Verify the Dilithium MIK signature over
-    // SHA3-256(prevBlockHash || height || timestamp || identity).
     if (!DFMP::VerifyMIKSignature(pubkey, mikData.signature,
-                                   block.hashPrevBlock, height, block.nTime,
-                                   identity)) {
-        error = "CheckVDFBlockMIKSignature: invalid MIK signature for identity "
-                + identity.GetHex() + " at height " + std::to_string(height);
-        return false;
+                                  block.hashPrevBlock, nHeight, block.nTime,
+                                  identity)) {
+        error = "ConnectPathCheckVDFMIKSig: invalid MIK signature for identity "
+                + identity.GetHex() + " at height " + std::to_string(nHeight);
+        return ConnectGateVerdict::REJECT;
     }
 
-    return true;
+    return ConnectGateVerdict::PASS;
 }
 
+
 // ---------------------------------------------------------------------------
-// CheckVDFCooldown  (consensus-enforced cooldown — hard fork)
+// LegacyTrackerCheckVDFCooldown  (consensus-enforced cooldown — hard fork)
 // ---------------------------------------------------------------------------
 
-bool CheckVDFCooldown(
+bool LegacyTrackerCheckVDFCooldown(
     const CBlock& block,
     int height,
     CCooldownTracker& tracker,
@@ -356,7 +403,7 @@ bool CheckVDFCooldown(
     // Extract MIK identity from coinbase
     std::array<uint8_t, 20> mikId{};
     if (!ExtractCoinbaseMIKIdentity(block, mikId)) {
-        error = "CheckVDFCooldown: cannot extract MIK identity from coinbase";
+        error = "LegacyTrackerCheckVDFCooldown: cannot extract MIK identity from coinbase";
         return false;
     }
 
@@ -381,7 +428,7 @@ bool CheckVDFCooldown(
         int activeMiners = tracker.GetActiveMiners();
 
         std::ostringstream oss;
-        oss << "CheckVDFCooldown: MIK ";
+        oss << "LegacyTrackerCheckVDFCooldown: MIK ";
         for (int i = 0; i < 4; ++i) {
             char hex[3];
             snprintf(hex, sizeof(hex), "%02x", mikId[i]);
@@ -400,21 +447,35 @@ bool CheckVDFCooldown(
 }
 
 // ---------------------------------------------------------------------------
-// CheckConsecutiveMiner  (consensus-enforced — hard fork)
+// LegacyTrackerCheckConsecutiveMiner  (consensus-enforced — hard fork)
 // ---------------------------------------------------------------------------
 
-bool CheckConsecutiveMiner(
+bool LegacyTrackerCheckConsecutiveMiner(
     const CBlock& block,
     const CBlockIndex* pindex,
     CBlockchainDB* db,
     CCooldownTracker& tracker,
-    std::string& error)
+    std::string& error,
+    bool* pfStateUnavailable)
 {
     static constexpr int MAX_CONSECUTIVE_SAME_MINER = 3;
 
+    // Every `return false` below is a
+    // VERDICT on the block except the arms that set this flag — those mean the
+    // rule could not READ its inputs (no chain params, no block DB, a parent
+    // that cannot be read or parsed). Each of those arms refuses fail-closed
+    // (null params, null db, unreadable parent): no verdict is recorded.
+    if (pfStateUnavailable) {
+        *pfStateUnavailable = false;
+    }
+    if (!Dilithion::g_chainParams) {
+        error = "LegacyTrackerCheckConsecutiveMiner: chain params unavailable (state unavailable, not a verdict)";
+        if (pfStateUnavailable) *pfStateUnavailable = true;
+        return false;
+    }
+
     // Gate: only enforce after activation height
-    int activationHeight = Dilithion::g_chainParams ?
-        Dilithion::g_chainParams->consecutiveMinerCheckHeight : 999999999;
+    int activationHeight = Dilithion::g_chainParams->consecutiveMinerCheckHeight;
     if (pindex->nHeight < activationHeight)
         return true;
 
@@ -425,7 +486,7 @@ bool CheckConsecutiveMiner(
     // Extract this block's miner identity first (needed for solo check below)
     std::array<uint8_t, 20> currentMik{};
     if (!ExtractCoinbaseMIKIdentity(block, currentMik)) {
-        error = "CheckConsecutiveMiner: cannot extract MIK identity";
+        error = "LegacyTrackerCheckConsecutiveMiner: cannot extract MIK identity";
         return false;
     }
 
@@ -466,14 +527,40 @@ bool CheckConsecutiveMiner(
     int consecutiveCount = 0;
     const CBlockIndex* pWalk = pindex->pprev;
 
-    while (pWalk && consecutiveCount < MAX_CONSECUTIVE_SAME_MINER && db) {
+    // DC-U1: the walk needs the block DB the moment there is a parent to read.
+    // A null db used to skip the loop (count 0 -> pass); it is state, not a
+    // verdict.
+    if (pWalk != nullptr && db == nullptr) {
+        error = "LegacyTrackerCheckConsecutiveMiner: block database unavailable (state unavailable, not a verdict)";
+        if (pfStateUnavailable) *pfStateUnavailable = true;
+        return false;
+    }
+
+    while (pWalk && consecutiveCount < MAX_CONSECUTIVE_SAME_MINER) {
         CBlock prevBlock;
-        if (!db->ReadBlock(pWalk->GetBlockHash(), prevBlock))
-            break;
+        if (!db->ReadBlock(pWalk->GetBlockHash(), prevBlock)) {
+            // DC-U1: an ancestor on the chain we are extending cannot be read.
+            // `break` here counted it as "a different miner" — fail-open.
+            error = "LegacyTrackerCheckConsecutiveMiner: cannot read parent block at height "
+                    + std::to_string(pWalk->nHeight) + " (state unavailable, not a verdict)";
+            if (pfStateUnavailable) *pfStateUnavailable = true;
+            return false;
+        }
 
         std::array<uint8_t, 20> prevMik{};
-        if (!ExtractCoinbaseMIKIdentity(prevBlock, prevMik))
-            break;
+        if (!ExtractCoinbaseMIKIdentity(prevBlock, prevMik)) {
+            // Genesis carries no miner identity and is the only canonical block
+            // allowed to yield none; any other stored ancestor that cannot be
+            // parsed is unreadable state, not a different miner.
+            // (check_tsgap_history --full-blocks replays this over every
+            // stored v4 block: expect 0 at height > 0.)
+            if (pWalk->nHeight == 0)
+                break;
+            error = "LegacyTrackerCheckConsecutiveMiner: cannot extract miner identity from parent block at height "
+                    + std::to_string(pWalk->nHeight) + " (state unavailable, not a verdict)";
+            if (pfStateUnavailable) *pfStateUnavailable = true;
+            return false;
+        }
 
         if (prevMik != currentMik)
             break;
@@ -505,7 +592,7 @@ bool CheckConsecutiveMiner(
                 int64_t gap = static_cast<int64_t>(block.nTime) -
                               static_cast<int64_t>(pindex->pprev->nTime);
                 if (gap >= CONSECUTIVE_STALL_THRESHOLD_SECS) {
-                    std::cout << "[Chain] CheckConsecutiveMiner: stall exemption at height "
+                    std::cout << "[Chain] LegacyTrackerCheckConsecutiveMiner: stall exemption at height "
                               << pindex->nHeight << " (gap=" << gap
                               << "s >= " << CONSECUTIVE_STALL_THRESHOLD_SECS << "s, "
                               << (consecutiveCount + 1) << " consecutive)" << std::endl;
@@ -516,7 +603,7 @@ bool CheckConsecutiveMiner(
         // Post-activation OR no stall exemption matched: fall through to error below.
 
         std::ostringstream oss;
-        oss << "CheckConsecutiveMiner: MIK ";
+        oss << "LegacyTrackerCheckConsecutiveMiner: MIK ";
         for (int i = 0; i < 4; ++i) {
             char hex[3];
             snprintf(hex, sizeof(hex), "%02x", currentMik[i]);
@@ -709,10 +796,10 @@ bool CheckDNAHashEquality(
 }
 
 // ---------------------------------------------------------------------------
-// CheckMIKWindowCap — per-MIK block cap in a rolling window
+// LegacyTrackerCheckMIKWindowCap — per-MIK block cap in a rolling window
 // ---------------------------------------------------------------------------
 
-bool CheckMIKWindowCap(
+bool LegacyTrackerCheckMIKWindowCap(
     const CBlock& block,
     int height,
     CCooldownTracker& tracker,
@@ -753,7 +840,7 @@ bool CheckMIKWindowCap(
     // Extract MIK identity
     std::array<uint8_t, 20> mikId{};
     if (!ExtractCoinbaseMIKIdentity(block, mikId)) {
-        error = "CheckMIKWindowCap: cannot extract MIK identity from coinbase";
+        error = "LegacyTrackerCheckMIKWindowCap: cannot extract MIK identity from coinbase";
         return false;
     }
 
@@ -761,7 +848,7 @@ bool CheckMIKWindowCap(
     int count = tracker.GetBlockCountInWindow(mikId, height - 1, window);
     if (count >= cap) {
         std::ostringstream oss;
-        oss << "CheckMIKWindowCap: MIK ";
+        oss << "LegacyTrackerCheckMIKWindowCap: MIK ";
         for (int i = 0; i < 4; ++i) {
             char hex[3];
             snprintf(hex, sizeof(hex), "%02x", mikId[i]);
@@ -897,8 +984,15 @@ bool CheckMIKAttestations(
 bool CheckMIKExpiration(
     const CBlock& block,
     int height,
-    std::string& error)
+    std::string& error,
+    bool* pfStateUnavailable)
 {
+    // Every exit below is a BLOCK-INVALID verdict
+    // except the one identity-DB-unavailable case, which sets this flag.
+    if (pfStateUnavailable) {
+        *pfStateUnavailable = false;
+    }
+
     // Pre-activation: always pass
     int activationHeight = Dilithion::g_chainParams ?
         Dilithion::g_chainParams->mikExpirationActivationHeight : 999999999;
@@ -909,9 +1003,21 @@ bool CheckMIKExpiration(
     int threshold = Dilithion::g_chainParams ?
         Dilithion::g_chainParams->mikExpirationThreshold : 5760;
 
-    // Deserialize coinbase
+    // ------------------------------------------------------------------------
+    // FAIL CLOSED on anything that prevents the rule from being evaluated
+    // Pre-fold every parse failure below
+    // returned true ("let other checks handle") — but this is a post-activation
+    // ACCEPT-SET rule: a block whose coinbase cannot be parsed, has no input, or
+    // carries no MIK data has NOT proven its identity is unexpired, so it must
+    // be REJECTED here, not deferred to a check that may itself be skipped.
+    // Every canonical post-activation VDF block carries a parseable MIK (the
+    // arrival/connect DFMP paths require it), so this rejects nothing valid.
+    // Activation: mikExpirationActivationHeight is 999,999,999 (disabled) on
+    // every network today, so this tightening cannot touch live history.
+    // ------------------------------------------------------------------------
     if (block.vtx.empty()) {
-        return true;  // No coinbase to check
+        error = "CheckMIKExpiration: block has no transactions";
+        return false;
     }
 
     const uint8_t* data = block.vtx.data();
@@ -924,23 +1030,28 @@ bool CheckMIKExpiration(
     } else if (data[0] == 253 && dataSize >= 3) {
         txCountSize = 3;
     } else {
-        return true;  // Can't parse — let other checks handle
+        error = "CheckMIKExpiration: cannot parse tx-count varint";
+        return false;
     }
 
     CTransaction coinbase;
     size_t consumed = 0;
     if (!coinbase.Deserialize(data + txCountSize, dataSize - txCountSize, nullptr, &consumed)) {
-        return true;  // Can't parse — let other checks handle
+        error = "CheckMIKExpiration: cannot deserialize coinbase";
+        return false;
     }
 
-    if (coinbase.vin.empty()) {
-        return true;
+    if (!coinbase.IsCoinBase()) {
+        error = "CheckMIKExpiration: first transaction is not coinbase-form";
+        return false;
     }
 
     // Parse MIK data
     DFMP::CMIKScriptData mikData;
     if (!DFMP::ParseMIKFromScriptSig(coinbase.vin[0].scriptSig, mikData)) {
-        return true;  // No MIK data — let other checks handle
+        error = "CheckMIKExpiration: no parseable MIK data in coinbase at height " +
+                std::to_string(height);
+        return false;
     }
 
     // Registration blocks always pass (re-registering is the cure for expiration)
@@ -950,7 +1061,18 @@ bool CheckMIKExpiration(
 
     // Reference block: check if MIK is expired
     if (!DFMP::g_identityDb) {
-        return true;  // No identity DB — can't check
+        // STATE UNAVAILABLE, not block-invalid. The rule
+        // still fails closed — the block is NOT connected — but the caller is
+        // told this verdict is about the NODE, so it must not be persisted as
+        // BLOCK_FAILED_VALID. Without the distinction a node started with an
+        // unloaded/misconfigured identity DB would permanently brand every
+        // canonical post-activation reference block invalid, and no restart
+        // could recover it.
+        error = "CheckMIKExpiration: identity database unavailable — cannot prove MIK unexpired";
+        if (pfStateUnavailable) {
+            *pfStateUnavailable = true;
+        }
+        return false;
     }
 
     int lastMined = DFMP::g_identityDb->GetLastMined(mikData.identity);
@@ -1051,7 +1173,7 @@ bool CheckRegistrationRateLimit(
     return true;
 }
 
-bool CheckVDFReplacementPreflight(
+bool LegacyTrackerVDFReplacementPreflight(
     const CBlock& block,
     const CBlockIndex* pindexNew,
     const CBlockIndex* pindexTip,
@@ -1061,20 +1183,41 @@ bool CheckVDFReplacementPreflight(
     std::string& error)
 {
     if (!block.IsVDFBlock()) return true;
-    if (!Dilithion::g_chainParams) return true;
+
+    // DC-U1 MIRROR (2026-09-11, D-DIL-2026-09-10-4 fold 1). The four arms below
+    // used to fail OPEN, while the authoritative twin LegacyTrackerCheckConsecutiveMiner was
+    // fixed to refuse under DC-U1. v4.6.0 INTRODUCED that asymmetry -- the twin
+    // was fixed, the mirror was not -- and the lockstep comment further down
+    // asserted a parity that had stopped being true.
+    //
+    // WHY THIS NEEDS NO pfStateUnavailable OUT-PARAM, unlike the twin. In
+    // LegacyTrackerCheckConsecutiveMiner a bare `false` IS a verdict: it rejects the block on
+    // the connect path, so DC-U1 needed a flag to separate "this block is bad"
+    // from "I could not read my own inputs". Here `false` is never a verdict on
+    // a block -- its one caller, CChainState::VDFReplacementPreflight (reached
+    // only where VDFWindowRulesEnabled() is false, i.e. never on DilV), feeds
+    // both replacement sites (Case 2.5 and Case 3b), which consume it as "do NOT
+    // perform this optional same-height tip replacement" and leave the existing
+    // tip alone. Refusing on unavailable state is therefore unambiguously the
+    // conservative direction and needs no new signal.
+    if (!Dilithion::g_chainParams) {
+        error = "LegacyTrackerVDFReplacementPreflight: chain params unavailable "
+                "(state unavailable, not a verdict) -- declining the replacement";
+        return false;
+    }
 
     const int excludeHeight = pindexTip ? pindexTip->nHeight : -1;
 
     std::array<uint8_t, 20> mikId{};
     if (!ExtractCoinbaseMIKIdentity(block, mikId)) {
-        error = "CheckVDFReplacementPreflight: cannot extract MIK identity";
+        error = "LegacyTrackerVDFReplacementPreflight: cannot extract MIK identity";
         return false;
     }
 
     if (height >= Dilithion::g_chainParams->dfmpCooldownConsensusHeight) {
         int64_t ts = static_cast<int64_t>(block.nTime);
         if (tracker.IsInCooldownExcludingHeight(mikId, height, ts, excludeHeight)) {
-            error = "CheckVDFReplacementPreflight: cooldown preflight failed";
+            error = "LegacyTrackerVDFReplacementPreflight: cooldown preflight failed";
             return false;
         }
     }
@@ -1085,21 +1228,60 @@ bool CheckVDFReplacementPreflight(
         if (activeMiners > 1) {
             int consecutiveCount = 0;
             const CBlockIndex* pWalk = pindexNew ? pindexNew->pprev : nullptr;
-            while (pWalk && consecutiveCount < MAX_CONSECUTIVE_SAME_MINER && db) {
+
+            // DC-U1 mirror, arm 2: the walk needs the block DB the moment there
+            // is a parent to read. `&& db` in the loop condition used to skip
+            // the walk entirely on a null db, yielding count 0 -- a pass.
+            if (pWalk != nullptr && db == nullptr) {
+                error = "LegacyTrackerVDFReplacementPreflight: block database unavailable "
+                        "(state unavailable, not a verdict) -- declining the replacement";
+                return false;
+            }
+
+            while (pWalk && consecutiveCount < MAX_CONSECUTIVE_SAME_MINER) {
                 CBlock prevBlock;
-                if (!db->ReadBlock(pWalk->GetBlockHash(), prevBlock)) break;
+                if (!db->ReadBlock(pWalk->GetBlockHash(), prevBlock)) {
+                    // DC-U1 mirror, arm 3: an ancestor of the chain being
+                    // extended cannot be read. `break` counted it as "a
+                    // different miner" and ended the walk short -- fail-open.
+                    error = "LegacyTrackerVDFReplacementPreflight: cannot read parent block at height "
+                            + std::to_string(pWalk->nHeight)
+                            + " (state unavailable, not a verdict) -- declining the replacement";
+                    return false;
+                }
                 std::array<uint8_t, 20> prevMik{};
-                if (!ExtractCoinbaseMIKIdentity(prevBlock, prevMik)) break;
-                if (prevMik != mikId) break;
+                if (!ExtractCoinbaseMIKIdentity(prevBlock, prevMik)) {
+                    // DC-U1 mirror, arm 4: genesis carries no miner identity and
+                    // is the only canonical block allowed to yield none. Any
+                    // other stored ancestor that will not parse is unreadable
+                    // state, not evidence of a different miner.
+                    if (pWalk->nHeight == 0) break;
+                    error = "LegacyTrackerVDFReplacementPreflight: cannot extract miner identity from parent "
+                            "block at height " + std::to_string(pWalk->nHeight)
+                            + " (state unavailable, not a verdict) -- declining the replacement";
+                    return false;
+                }
+                if (prevMik != mikId) break;   // a genuine different miner: ends the run
                 consecutiveCount++;
                 pWalk = pWalk->pprev;
             }
 
             if (consecutiveCount >= MAX_CONSECUTIVE_SAME_MINER) {
                 // v4.0.21 — Patch A: retire stall exemption above activation height.
-                // Mirror of the change in CheckConsecutiveMiner (line ~326).
-                // Both call sites updated in lockstep so a block rejected by the
-                // authoritative connect path is also rejected by preflight.
+                // Mirror of the change in LegacyTrackerCheckConsecutiveMiner.
+                //
+                // ** This lockstep claim was FALSE between DC-U1 (2026-09-03) and
+                // this fold. ** DC-U1 converted the twin's four state arms from
+                // fail-open to refusal and did not touch this mirror, so a block
+                // the authoritative connect path refused for unreadable state was
+                // still waved through here. The claim is true again as of
+                // D-DIL-2026-09-10-4 fold 1: the four arms above now refuse, with
+                // the same genesis exception the twin has.
+                //
+                // The parity is asserted by KATs, not by this comment -- see
+                // cgw_g_preflight_* in connect_gate_wiring_tests.cpp, which mirror
+                // the twin's cgw_f_consec_* arms one for one. A comment has no
+                // decay function; those tests do.
                 int stallRetiredHeight = Dilithion::g_chainParams ?
                     Dilithion::g_chainParams->consecutiveMinerStallExemptionRetiredHeight : 999999999;
                 bool stallExempt = false;
@@ -1112,7 +1294,7 @@ bool CheckVDFReplacementPreflight(
                     }
                 }
                 if (!stallExempt) {
-                    error = "CheckVDFReplacementPreflight: consecutive-miner preflight failed";
+                    error = "LegacyTrackerVDFReplacementPreflight: consecutive-miner preflight failed";
                     return false;
                 }
             }
@@ -1131,7 +1313,7 @@ bool CheckVDFReplacementPreflight(
             if (!(livenessTimeout > 0 && prevBlockTime > 0 && (blockTime - prevBlockTime) >= livenessTimeout)) {
                 int count = tracker.GetBlockCountInWindow(mikId, height - 1, window);
                 if (count >= cap) {
-                    error = "CheckVDFReplacementPreflight: window-cap preflight failed";
+                    error = "LegacyTrackerVDFReplacementPreflight: window-cap preflight failed";
                     return false;
                 }
             }

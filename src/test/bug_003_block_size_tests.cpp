@@ -32,6 +32,8 @@
 #include <amount.h>
 #include <core/chainparams.h>
 #include <crypto/randomx_hash.h>
+#include <crypto/sha3.h>
+#include <leveldb/db.h>
 
 #include <chrono>
 #include <cstdlib>
@@ -142,6 +144,143 @@ TEST(storage_writeblock_size_boundary) {
 
     db.Close();
     std::filesystem::remove_all(dbPath, ec);
+}
+
+// =======================================================================
+// BLOCK-STORAGE-READ-CAP — every block WriteBlock accepts must read back.
+//
+// WriteBlock caps vtx at MAX_BLOCK_SIZE. The stored data section is the
+// header (80 bytes legacy, 144 with the VDF extension) + a 4-byte vtx length
+// + vtx. A reader that caps the whole data section at MAX_BLOCK_SIZE refuses
+// vtx in (MAX-84, MAX] for a legacy header and (MAX-148, MAX] for a VDF
+// header: the block is stored and can never be read back (no getdata serve,
+// no reorg read, no heat replay).
+//
+// Cells, per header shape: the last vtx size the data-section cap admitted
+// (MAX-84 / MAX-148), one byte past it (MAX-83 / MAX-147), and the consensus
+// maximum (MAX). Every cell must round-trip byte-exact, header included.
+//
+// Negative cell: the reader's cap must mirror the writer's, not disappear.
+// A stored value whose vtx is MAX+1 under a LEGACY header has a data section
+// of MAX+85 bytes, inside any header-overhead allowance, so only a vtx cap
+// can refuse it. WriteBlock refuses to produce it, so it is planted directly
+// in LevelDB with a valid checksum.
+// =======================================================================
+namespace {
+CBlock ReadCapBlock(bool vdf, size_t vtxSize, uint8_t fill) {
+    CBlock b;
+    b.nVersion = vdf ? CBlockHeader::VDF_VERSION : 1;
+    b.hashPrevBlock.SetHex("00000000000000000000000000000000000000000000000000000000000000c1");
+    b.hashMerkleRoot.SetHex("00000000000000000000000000000000000000000000000000000000000000c2");
+    b.nTime = 1700000000;
+    b.nBits = 0x1f00ffff;
+    b.nNonce = 7;
+    if (vdf) {
+        b.vdfOutput.SetHex("00000000000000000000000000000000000000000000000000000000000000c3");
+        b.vdfProofHash.SetHex("00000000000000000000000000000000000000000000000000000000000000c4");
+    }
+    b.vtx.assign(vtxSize, fill);
+    // Make the body non-uniform so a truncated or shifted read cannot
+    // compare equal by accident.
+    for (size_t i = 0; i < b.vtx.size(); i += 4093) b.vtx[i] = static_cast<uint8_t>(i >> 12);
+    if (!b.vtx.empty()) b.vtx.back() = static_cast<uint8_t>(fill ^ 0x5A);
+    return b;
+}
+}  // namespace
+
+TEST(storage_readblock_roundtrip_size_boundary) {
+    const size_t kMax = Consensus::MAX_BLOCK_SIZE;
+    const std::string dbPath = ".test-bug003-readcap";
+    std::error_code ec;
+    std::filesystem::remove_all(dbPath, ec);
+
+    struct Cell { const char* name; bool vdf; size_t vtx; };
+    const Cell cells[] = {
+        {"legacy vtx=MAX-84 (last size the data-section cap admitted)", false, kMax - 84},
+        {"legacy vtx=MAX-83 (one byte past it)",                         false, kMax - 83},
+        {"legacy vtx=MAX",                                               false, kMax},
+        {"VDF vtx=MAX-148 (last size the data-section cap admitted)",    true,  kMax - 148},
+        {"VDF vtx=MAX-147 (one byte past it)",                           true,  kMax - 147},
+        {"VDF vtx=MAX",                                                  true,  kMax},
+    };
+
+    int failures = 0;
+    {
+        CBlockchainDB db;
+        ASSERT(db.Open(dbPath, true), "Failed to open blockchain DB");
+        uint8_t n = 0;
+        for (const Cell& c : cells) {
+            ++n;
+            CBlock in = ReadCapBlock(c.vdf, c.vtx, static_cast<uint8_t>(0x30 + n));
+            ASSERT_EQ(in.GetHeaderSize(), static_cast<size_t>(c.vdf ? 144 : 80), "header shape setup wrong");
+            uint256 h;
+            h.SetHex(std::string("00000000000000000000000000000000000000000000000000000000000000d") +
+                     static_cast<char>('0' + n));
+            const bool wrote = db.WriteBlock(h, in);
+            CBlock out;
+            const bool read = wrote && db.ReadBlock(h, out);
+            const bool exact = read && out.nVersion == in.nVersion &&
+                               out.hashPrevBlock == in.hashPrevBlock &&
+                               out.hashMerkleRoot == in.hashMerkleRoot && out.nTime == in.nTime &&
+                               out.nBits == in.nBits && out.nNonce == in.nNonce &&
+                               out.vdfOutput == in.vdfOutput && out.vdfProofHash == in.vdfProofHash &&
+                               out.vtx == in.vtx;
+            std::cout << "    [" << c.name << "] data section=" << (in.GetHeaderSize() + 4 + c.vtx)
+                      << " wrote=" << wrote << " read=" << read << " exact=" << exact << std::endl;
+            if (!(wrote && read && exact)) ++failures;
+        }
+        db.Close();
+    }
+
+    // Negative cell: plant a legacy value with vtx = MAX+1 and a valid checksum.
+    uint256 hOver;
+    hOver.SetHex("00000000000000000000000000000000000000000000000000000000000000e1");
+    {
+        CBlock over = ReadCapBlock(false, kMax + 1, 0x77);
+        std::string data;
+        auto put = [&data](const void* p, size_t len) { data.append(static_cast<const char*>(p), len); };
+        put(&over.nVersion, 4);
+        put(over.hashPrevBlock.begin(), 32);
+        put(over.hashMerkleRoot.begin(), 32);
+        put(&over.nTime, 4);
+        put(&over.nBits, 4);
+        put(&over.nNonce, 4);
+        const uint32_t vtxLen = static_cast<uint32_t>(over.vtx.size());
+        put(&vtxLen, 4);
+        put(over.vtx.data(), over.vtx.size());
+        ASSERT_EQ(data.size(), static_cast<size_t>(80 + 4 + kMax + 1), "planted data section size wrong");
+        std::string value;
+        const uint32_t version = 1;
+        const uint32_t dataLen = static_cast<uint32_t>(data.size());
+        value.append(reinterpret_cast<const char*>(&version), 4);
+        value.append(reinterpret_cast<const char*>(&dataLen), 4);
+        value.append(data);
+        uint256 sum;
+        SHA3_256(reinterpret_cast<const uint8_t*>(data.data()), data.size(), sum.begin());
+        value.append(reinterpret_cast<const char*>(sum.begin()), 32);
+
+        leveldb::DB* raw = nullptr;
+        leveldb::Options opts;
+        leveldb::Status st = leveldb::DB::Open(opts, dbPath, &raw);
+        ASSERT(st.ok() && raw != nullptr, "could not open the test DB directly to plant the over-cap value");
+        st = raw->Put(leveldb::WriteOptions(), "b" + hOver.GetHex(), value);
+        delete raw;
+        ASSERT(st.ok(), "could not plant the over-cap value");
+    }
+    {
+        CBlockchainDB db;
+        ASSERT(db.Open(dbPath, true), "Failed to reopen blockchain DB");
+        ASSERT(db.BlockExists(hOver), "planted over-cap value is not visible to the DB (plant failed)");
+        CBlock out;
+        const bool read = db.ReadBlock(hOver, out);
+        std::cout << "    [legacy vtx=MAX+1 planted with a valid checksum] read=" << read
+                  << " (must be 0: the reader caps vtx as the writer does)" << std::endl;
+        if (read) ++failures;
+        db.Close();
+    }
+    std::filesystem::remove_all(dbPath, ec);
+
+    ASSERT_EQ(failures, 0, "BLOCK-STORAGE-READ-CAP: cells that did not behave (see the lines above)");
 }
 
 // =======================================================================
@@ -622,7 +761,16 @@ TEST(worst_case_4mb_block_verify_time) {
 }
 
 // =======================================================================
-int main() {
+int main(int argc, char** argv) {
+    // Optional: run only the tests named on the command line (default: all).
+    // A filter that matches no test is a failure, never a vacuous pass.
+    int selected = 0;
+    auto want = [&](const char* name) {
+        if (argc <= 1) { ++selected; return true; }
+        for (int i = 1; i < argc; ++i)
+            if (std::strcmp(argv[i], name) == 0) { ++selected; return true; }
+        return false;
+    };
     std::cout << YELLOW << "========================================" << RESET << std::endl;
     std::cout << YELLOW << "BUG-003 Block-Size Limit Tests (F-06)"   << RESET << std::endl;
     std::cout << YELLOW << "========================================" << RESET << std::endl;
@@ -635,10 +783,11 @@ int main() {
     const char* rxKey = "Dilithion-RandomX-v1";
     randomx_init_for_hashing(rxKey, strlen(rxKey), 1);  // light mode for tests
 
-    test_storage_writeblock_size_boundary_wrapper();
-    test_checkblock_size_constant_is_4mb_wrapper();
-    test_template_overshoot_regression_bug_b_wrapper();
-    test_worst_case_4mb_block_verify_time_wrapper();
+    if (want("storage_writeblock_size_boundary")) test_storage_writeblock_size_boundary_wrapper();
+    if (want("storage_readblock_roundtrip_size_boundary")) test_storage_readblock_roundtrip_size_boundary_wrapper();
+    if (want("checkblock_size_constant_is_4mb")) test_checkblock_size_constant_is_4mb_wrapper();
+    if (want("template_overshoot_regression_bug_b")) test_template_overshoot_regression_bug_b_wrapper();
+    if (want("worst_case_4mb_block_verify_time")) test_worst_case_4mb_block_verify_time_wrapper();
 
     std::cout << std::endl;
     std::cout << YELLOW << "========================================" << RESET << std::endl;
@@ -647,6 +796,10 @@ int main() {
     std::cout << YELLOW << "Total:  " << (g_tests_passed + g_tests_failed) << RESET << std::endl;
     std::cout << std::endl;
 
+    if (selected == 0) {
+        std::cout << RED << "NO TEST MATCHED THE FILTER" << RESET << std::endl;
+        return 2;
+    }
     if (g_tests_failed == 0) {
         std::cout << GREEN << "ALL TESTS PASSED" << RESET << std::endl;
         return 0;

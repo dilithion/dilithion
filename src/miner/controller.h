@@ -14,8 +14,11 @@
 #include <vector>
 #include <memory>
 #include <mutex>
+#include <condition_variable>
 #include <functional>
 #include <optional>
+#include <set>
+#include <string>
 
 /**
  * MIK Data for Coinbase - DFMP v2.0
@@ -118,6 +121,35 @@ struct CBlockTemplate {
         : block(blk), hashTarget(target), nHeight(height), nVersion(version) {}
 };
 
+class CUTXOSet;
+
+/**
+ * P1 template self-check loop (v4.6.0 activation discipline, INV-5 "miner =
+ * validator"; Bitcoin Core's TestBlockValidity). Builds a template through
+ * `build`, checks it with CheckBlockTemplate (consensus/connect_checks.h) at
+ * the template's own height under cs_main, and on a failure that names a
+ * transaction adds it to the exclusion set and rebuilds. When eviction cannot
+ * fix it (no single transaction to blame, the UTXO layer could not answer, or
+ * the eviction budget is spent) it rebuilds ONCE with every mempool
+ * transaction excluded (TemplateExclusion::all): a coinbase-only template
+ * reads no UTXO. Only a template that fails as a block even then is never
+ * returned. A null utxoSet FAILS CLOSED: no template is built or returned
+ * (an unchecked template is never handed out; fold round 3, P1).
+ *
+ * Used by all three template builders: the DIL and DilV node builders
+ * (BuildMiningTemplate) and CMiningController::CreateBlockTemplate. Each
+ * builder skips every mempool transaction for which Excludes() is true.
+ */
+struct TemplateExclusion {
+    std::set<uint256> txids;   // named by the self-check: evict and rebuild
+    bool all{false};           // coinbase-only rebuild: exclude every mempool tx
+    bool Excludes(const uint256& txid) const { return all || txids.count(txid) > 0; }
+};
+using TemplateBuildFn = std::function<std::optional<CBlockTemplate>(const TemplateExclusion& excluded)>;
+std::optional<CBlockTemplate> BuildSelfCheckedTemplate(const TemplateBuildFn& build,
+                                                       CUTXOSet* utxoSet,
+                                                       std::string* pError = nullptr);
+
 /**
  * Mining controller - manages CPU mining threads and hash rate monitoring
  *
@@ -159,6 +191,11 @@ private:
     // Hash rate monitoring thread
     std::thread m_monitorThread;
     std::atomic<bool> m_monitoring{false};
+    // Interruptible sleep for HashRateMonitor: StopMining() clears m_monitoring
+    // under m_monitorMutex and notifies, so the join does not wait out the 1 s tick.
+    // INVARIANT: every writer that clears m_monitoring holds m_monitorMutex and notifies m_monitorCv.
+    std::mutex m_monitorMutex;
+    std::condition_variable m_monitorCv;
 
     // MINE-005 FIX: RandomX initialization synchronization
     // Protects randomx_init_for_hashing() and randomx_cleanup() calls
@@ -298,6 +335,19 @@ public:
     );
 
 private:
+    // The template as built, before the P1 self-check (BuildSelfCheckedTemplate).
+    std::optional<CBlockTemplate> CreateBlockTemplateUnchecked(
+        class CTxMemPool& mempool,
+        class CUTXOSet& utxoSet,
+        const uint256& hashPrevBlock,
+        uint32_t nHeight,
+        uint32_t nBits,
+        const std::vector<uint8_t>& minerAddress,
+        const CMIKCoinbaseData& mikData,
+        std::string& error,
+        const TemplateExclusion& excluded
+    );
+
     // Friend declarations for unit tests
     friend void test_block_subsidy_calculation();
     friend void test_coinbase_transaction_creation();
@@ -332,7 +382,8 @@ private:
         uint32_t nHeight,
         size_t maxBlockSize,
         size_t coinbaseReserve,
-        uint64_t& totalFees
+        uint64_t& totalFees,
+        const TemplateExclusion* excluded = nullptr
     );
 
     /**

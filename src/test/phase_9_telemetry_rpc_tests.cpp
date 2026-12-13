@@ -3,14 +3,14 @@
 //
 // Phase 10 PR10.1 — Per-RPC unit tests for Phase 9 telemetry surface.
 //
-// Goal (per port_phase_10_implementation_plan.md v0.1.4 §PR10.1):
+// Goal (per the port's Phase 10 implementation plan v0.1.4, §PR10.1):
 //   Lock the v0.1.2 schemas of the three Phase 9 PR9.3 telemetry RPCs
 //   (getsyncstatus, getblockdownloadstats, getpeerinfo extended with
 //   manager_class) as a checkable contract — any future schema deviation
 //   breaks tests, surfacing the change at PR review time.
 //
 // Closes Cursor Phase 9 S4 + Layer-2 PR9.6-RT-MEDIUM-2 enhancement filings
-// from `phase_9_deferred_findings.md`.
+// from the Phase 9 deferred findings.
 //
 // Race windows NOT covered by these tests (operationally negligible per
 // Phase 9 close brief; eliminated structurally in PR10.2 atomic-snapshot
@@ -123,7 +123,7 @@ void test_getsyncstatus_happy_path()
     CRPCServer server(0);
     std::string result = server.InvokeRPCForTest("getsyncstatus", "[]");
 
-    // Schema fields per port_phase_9_implementation_plan.md v0.1.2 §PR9.3:
+    // Schema fields per the port's Phase 9 implementation plan v0.1.2, §PR9.3:
     AssertContains(result, "\"headers_progress\":", "case 2");
     AssertContains(result, "\"best_header_height\":", "case 2");
     AssertContains(result, "\"best_header_hash\":\"", "case 2");

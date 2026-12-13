@@ -1,6 +1,6 @@
 # P2P-14/15 final-head upstream-equivalence review (seat 2)
 
-- Worktree: `C:/tmp/a8-p2p15`, head `48d25748`
+- Worktree: `<worktree>`, head `48d25748`
 - Modality: audit modality 2 — upstream equivalence (Bitcoin Core reference)
 - Predecessor ledger (earlier head): `docs/p2p14-lock-inversion/review_port.md` — FOLDED, extended not re-derived
 - Status: IN PROGRESS (rows appended as settled)

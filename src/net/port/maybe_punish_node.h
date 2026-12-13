@@ -84,7 +84,7 @@ namespace dilithion::net::port {
 // sites — NOT as a live-defect fix. Nothing in this file changes any peer's
 // score today, and nothing below should be read as claiming it does.
 //
-// THE STANDARD every non-zero weight must meet (Will, 2026-07-05): score only on
+// THE STANDARD every non-zero weight must meet: score only on
 // a signal an HONEST peer CANNOT emit; throttle or stop-serving otherwise. Each
 // reason below carries the argument that it meets that standard, or carries 0.
 enum class HeaderRejectReason {
@@ -229,7 +229,7 @@ MapHeaderRejectToMisbehaviorType(HeaderRejectReason reason)
 // while quoting a line count, which is the precise error it claimed to avoid.
 // The conclusion is unaffected: all 18 real call sites were read.
 //
-// WHY, under Will's standing rule (2026-07-05): ban only on a signal an HONEST
+// WHY, under the standing rule: ban only on a signal an HONEST
 // peer CANNOT emit; throttle or stop-serving otherwise.
 //
 //   InsufficientChainWork — a chain below the threshold is indistinguishable

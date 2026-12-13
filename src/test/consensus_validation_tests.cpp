@@ -27,6 +27,7 @@
 #include <amount.h>
 #include <uint256.h>
 #include <crypto/sha3.h>
+#include <test/scoped_chain_params.h>
 
 #include <vector>
 #include <cstring>
@@ -486,20 +487,37 @@ BOOST_AUTO_TEST_CASE(build_merkle_root_determinism) {
 // POW TESTS - GetNextWorkRequired Edge Cases (consensus/pow.cpp)
 // ============================================================================
 
+// Every POW case below installs its OWN params for its own scope and gets the
+// previous pointer back on exit (dilithion_test::ScopedChainParams). They used to
+// `new ChainParams()` into Dilithion::g_chainParams "if not already set" and
+// never restore it: the first case to run leaked a value-initialised
+// ChainParams (halvingInterval == 0) to every later case AND every later suite in
+// the process, the cases that did not initialise at all only passed because an
+// earlier case had leaked, and a case run by name read whatever a previous suite
+// had left behind. Register row
+// FULL-BOOST-SUITE-CRASHES-ON-WINDOWS-DANGLING-G-CHAINPARAMS.
+//
+// The field values are exactly what those inits wrote onto a value-initialised
+// ChainParams (every other field zero), so each case sees the params it saw in a
+// clean whole-suite run.
+
+// Pre-fork (2016-block) retarget params.
+static Dilithion::ChainParams PreForkPowTestParams() {
+    Dilithion::ChainParams p = Dilithion::ChainParams();   // value-initialised: every scalar 0
+    p.genesisNBits = 0x1d00ffff;
+    p.difficultyAdjustment = 2016;
+    p.difficultyAdjustmentV2 = 360;
+    p.difficultyForkHeight = 999999;  // Pre-fork for these tests
+    p.difficultyMaxChange = 2;
+    p.blockTime = 240;  // 4 minutes
+    return p;
+}
+
 /**
  * Test GetNextWorkRequired with nullptr (genesis case)
  */
 BOOST_AUTO_TEST_CASE(get_next_work_required_nullptr) {
-    // Initialize chain params if needed
-    if (!Dilithion::g_chainParams) {
-        Dilithion::g_chainParams = new Dilithion::ChainParams();
-        Dilithion::g_chainParams->genesisNBits = 0x1d00ffff;
-        Dilithion::g_chainParams->difficultyAdjustment = 2016;
-        Dilithion::g_chainParams->difficultyAdjustmentV2 = 360;
-        Dilithion::g_chainParams->difficultyForkHeight = 999999;  // Pre-fork for this test
-        Dilithion::g_chainParams->difficultyMaxChange = 2;
-        Dilithion::g_chainParams->blockTime = 240;
-    }
+    dilithion_test::ScopedChainParams params(PreForkPowTestParams());
 
     // No previous block should return genesis difficulty
     uint32_t nBits = GetNextWorkRequired(nullptr);
@@ -510,16 +528,7 @@ BOOST_AUTO_TEST_CASE(get_next_work_required_nullptr) {
  * Test GetNextWorkRequired between adjustment periods
  */
 BOOST_AUTO_TEST_CASE(get_next_work_required_between_adjustments) {
-    // Initialize chain params
-    if (!Dilithion::g_chainParams) {
-        Dilithion::g_chainParams = new Dilithion::ChainParams();
-        Dilithion::g_chainParams->genesisNBits = 0x1d00ffff;
-        Dilithion::g_chainParams->difficultyAdjustment = 2016;
-        Dilithion::g_chainParams->difficultyAdjustmentV2 = 360;
-        Dilithion::g_chainParams->difficultyForkHeight = 999999;  // Pre-fork for this test
-        Dilithion::g_chainParams->difficultyMaxChange = 2;
-        Dilithion::g_chainParams->blockTime = 240;
-    }
+    dilithion_test::ScopedChainParams params(PreForkPowTestParams());
 
     // Create a block index at height 100 (not at adjustment point)
     CBlockIndex index;
@@ -595,16 +604,7 @@ BOOST_AUTO_TEST_CASE(calculate_fee_rate_edge_cases) {
  * EXPECTED IMPACT: +48 lines coverage → 65.2% to ~73%
  */
 BOOST_AUTO_TEST_CASE(get_next_work_required_full_2016_block_adjustment) {
-    // Ensure chain params initialized
-    if (!Dilithion::g_chainParams) {
-        Dilithion::g_chainParams = new Dilithion::ChainParams();
-        Dilithion::g_chainParams->genesisNBits = 0x1d00ffff;
-        Dilithion::g_chainParams->difficultyAdjustment = 2016;
-        Dilithion::g_chainParams->difficultyAdjustmentV2 = 360;
-        Dilithion::g_chainParams->difficultyForkHeight = 999999;  // Pre-fork for this test
-        Dilithion::g_chainParams->difficultyMaxChange = 2;
-        Dilithion::g_chainParams->blockTime = 240;  // 4 minutes
-    }
+    dilithion_test::ScopedChainParams params(PreForkPowTestParams());
 
     // Create a chain of exactly 2016 blocks
     // This tests the full difficulty adjustment algorithm
@@ -658,6 +658,9 @@ BOOST_AUTO_TEST_CASE(get_next_work_required_full_2016_block_adjustment) {
  * which should increase difficulty (decrease target).
  */
 BOOST_AUTO_TEST_CASE(get_next_work_required_fast_blocks_increase_difficulty) {
+    // Installed here: this case used to read params leaked by an earlier case.
+    dilithion_test::ScopedChainParams params(PreForkPowTestParams());
+
     // Create 2016-block chain with faster block times (120 seconds instead of 240)
     std::vector<CBlockIndex> chain(2016);
 
@@ -700,6 +703,9 @@ BOOST_AUTO_TEST_CASE(get_next_work_required_fast_blocks_increase_difficulty) {
  * which should decrease difficulty (increase target).
  */
 BOOST_AUTO_TEST_CASE(get_next_work_required_slow_blocks_decrease_difficulty) {
+    // Installed here: this case used to read params leaked by an earlier case.
+    dilithion_test::ScopedChainParams params(PreForkPowTestParams());
+
     // Create 2016-block chain with slower block times (480 seconds instead of 240)
     std::vector<CBlockIndex> chain(2016);
 
@@ -740,6 +746,9 @@ BOOST_AUTO_TEST_CASE(get_next_work_required_slow_blocks_decrease_difficulty) {
  * extremely fast (>4x faster than expected).
  */
 BOOST_AUTO_TEST_CASE(get_next_work_required_extreme_fast_clamp) {
+    // Installed here: this case used to read params leaked by an earlier case.
+    dilithion_test::ScopedChainParams params(PreForkPowTestParams());
+
     // Create 2016-block chain with extremely fast blocks (10x faster)
     std::vector<CBlockIndex> chain(2016);
 
@@ -778,6 +787,9 @@ BOOST_AUTO_TEST_CASE(get_next_work_required_extreme_fast_clamp) {
  * extremely slow (>4x slower than expected).
  */
 BOOST_AUTO_TEST_CASE(get_next_work_required_extreme_slow_clamp) {
+    // Installed here: this case used to read params leaked by an earlier case.
+    dilithion_test::ScopedChainParams params(PreForkPowTestParams());
+
     // Create 2016-block chain with extremely slow blocks (10x slower)
     std::vector<CBlockIndex> chain(2016);
 
@@ -814,19 +826,18 @@ BOOST_AUTO_TEST_CASE(get_next_work_required_extreme_slow_clamp) {
 // ============================================================================
 
 /**
- * Helper: Initialize chain params for post-fork testing
+ * Helper: chain params for post-fork testing (each case installs them scoped)
  */
-static void InitPostForkTestParams() {
-    if (!Dilithion::g_chainParams) {
-        Dilithion::g_chainParams = new Dilithion::ChainParams();
-    }
-    Dilithion::g_chainParams->genesisNBits = 0x1d00ffff;
-    Dilithion::g_chainParams->difficultyAdjustment = 2016;
-    Dilithion::g_chainParams->difficultyAdjustmentV2 = 360;
-    Dilithion::g_chainParams->difficultyForkHeight = 20160;
-    Dilithion::g_chainParams->difficultyMaxChange = 2;
-    Dilithion::g_chainParams->blockTime = 240;  // 4 minutes
-    Dilithion::g_chainParams->edaActivationHeight = 0;
+static Dilithion::ChainParams PostForkTestParams() {
+    Dilithion::ChainParams p = Dilithion::ChainParams();   // value-initialised: every scalar 0
+    p.genesisNBits = 0x1d00ffff;
+    p.difficultyAdjustment = 2016;
+    p.difficultyAdjustmentV2 = 360;
+    p.difficultyForkHeight = 20160;
+    p.difficultyMaxChange = 2;
+    p.blockTime = 240;  // 4 minutes
+    p.edaActivationHeight = 0;
+    return p;
 }
 
 /**
@@ -834,7 +845,7 @@ static void InitPostForkTestParams() {
  * Difficulty should remain unchanged when blocks arrive exactly on target
  */
 BOOST_AUTO_TEST_CASE(post_fork_360_block_adjustment_perfect_timing) {
-    InitPostForkTestParams();
+    dilithion_test::ScopedChainParams params(PostForkTestParams());
 
     // Create a chain starting at the fork height
     // Need blocks from 19800 to 20159 (360 blocks for the first post-fork retarget)
@@ -867,7 +878,7 @@ BOOST_AUTO_TEST_CASE(post_fork_360_block_adjustment_perfect_timing) {
  * When blocks are 4x faster, difficulty should be clamped to 2x increase (not 4x)
  */
 BOOST_AUTO_TEST_CASE(post_fork_fast_blocks_2x_clamp) {
-    InitPostForkTestParams();
+    dilithion_test::ScopedChainParams params(PostForkTestParams());
 
     const int chainStart = 19800;
     const int chainLen = 360;
@@ -900,7 +911,7 @@ BOOST_AUTO_TEST_CASE(post_fork_fast_blocks_2x_clamp) {
  * When blocks are 4x slower, difficulty should be clamped to 2x decrease (not 4x)
  */
 BOOST_AUTO_TEST_CASE(post_fork_slow_blocks_2x_clamp) {
-    InitPostForkTestParams();
+    dilithion_test::ScopedChainParams params(PostForkTestParams());
 
     const int chainStart = 19800;
     const int chainLen = 360;
@@ -932,7 +943,7 @@ BOOST_AUTO_TEST_CASE(post_fork_slow_blocks_2x_clamp) {
  * After fork, retargets happen every 360 blocks, not just at 2016 multiples
  */
 BOOST_AUTO_TEST_CASE(post_fork_retarget_at_360_not_2016) {
-    InitPostForkTestParams();
+    dilithion_test::ScopedChainParams params(PostForkTestParams());
 
     // Height 20520 is 360 blocks after fork (20160 + 360) — should retarget
     // But it's NOT a 2016 multiple (20520 / 2016 = 10.178...) — pre-fork would NOT retarget
@@ -962,7 +973,7 @@ BOOST_AUTO_TEST_CASE(post_fork_retarget_at_360_not_2016) {
  * Verify that heights before the fork use the old rules
  */
 BOOST_AUTO_TEST_CASE(pre_fork_still_uses_2016_4x) {
-    InitPostForkTestParams();  // Fork at 20160
+    dilithion_test::ScopedChainParams params(PostForkTestParams());  // Fork at 20160
 
     // Create 2016-block chain at pre-fork heights (0-2015)
     std::vector<CBlockIndex> chain(2016);
@@ -987,21 +998,20 @@ BOOST_AUTO_TEST_CASE(pre_fork_still_uses_2016_4x) {
 // ============================================================================
 
 /**
- * Helper: Initialize chain params for EDA testing
+ * Helper: chain params for EDA testing (each case installs them scoped)
  */
-static void InitEDATestParams() {
-    if (!Dilithion::g_chainParams) {
-        Dilithion::g_chainParams = new Dilithion::ChainParams();
-    }
-    Dilithion::g_chainParams->genesisNBits = 0x1d00ffff;
-    Dilithion::g_chainParams->difficultyAdjustment = 2016;
-    Dilithion::g_chainParams->difficultyAdjustmentV2 = 360;
-    Dilithion::g_chainParams->difficultyForkHeight = 999999;  // Pre-fork for EDA tests
-    Dilithion::g_chainParams->difficultyMaxChange = 2;
-    Dilithion::g_chainParams->blockTime = 240;  // 4 minutes
-    Dilithion::g_chainParams->edaActivationHeight = 100;  // Active from height 100
-    Dilithion::g_chainParams->difficultyV3ForkHeight = 999999;  // Pre-v3 for EDA tests (6-block threshold)
-    Dilithion::g_chainParams->compactEncodingFixHeight = -1;  // Disable compact encoding fix
+static Dilithion::ChainParams EDATestParams() {
+    Dilithion::ChainParams p = Dilithion::ChainParams();   // value-initialised: every scalar 0
+    p.genesisNBits = 0x1d00ffff;
+    p.difficultyAdjustment = 2016;
+    p.difficultyAdjustmentV2 = 360;
+    p.difficultyForkHeight = 999999;  // Pre-fork for EDA tests
+    p.difficultyMaxChange = 2;
+    p.blockTime = 240;  // 4 minutes
+    p.edaActivationHeight = 100;  // Active from height 100
+    p.difficultyV3ForkHeight = 999999;  // Pre-v3 for EDA tests (6-block threshold)
+    p.compactEncodingFixHeight = -1;  // Disable compact encoding fix
+    return p;
 }
 
 /**
@@ -1009,7 +1019,7 @@ static void InitEDATestParams() {
  * Gap < 6 * blockTime (1440s) should NOT reduce difficulty
  */
 BOOST_AUTO_TEST_CASE(eda_no_trigger_within_threshold) {
-    InitEDATestParams();
+    dilithion_test::ScopedChainParams params(EDATestParams());
 
     CBlockIndex index;
     index.nHeight = 200;  // Above EDA activation
@@ -1030,7 +1040,7 @@ BOOST_AUTO_TEST_CASE(eda_no_trigger_within_threshold) {
  * Gap just past threshold triggers 1 step of reduction
  */
 BOOST_AUTO_TEST_CASE(eda_triggers_single_step) {
-    InitEDATestParams();
+    dilithion_test::ScopedChainParams params(EDATestParams());
 
     CBlockIndex index;
     index.nHeight = 200;
@@ -1053,7 +1063,7 @@ BOOST_AUTO_TEST_CASE(eda_triggers_single_step) {
  * 8-hour gap should produce many reduction steps
  */
 BOOST_AUTO_TEST_CASE(eda_multiple_steps) {
-    InitEDATestParams();
+    dilithion_test::ScopedChainParams params(EDATestParams());
 
     CBlockIndex index;
     index.nHeight = 200;
@@ -1081,7 +1091,7 @@ BOOST_AUTO_TEST_CASE(eda_multiple_steps) {
  * Extremely long gap should be capped at EDA_MAX_STEPS
  */
 BOOST_AUTO_TEST_CASE(eda_max_steps_cap) {
-    InitEDATestParams();
+    dilithion_test::ScopedChainParams params(EDATestParams());
 
     CBlockIndex index;
     index.nHeight = 200;
@@ -1107,7 +1117,7 @@ BOOST_AUTO_TEST_CASE(eda_max_steps_cap) {
  * EDA should never produce nBits > MAX_DIFFICULTY_BITS
  */
 BOOST_AUTO_TEST_CASE(eda_respects_max_difficulty_bits) {
-    InitEDATestParams();
+    dilithion_test::ScopedChainParams params(EDATestParams());
 
     // Start with already-easy difficulty near max
     CBlockIndex index;
@@ -1129,7 +1139,7 @@ BOOST_AUTO_TEST_CASE(eda_respects_max_difficulty_bits) {
  * Blocks before edaActivationHeight should NOT get EDA
  */
 BOOST_AUTO_TEST_CASE(eda_not_active_before_activation) {
-    InitEDATestParams();
+    dilithion_test::ScopedChainParams params(EDATestParams());
     // edaActivationHeight = 100
 
     CBlockIndex index;
@@ -1151,7 +1161,7 @@ BOOST_AUTO_TEST_CASE(eda_not_active_before_activation) {
  * Calling without timestamp should behave exactly like old API
  */
 BOOST_AUTO_TEST_CASE(eda_backward_compatible_no_timestamp) {
-    InitEDATestParams();
+    dilithion_test::ScopedChainParams params(EDATestParams());
 
     CBlockIndex index;
     index.nHeight = 200;
@@ -1174,7 +1184,7 @@ BOOST_AUTO_TEST_CASE(eda_backward_compatible_no_timestamp) {
  * At adjustment boundaries, normal algorithm runs (not EDA)
  */
 BOOST_AUTO_TEST_CASE(eda_does_not_interfere_with_2016_adjustment) {
-    InitEDATestParams();
+    dilithion_test::ScopedChainParams params(EDATestParams());
 
     // Create a chain of 2016 blocks for normal adjustment
     std::vector<CBlockIndex> chain(2016);
@@ -1240,15 +1250,22 @@ static std::vector<uint8_t> LP4_SerializeVtx(const std::vector<CTransactionRef>&
 }
 
 // Local helper: build a distinct, deserializable tx with one input + one output.
+// Coinbase-form input (null prevout): the shared block decoder refuses a block
+// whose FIRST transaction is not coinbase-form, and these blocks place an
+// LP4_MakeTx at index 0. The seed stays in nLockTime, the scriptSig and the
+// output, so every txid remains distinct; the structural checks under test do
+// not care whether a transaction is a coinbase.
 static CTransactionRef LP4_MakeTx(int seed) {
     CTransaction tx;
     tx.nVersion = 1;
     tx.nLockTime = static_cast<uint32_t>(seed);
 
-    uint256 prevHash;
-    memset(prevHash.data, 0x11 + seed, 32);
     std::vector<uint8_t> sig(72, static_cast<uint8_t>(0xA0 + seed));
-    tx.vin.push_back(CTxIn(prevHash, static_cast<uint32_t>(seed), sig, CTxIn::SEQUENCE_FINAL));
+    CTxIn in;
+    in.prevout.SetNull();
+    in.scriptSig = sig;
+    in.nSequence = CTxIn::SEQUENCE_FINAL;
+    tx.vin.push_back(in);
 
     std::vector<uint8_t> scriptPubKey(25, static_cast<uint8_t>(0xB0 + seed));
     tx.vout.push_back(CTxOut((10 + seed) * COIN, scriptPubKey));

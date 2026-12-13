@@ -1,6 +1,6 @@
 # P2P-14/15 — upstream-equivalence review (audit modality 2)
 
-**Tree:** `C:/tmp/a8-p2p15`, branch `fix/p2p14-15-cs-headers-lock-order`, head `9f594a99`, base `origin/main 9e12e649`.
+**Tree:** `<worktree>`, branch `fix/p2p14-15-cs-headers-lock-order`, head `9f594a99`, base `origin/main 9e12e649`.
 **Scope:** does this port correctly adopt Bitcoin Core's idiom for deferring subscriber callbacks out of a lock?
 **Method:** source read of the port (no Bash available in this seat, so no `git diff`; before-state reconstructed from the branch's own in-tree documentation at `chain.h:270-306`, `chain.cpp:2538-2552`, `connman.cpp:1729-1758`, `headers_manager.cpp:1002-1016`, `docs/p2p14-lock-inversion/`). Where the before-state matters I say which side of that reconstruction a claim rests on.
 

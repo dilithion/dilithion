@@ -70,3 +70,22 @@ bool IsHex(const std::string& str) {
 
     return true;
 }
+
+std::string LogEscape(const std::string& str) {
+    static const char hexmap[16] = {'0', '1', '2', '3', '4', '5', '6', '7',
+                                    '8', '9', 'a', 'b', 'c', 'd', 'e', 'f'};
+    std::string ret;
+    ret.reserve(str.size());
+    for (char ch_in : str) {
+        const uint8_t ch = static_cast<uint8_t>(ch_in);
+        if (ch >= 32 && ch != 0x7f) {
+            ret += ch_in;
+        } else {
+            ret += '\\';
+            ret += 'x';
+            ret += hexmap[ch >> 4];
+            ret += hexmap[ch & 0x0F];
+        }
+    }
+    return ret;
+}

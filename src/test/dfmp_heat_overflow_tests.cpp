@@ -28,14 +28,17 @@
  * left this suite 5/5 GREEN):
  *  - G1     DFMP::DfmpSaturatingMathActive boundary: false at H-1, true at H, height 0
  *           legacy, null g_chainParams legacy at every height.
- *  - G2     shipped chain params keep the gate OFF (999999999) on all four networks —
- *           consensus-freeze guard against an accidental activation.
+ *  - G2     shipped chain params pin the DECIDED per-chain activation heights —
+ *           consensus-freeze guard against an accidental change in either direction.
  *  - G3     the four consensus-critical sites (consensus/pow.cpp, miner/controller.cpp,
  *           node/dilithion-node.cpp, node/dilv-node.cpp) all route through that ONE
  *           predicate and no file outside chainparams re-derives the comparison.
  *  - G4     -fwrapv (which makes this file's whole subject — signed wrap — DEFINED
  *           behavior) is machine-enforced: the Makefile's CONSENSUS_CXXFLAGS override
  *           exists and every first-party compile recipe includes it.
+ *  - G5     a COUPLED DIL re-pin (this C-3 height moved with the v4.6.0 activation
+ *           height and the nBits gate) is refused at startup at or below the DIL
+ *           design tip, 99,746, and starts strictly above it.
  */
 
 #include <dfmp/dfmp.h>
@@ -428,16 +431,52 @@ TEST(g1_activation_predicate_boundary) {
 // KILLS: an accidental/silent change of dfmpOverflowFixActivationHeight.
 // =======================================================================
 TEST(g2_shipped_params_gate_is_off) {
-    // v4.6.0 ACTIVATION (Will, 2026-08-15): the gate is no longer frozen OFF —
+    // v4.6.0 ACTIVATION (2026-08-15): the gate is no longer frozen OFF —
     // it activates at a per-chain height (~3wk adoption window from the live
     // tips at decision time; RE-PIN at release cut). This test's job flips
     // with it: pin the DECIDED heights so an accidental/silent change — in
     // EITHER direction — still goes RED, and prove the predicate is exact at
     // each chain's boundary.
+    //
+    // RE-PINNED 2026-08-31, and this guard is WHY the change is recorded
+    // here rather than only in chainparams: it fired on the edit and required an
+    // explicit acknowledgement, which is exactly its purpose. The 2026-08-15
+    // pins were set against tips of 85,143 (DIL) and 219,546 (DilV) with a ~3wk
+    // window; by 2026-08-31 the live tips were 91,645 and 246,163, leaving 3.8
+    // and 4.6 DAYS — a consensus rule about to fire on a network measured at
+    // ~55% (DIL) / 42% (DilV) adoption of the current release. Both carried
+    // their own "RE-PIN at release cut" instruction.
+    //   DIL  93,000 -> 100,000 : ~8.7 days. Deliberately a BACKSTOP — the
+    //     fresh-genesis DIL relaunch is intended to land first, and the relaunch
+    //     chainparams carry the fix ACTIVE FROM GENESIS (=0), so DIL gets it with
+    //     no activation event. This value only matters if the relaunch slips.
+    //   DilV 255,000 -> 259,000 : ~6.7 days. A REAL activation — DilV is NOT
+    //     being reset, so it lives with the outcome. Watch
+    //     scripts/adoption_census.py and RE-PIN OUT if uptake lags; a rule
+    //     firing at low adoption splits a chain with no relaunch to escape to.
+    //
+    // RE-PINNED 2026-09-24 (PROPOSED, decided at the release cut):
+    //   DIL 100,000 -> 114,000. The relaunch the 100,000 backstop assumed has not
+    //     landed, and the measured DIL tip (99,741 at 2026-09-23 21:48Z; LDN, SGP,
+    //     SYD agree) was 259 blocks (~16 h) from it, so every realistic v4.6.0 cut
+    //     would have shipped the pin BEHIND the tip. 114,000 = tip + ~37 days at
+    //     the measured 7-day rate (384.9 blocks/day): a cut allowance plus the
+    //     4-week adoption runway of the 2026-08-31 decision. Measured on every
+    //     canonical DFMP v3.3 block: max effective heat 43; legacy and saturating
+    //     math first differ at heat 55.
+    //   DilV 259,000 UNCHANGED. It is behind the DilV tip, and that is harmless:
+    //     the value is INERT on DilV (see the DilV() comment in chainparams.cpp) —
+    //     every DilV block is a VDF block and CheckProofOfWorkDFMP returns before
+    //     any heat math. Measured: 0 non-VDF blocks in DilV 220,000..265,355. The
+    //     "A REAL activation" wording above is superseded by that measurement.
+    //   DilV 259,000 -> 277,000 (panel LF-12, 2026-10-07): coupled to DilV's
+    //     v460ActivationHeight (PROPOSED, decided at the cut) and enforced by
+    //     ValidateActivationHeights. Deployed v4.5.3 / v4.5.4 carry 999999999,
+    //     so a height behind the tip would have applied C-3 retroactively.
     struct { const char* name; Dilithion::ChainParams params; int activation; } chains[] = {
-        { "Mainnet", Dilithion::ChainParams::Mainnet(), 93000  },
+        { "Mainnet", Dilithion::ChainParams::Mainnet(), 145000 },
         { "Testnet", Dilithion::ChainParams::Testnet(), 0      },
-        { "DilV",    Dilithion::ChainParams::DilV(),    255000 },
+        { "DilV",    Dilithion::ChainParams::DilV(),    297000 },  // LF-12: == DilV v460ActivationHeight (D-DIL-2026-12-04-1)
         { "Regtest", Dilithion::ChainParams::Regtest(), 0      },  // derives from Testnet
     };
     for (auto& c : chains) {
@@ -460,8 +499,9 @@ TEST(g2_shipped_params_gate_is_off) {
         ASSERT(DfmpSaturatingMathActive(c.activation + 1) == true,
             std::string("gate must stay ON above activation on ").append(c.name).c_str());
     }
-    std::cout << "    activation pinned: Mainnet 93000, Testnet 0, DilV 255000, Regtest 0"
-              << std::endl;
+    std::cout << "    activation pinned:";
+    for (auto& c : chains) std::cout << " " << c.name << " " << c.activation;
+    std::cout << std::endl;
 }
 
 // -----------------------------------------------------------------------
@@ -699,6 +739,87 @@ TEST(g4_consensus_fwrapv_machine_enforced) {
               << std::endl;
 }
 
+// =======================================================================
+// G5 (v4.6.0 activation discipline, fold round 4): a COUPLED DIL re-pin --
+// the C-3 height moved together with v460ActivationHeight and the nBits gate,
+// so every coupling ValidateActivationHeights checks holds -- is refused at
+// or below the DIL design tip, 99,746 (the DIL tip when the v4.6.0 rules were
+// decided, 2026-09-23 22:40Z), and starts strictly above
+// it. Before fold round 4 DIL's only floor was 24,500, so a coupled re-pin to
+// 24,500..99,746 started and applied tier G (this C-3 math included) to
+// history. It lives here because this is the one test file G3 lets name the
+// C-3 field; activation_gate_tests.cpp (ag_f4_dil_design_tip_floor) proves
+// the refusal comes from the floor and not from a coupling.
+// =======================================================================
+TEST(g5_coupled_dil_repin_respects_the_design_tip_floor) {
+    const int tip = Dilithion::ChainParams::kDilMainnetV460DesignTipHeight;
+    ASSERT(tip == 99746, "the DIL design tip must be 99,746 ");
+    for (int h : {24500, 50000, tip - 1, tip, tip + 1, 114000}) {
+        Dilithion::ChainParams p = Dilithion::ChainParams::Mainnet();
+        p.v460ActivationHeight = h;
+        p.dfmpOverflowFixActivationHeight = h;
+        p.nBitsConnectInvariantHeight = h;
+        std::string err;
+        const bool started = p.ValidateActivationHeights(err);
+        if (h > tip) {
+            ASSERT(started, "coupled DIL re-pin to " + std::to_string(h) + " must start: " + err);
+        } else {
+            ASSERT(!started, "coupled DIL re-pin to " + std::to_string(h) + " must be refused");
+            ASSERT(err.find("99,746") != std::string::npos,
+                   "coupled DIL re-pin to " + std::to_string(h) + " refused by the floor: " + err);
+        }
+    }
+    std::cout << "    coupled DIL re-pin: refused at 24500, 50000, 99745, 99746; starts at 99747, 114000"
+              << std::endl;
+}
+
+// =======================================================================
+// G6 (panel LF-12, 2026-10-07): on DilV the C-3 height is COUPLED to
+// v460ActivationHeight, as on DIL. Before LF-12 DilV shipped it at 259,000,
+// below the 2026-10-07 DilV tip 269,509, while deployed v4.5.3 has it off
+// (999999999): a v4.6.0 DilV node would have applied C-3 to history.
+// Shipped DilV: equal to H_act and above the measured tip. A one-sided
+// re-pin is refused by the coupling; a coupled re-pin above the DilV design
+// tip (265,361) starts, at or below it the floor refuses. The heights
+// themselves are PROPOSED; they are decided at the cut. Lives here because
+// this is the one test file G3 lets name the C-3 field.
+// =======================================================================
+TEST(g6_dilv_c3_height_is_coupled_to_the_v460_height) {
+    {
+        const Dilithion::ChainParams p = Dilithion::ChainParams::DilV();
+        ASSERT(p.dfmpOverflowFixActivationHeight == p.v460ActivationHeight,
+               "shipped DilV: the C-3 height must equal v460ActivationHeight");
+        ASSERT(p.dfmpOverflowFixActivationHeight > 269509,
+               "shipped DilV: the C-3 height must be above the 2026-10-07 tip 269,509");
+        std::string err;
+        ASSERT(p.ValidateActivationHeights(err), "shipped DilV must start: " + err);
+    }
+    for (int c3 : {259000, 999999999}) {
+        Dilithion::ChainParams p = Dilithion::ChainParams::DilV();
+        p.dfmpOverflowFixActivationHeight = c3;
+        std::string err;
+        ASSERT(!p.ValidateActivationHeights(err), "one-sided DilV C-3 height " + std::to_string(c3) + " must be refused");
+        ASSERT(err.find("DilV dfmpOverflowFixActivationHeight") != std::string::npos,
+               "refused by the DilV coupling: " + err);
+    }
+    const int tip = Dilithion::ChainParams::kDilVV460DesignTipHeight;
+    for (int h : {tip, tip + 1, 280000}) {
+        Dilithion::ChainParams p = Dilithion::ChainParams::DilV();
+        p.v460ActivationHeight = h;
+        p.dfmpOverflowFixActivationHeight = h;
+        std::string err;
+        const bool started = p.ValidateActivationHeights(err);
+        if (h > tip) {
+            ASSERT(started, "coupled DilV re-pin to " + std::to_string(h) + " must start: " + err);
+        } else {
+            ASSERT(!started && err.find("265,361") != std::string::npos,
+                   "coupled DilV re-pin to " + std::to_string(h) + " refused by the floor: " + err);
+        }
+    }
+    std::cout << "    DilV C-3 coupled: shipped equal and > 269509; one-sided 259000 refused; "
+                 "coupled 265361 refused, 265362 / 280000 start" << std::endl;
+}
+
 int main() {
     std::cout << YELLOW << "========================================" << RESET << std::endl;
     std::cout << YELLOW << "C-3 DFMP Heat Overflow Tests" << RESET << std::endl;
@@ -714,6 +835,8 @@ int main() {
     test_g2_shipped_params_gate_is_off_wrapper();
     test_g3_four_call_sites_single_sourced_wrapper();
     test_g4_consensus_fwrapv_machine_enforced_wrapper();
+    test_g5_coupled_dil_repin_respects_the_design_tip_floor_wrapper();
+    test_g6_dilv_c3_height_is_coupled_to_the_v460_height_wrapper();
 
     std::cout << std::endl;
     std::cout << YELLOW << "========================================" << RESET << std::endl;

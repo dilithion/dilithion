@@ -5,8 +5,13 @@
 #define DILITHION_NODE_FORK_MANAGER_H
 
 #include <node/fork_candidate.h>
+#include <node/fork_stage_mutex.h>
 #include <uint256.h>
+#include <functional>
+#include <map>
 #include <memory>
+#include <optional>
+#include <chrono>
 #include <mutex>
 #include <string>
 
@@ -15,6 +20,7 @@ class CBlock;
 class CBlockchainDB;
 class CChainState;
 struct NodeContext;
+enum class BlockProcessResult;
 
 namespace Dilithion {
     class ChainParams;
@@ -45,7 +51,7 @@ namespace Dilithion {
  * existed pre-cut is moot — there is no bypass path remaining.
  * Retirement of this file clusters with `ibd_coordinator` retirement
  * if/when v5 architectural review revisits IBD orchestration; see
- * `.claude/contracts/v5_architecture_decision_prep.md`.
+ * the v5 architecture decision prep (internal).
  *
  * ## What ForkManager does
  *
@@ -65,17 +71,66 @@ namespace Dilithion {
  *    - Original chain remains untouched
  *
  * ## Thread Safety:
- * All methods are thread-safe via internal mutex.
+ * NETH-4 fold R3: ONE lock. See StageMutex() for the rule.
  *
  * ## Key Principle:
  * The current chain is NEVER disconnected until ALL fork blocks
  * are pre-validated and ready for activation.
  */
+/**
+ * NETH-4 fold R5: the outcome of a fork TRANSITION. ForkManager is the only
+ * writer of the fork ledger and of the published fork flags; it commits them in
+ * the same stage hold as the transition and returns this value naming the
+ * outcome and the numbers of the fork ACTED ON. Callers keep no fork
+ * bookkeeping: they run chain-state side effects only from a result that says
+ * Cancelled, using that result's numbers.
+ */
+enum class ForkOutcome {
+    Created,     // a new candidate is active
+    Refused,     // not created / not run (active, cooldown, failed point, bad params, stage held)
+    Cancelled,   // `expected` was the active fork and was cancelled
+    Stale,       // no active fork, or a different fork than the caller's is active
+    NotReady,    // received blocks not all pre-validated / nothing indexed+pre-validated yet
+    Switched,    // ActivateBestChain accepted the fork tip and the fork was still ours
+    Superseded,  // ActivateBestChain ran, but the fork was replaced meanwhile: ledger untouched
+    Failed       // ActivateBestChain refused the fork tip (the ONLY validation failure)
+};
+
+enum class CancelReason {
+    Timeout, ExcessiveMismatches, PrevalidationFailure, DepthCap, Escalation, Resolved, Operator
+};
+
+/// Verdict of a staged-block pre-validation. Skipped is "nothing to do" and must never be read as Passed.
+/// RejectedTransient (fold R5, COORD A-2): rejected for a reason that may clear later (a future
+/// timestamp); the caller drops the block but must NOT cancel the fork.
+enum class StagedVerdict { Passed, Rejected, Skipped, RejectedTransient };
+
+/// Fold R6 (seats B and C): the ONE classification of a rejection of a STAGED block, shared by the
+/// production pre-validation, the ProcessNewBlock later-phase hook and the chain-selector adapter.
+///   Definitive: the block itself can never be valid (block-intrinsic: PoW, merkle, coinbase, ...).
+///   Transient : may clear later, or depends on this node's state (future timestamp, identity DB,
+///               activation failure): the block is dropped, the fork is KEPT, nothing is invalidated.
+///   NoOp      : not a rejection of the staged block; the candidate is left alone.
+enum class RejectionClass { Definitive, Transient, NoOp };
+
+struct ForkTransition {
+    ForkOutcome outcome{ForkOutcome::Refused};
+    std::shared_ptr<ForkCandidate> fork;   // the fork ACTED ON (Created/Cancelled/Switched/Superseded/Failed); null otherwise
+    int32_t forkPoint{-1};                 // that fork's own point (never a parameter)
+    int32_t expectedTip{-1};
+    int32_t receivedCount{0};
+    int     timeoutSecs{0};
+    int32_t tipHeight{-1};                 // Switched/Superseded/Failed: the tip we tried
+    bool    activated{false};              // ActivateBestChain returned true (Switched, or Superseded after a real reorg)
+    bool    cooldownStarted{false};        // Cancelled: the ledger started a cooldown at forkPoint
+    std::string detail;                    // Refused: why
+    // Fold R6 (F4): for Superseded, `activated` says whether ActivateBestChain SUCCEEDED while the
+    // fork was replaced; a Superseded result with activated == false is a FAILED activation.
+    bool Cancelled() const { return outcome == ForkOutcome::Cancelled; }
+};
+
 class ForkManager {
 public:
-    /**
-     * @brief Get the singleton instance
-     */
     static ForkManager& GetInstance();
 
     // Non-copyable, non-movable
@@ -84,134 +139,279 @@ public:
     ForkManager(ForkManager&&) = delete;
     ForkManager& operator=(ForkManager&&) = delete;
 
+    // ------------------------------------------------------------------
+    // TRANSITIONS (NETH-4 fold R5). Each is ONE stage hold around identity
+    // check + state change + ledger + publication, and returns a
+    // ForkTransition carrying the acted-on fork's own numbers.
+    // ------------------------------------------------------------------
+
     /**
-     * @brief Create a new fork candidate for staging
-     *
-     * Called when a fork is detected (header hash mismatch).
-     * Only one fork can be active at a time.
-     *
-     * @param forkTipHash       Storage hash of the fork's tip block (from competing tips)
-     * @param currentChainHeight Current chain height (for reorg depth check)
-     * @param forkPointHeight   Height where fork diverges from main chain
-     * @param expectedTipHeight Expected height of fork tip
-     * @param expectedHashes    Map of height -> storage hash for fork ancestry
-     * @return Shared pointer to the fork candidate, or nullptr if already active
+     * Create a candidate. Refused (with detail) if one is active, if
+     * forkPointHeight is the failed-switch point (BUG #278), if the cooldown at
+     * forkPointHeight is live (BUG #261), or if the parameters are invalid.
+     * `claimedWork` is the header chainwork at expectedTipHeight; it is
+     * immutable after create and bounds the mining pause (COORD A-1).
+     * Fold R6 (Q11 policy a): the MINING-PAUSE bit is set iff a candidate is
+     * active AND at least one of its blocks ABOVE our tip height is
+     * PREVALIDATED AND its claimed work exceeds our tip's work. Creation alone
+     * pauses nothing. Creation reads NO tip state and publishes none (F2).
      */
-    std::shared_ptr<ForkCandidate> CreateForkCandidate(
+    ForkTransition CreateForkCandidate(
+        NodeContext& ctx,
         const uint256& forkTipHash,
         int32_t currentChainHeight,
         int32_t forkPointHeight,
         int32_t expectedTipHeight,
-        const std::map<int32_t, uint256>& expectedHashes = {}
-    );
+        const std::map<int32_t, uint256>& expectedHashes = {},
+        const uint256& claimedWork = uint256());
 
     /**
-     * @brief Cancel the active fork
-     *
-     * Called when:
-     * - Pre-validation fails
-     * - Fork times out
-     * - Header is invalidated
-     *
-     * @param reason Reason for cancellation (for logging)
+     * Cancel `expected` (Stale if it is not the active fork). Commits, in the
+     * same hold: the active-fork reset, the hash-keyed in-flight clear, the
+     * cooldown per reason (Timeout: iff nothing was received; ExcessiveMismatches:
+     * always; others: none) keyed on the CANCELLED fork's own point, and the
+     * published-flag clear.
      */
-    void CancelFork(const std::string& reason);
+    ForkTransition CancelFork(NodeContext& ctx, const std::shared_ptr<ForkCandidate>& expected,
+                              CancelReason why, const std::string& detail);
+
+    /// Check + cancel (reason Timeout) as ONE hold. outcome Stale = nothing timed out.
+    ForkTransition CancelIfTimedOut(NodeContext& ctx);
+
+    /// Cancel whatever is active (Resolved / Operator). Stale if nothing is.
+    ForkTransition CancelActive(NodeContext& ctx, CancelReason why, const std::string& detail);
 
     /**
-     * @brief Get the active fork candidate
-     *
-     * @return Shared pointer to active fork, or nullptr if none
+     * Switch to the fork's highest INDEXED, PREVALIDATED block via
+     * ActivateBestChain, which runs with the stage lock RELEASED (release-mode
+     * Refused if the calling thread holds it). Stale / NotReady are transient.
+     * Fold R6 (F3): the index-ready selection AND the chainwork go/no-go live
+     * HERE (callers hold no gate): NotReady also means "the indexed prevalidated
+     * tip does not beat our tip's work", decided in the hold and re-checked
+     * (cs_main only) just before ActivateBestChain.
+     * Failed is reserved for ActivateBestChain refusing. If the fork was
+     * replaced during the unlocked call the result is Superseded (F4: `activated`
+     * carries whether ActivateBestChain succeeded) and the ledger and flags
+     * (now someone else's) are untouched.
      */
+    ForkTransition TriggerChainSwitch(NodeContext& ctx, CBlockchainDB& db,
+                                      const std::shared_ptr<ForkCandidate>& expected);
+
+    // ------------------------------------------------------------------
+    // Ledger reads (one hold each) and T3 tick hooks
+    // ------------------------------------------------------------------
     std::shared_ptr<ForkCandidate> GetActiveFork();
-
-    /**
-     * @brief Check if there's an active fork being validated
-     */
     bool HasActiveFork() const;
 
+    struct ActiveSnapshot {
+        std::shared_ptr<ForkCandidate> fork;
+        uint256 forkId;
+        int32_t forkPoint{-1};
+        int32_t expectedTip{-1};
+    };
+    /// ONE hold: the active fork and its numbers, or nullopt.
+    std::optional<ActiveSnapshot> ActiveForkSnapshot();
+
+    /// True if forkPoint is the failed-switch point or its cooldown is live. Fold R6 (F5): a record
+    /// suppresses only while the fork-point BLOCK it recorded (by hash) is still on our active chain.
+    /// Fold R7 (A3): the failed-switch record is also keyed by the candidate's TIP hash; a different
+    /// candidate tip at the same point is new evidence and is not suppressed. A null `candidateTip`
+    /// means "unknown": the failed record applies (conservative).
+    bool ForkPointSuppressed(int32_t forkPoint, std::string* why = nullptr,
+                             const uint256& candidateTip = uint256()) const;
+
+    /// Fold R7 (A3): clears the cooldown / failed records on progress of OUR chain from the tip recorded
+    /// with them (our chain EXTENDED from that tip). A record is not progressed at creation, and a
+    /// cancel does not move our chain. Reaching the same height through another branch clears nothing.
+    /// `chainHeight` is advisory (logging).
+    void OnChainAdvanced(NodeContext& ctx, int32_t chainHeight);
+    void ClearCooldown();
+    void ClearFailedForkPoint();
+
     /**
-     * @brief Check if a block hash belongs to the active fork
-     *
-     * @param blockHash Hash to check
-     * @param height Height to check
-     * @return true if this block is expected by the active fork
+     * Fold R6 (F1): the chain-state side of a deliberate DEEP rollback (DisconnectToHeight to
+     * `forkPoint` succeeded). Clears the cooldown record, forgets our tip knowledge (the next
+     * OnTipAdvanced re-establishes it; until then a prevalidated candidate block pauses mining,
+     * fail closed), and drops the stale headers / fetcher / tracker state above the point. Takes the
+     * stage lock only for the ledger part; the collaborator clears run with no fork lock held.
      */
+    void OnDeepRollback(NodeContext& ctx, int32_t forkPoint, const uint256& forkPointHash);
+
+    /// RPC invalidateblock / reconsiderblock: cancel the active fork, drop the header bit, clear both records.
+    void OperatorReset(NodeContext& ctx, const std::string& detail);
+
+    // ------------------------------------------------------------------
+    // Published flag producers. Neither takes the stage lock.
+    // ------------------------------------------------------------------
+    /// Header-level "unknown parent while synced" signal. Safe under cs_headers.
+    /// Fold R6 (Q11 policy a): feeds ONLY the metrics gauge (m_headerSignal); it never pauses mining.
+    void SetHeaderForkPending(bool pending);
+    /**
+     * COORD A-1 / fold R6 (F2): our tip advanced. THE ONLY WRITER of m_tipWork / m_tipHeight.
+     * Takes ONLY the leaf m_publishMutex: safe under cs_main. A snapshot never moves our tip
+     * knowledge BACKWARDS (lower work than already seen is dropped), so a slow caller that read
+     * the tip before a concurrent advance cannot roll the pause bit back; a deliberate rollback
+     * (OnDeepRollback / OperatorReset) forgets the knowledge first.
+     */
+    void OnTipAdvanced(const uint256& tipWork, int32_t tipHeight);
+
+    /**
+     * Fold R7 (A4): publish OUR tip under the lock that defines it. MainLockGuard (cs_main), read the
+     * tip, OnTipAdvanced (the leaf publish mutex, taken inside cs_main). The read and the publish are
+     * one cs_main hold, so a deliberate rollback (OnDeepRollback holds cs_main for its republish) is
+     * totally ordered against it. Used at every publish site; no generation counter.
+     */
+    void PublishTipFromChainstate();
+
     bool IsBlockForActiveFork(const uint256& blockHash, int32_t height) const;
 
     /**
-     * @brief Add a block to the active fork
-     *
-     * Stores the block and triggers pre-validation.
-     *
-     * @param block  The block to add
-     * @param hash   Precomputed block hash
-     * @param height Block height
-     * @return true if added and pre-validated successfully
+     * @brief Pre-validate a fork block (PoW + MIK, no chain changes) against
+     * the candidate `fork` (a required parameter: the kernel never re-reads
+     * the active fork).
      */
-    bool AddBlockToFork(const CBlock& block, const uint256& hash, int32_t height);
+    bool PreValidateBlock(ForkBlock& forkBlock, CBlockchainDB& db, ForkCandidate& fork,
+                          std::optional<std::pair<uint256, bool>> ownWorkForHash = std::nullopt);
 
     /**
-     * @brief Pre-validate a fork block (PoW + MIK, no chain changes)
+     * The production pre-validation entry point. Under the stage lock: copy the
+     * staged block at `height`, run the kernel on the COPY, commit the verdict
+     * with SetBlockVerdict. `ownWorkForHash` = {hash, verdict} precomputed
+     * OUTSIDE the hold (OwnWorkVerdict); it is used only when `hash` equals
+     * the STAGED block's hash, else the kernel recomputes.
      *
-     * Validates:
-     * - Proof of Work (CheckProofOfWork)
-     * - MIK/DFMP signature (CheckProofOfWorkDFMP)
-     * - Basic block structure
-     *
-     * @param forkBlock Block to validate (status updated)
-     * @param db        Database for MIK lookups
-     * @return true if all checks pass
+     * Skipped = nothing to do (no block / not PENDING). RejectedTransient = a
+     * rejection that may clear later (future timestamp): the staged block is
+     * removed (not committed INVALID) and the caller must not cancel the fork.
      */
-    bool PreValidateBlock(ForkBlock& forkBlock, CBlockchainDB& db);
+    StagedVerdict PreValidateStagedBlock(const std::shared_ptr<ForkCandidate>& fork, int32_t height,
+                                         CBlockchainDB& db, uint256& stagedHashOut, std::string& reasonOut,
+                                         std::optional<std::pair<uint256, bool>> ownWorkForHash = std::nullopt);
 
     /**
-     * @brief Trigger chain switch via ActivateBestChain
-     *
-     * Called when all fork blocks are received and pre-validated.
-     * Uses ActivateBestChain for safe switch with:
-     * - WAL crash safety
-     * - UTXO disconnect/connect
-     * - Reorg depth limits
-     * - Checkpoint validation
-     *
-     * @param ctx     Node context with chainstate
-     * @param db      Blockchain database
-     * @return true if switch succeeded
+     * F2(b): called by ProcessNewBlock after its impl returns for a block that
+     * PHASE 1.5 staged. A hash-matched DEFINITIVE rejection (INVALID_POW or
+     * VALIDATION_ERROR that is not time-dependent) commits INVALID and cancels
+     * the fork (or drops the slot if the hash does not match the expected
+     * one). A non-cacheable rejection (nonCacheable) removes the block WITHOUT
+     * cancelling (COORD A-2). Every other result does nothing.
      */
-    bool TriggerChainSwitch(NodeContext& ctx, CBlockchainDB& db);
+    void OnStagedBlockProcessed(NodeContext& ctx, const std::shared_ptr<ForkCandidate>& fork, int32_t height,
+                                const uint256& hash, BlockProcessResult r, bool blockIntrinsic);
+
+    /// Fold R6: the shared classifier (see RejectionClass). A result that is not INVALID_POW /
+    /// VALIDATION_ERROR is NoOp; one of those is Definitive only when the rejecting site marked it
+    /// `blockIntrinsic`, otherwise Transient (context-dependent).
+    static RejectionClass ClassifyBlockResult(BlockProcessResult r, bool blockIntrinsic);
+    static RejectionClass ClassifyStagedVerdict(StagedVerdict v);
 
     /**
-     * @brief Clear in-flight block state after fork cancel/complete
-     *
-     * Must be called to prevent stale downloads.
-     *
-     * @param ctx             Node context with block_fetcher
-     * @param forkPointHeight Height to clear above
+     * Fold R6 (seats B and C): apply a classified rejection of the staged block `hash` at `height`
+     * of `fork`, in ONE stage hold. Definitive: commit INVALID; cancel the fork (PrevalidationFailure)
+     * ONLY if the hash matches the expected hash at that height (HashMatchesExpected), else drop the
+     * slot and keep the fork. Transient: drop the slot, keep the fork. NoOp: nothing. Returns
+     * Cancelled iff this call cancelled the fork; otherwise Refused (detail says why) or Stale.
      */
-    void ClearInFlightState(NodeContext& ctx, int32_t forkPointHeight);
+    ForkTransition ApplyStagedRejection(NodeContext& ctx, const std::shared_ptr<ForkCandidate>& fork, int32_t height,
+                                        const uint256& hash, RejectionClass cls, const std::string& detail);
 
     /**
-     * @brief Check if the active fork has timed out
-     *
-     * @return true if fork exists and has timed out (60s)
+     * The ONE fork lock: ForkManager::StageMutex() (recursive). Every
+     * ForkManager method and every mutating or state-reading ForkCandidate
+     * method takes it. Held across stage -> pre-validate -> drop/cancel.
+     * LOCK ORDER: stage is OUTERMOST; cs_main, cs_headers (-> cs_main),
+     * cs_fetcher (-> tracker), cs_db and the leaf m_publishMutex are taken
+     * inside it. NOT held across ActivateBestChain.
      */
-    bool CheckTimeout();
+    ForkStageMutex& StageMutex() { return m_stageMutex; }
+
+    /// Debug-only (compiled out under NDEBUG): the calling thread owns the stage lock.
+    void AssertStageHeld() const;
+    /// Release-mode query: the calling thread owns the stage lock.
+    bool StageHeldByThisThread() const { return m_stageMutex.HeldByThisThread(); }
 
     /**
-     * @brief Get statistics string for logging
+     * @brief NETH-4: the full work section of PreValidateBlock, side-effect free.
+     * See the fold R2/R4 notes in the .cpp.
      */
+    bool PassesWorkGate(const CBlock& block, const uint256& hash, int32_t height,
+                        std::optional<bool> ownWork = std::nullopt);
+
+    /** The pure own-work verdict: ValidatePoW + the fixed-nBits rule. No fork state, no locks. */
+    static bool OwnWorkVerdict(const CBlock& block, const uint256& hash, int32_t height);
+
+    /// Cooldown before the same fork point is retried (was ibd_coordinator.h).
+    static constexpr int FORK_COOLDOWN_SECS = 60;
+
     std::string GetStats() const;
 
 private:
+    friend struct ForkManagerTestAccess;  // R5: tests reach ClearInFlightState's branch logic directly (defined in test TUs only)
     ForkManager() = default;
 
-    mutable std::mutex m_mutex;
+    mutable ForkStageMutex m_stageMutex;  // NETH-4 R3: the ONE fork lock, see StageMutex()
+
+    // Ledger, guarded by m_stageMutex.
+    // Fold R6 (F5): a cooldown / failed record is keyed by the HASH of the fork-point block of OUR
+    // chain (null = the point lay beyond our tip when recorded: the legacy height rule, documented).
+    // Fold R7 (A3): the record also stores OUR tip at record time (tipHeight / tipHash, read under
+    // cs_main): progress means our chain EXTENDED from that tip. `candTip` (failed record only) is the
+    // failed candidate's tip hash.
+    struct ForkRecord {
+        bool set{false};
+        int32_t point{-1};
+        uint256 pointHash;
+        int32_t tipHeight{-1};
+        uint256 tipHash;
+        uint256 candTip;
+    };
     std::shared_ptr<ForkCandidate> m_activeFork;
+    ForkRecord m_cooldown;
+    std::chrono::steady_clock::time_point m_cooldownSince;
+    ForkRecord m_failed;
+
+    // Publication, guarded by m_publishMutex (a LEAF: nothing is taken inside it; the metrics
+    // setters it calls are lock-free atomic stores, see PublishLocked).
+    // Fold R6: two outputs that must not be confused.
+    //   MINING-PAUSE bit (g_node_context.fork_detected): staged AND prevalidated-above-tip AND ahead.
+    //   header signal    (m_headerSignal): metrics gauge only, never pauses mining.
+    std::mutex m_publishMutex;
+    bool m_stagedActive{false};        // a candidate is staged
+    bool m_headerSignal{false};        // header-level unknown-parent signal (metrics only)
+    bool m_claimedKnown{false};        // claimedWork supplied at Create
+    uint256 m_claimedWork;             // immutable after Create
+    int32_t m_prevalidatedHeight{-1};  // highest PREVALIDATED height of the candidate, -1 = none
+    bool m_tipKnown{false};
+    uint256 m_tipWork;                 // our tip's chainwork: written ONLY by OnTipAdvanced
+    int32_t m_tipHeight{-1};           // our tip's height: written ONLY by OnTipAdvanced
+    int32_t m_publishedDepth{0};
+    int32_t m_publishedPoint{0};
+    void PublishLocked();              // caller holds m_publishMutex
+    void SetStagedActive(bool on, int32_t depth, int32_t point, bool claimedKnown, const uint256& claimed);
+    /// Forget our tip knowledge (a deliberate rollback). Leaf mutex only.
+    void ForgetTipKnowledge();
+    /// Re-evaluate the candidate's highest prevalidated height (caller holds the stage lock).
+    void RefreshPrevalidatedLocked();
+    /// Hash of OUR active-chain block at `height`; null if unavailable. cs_main inside (a leaf under the stage lock).
+    static uint256 OurHashAt(int32_t height);
+    static ForkRecord MakeRecord(int32_t point, const uint256& candTip = uint256());
+    /// The record's fork-point block is still our chain's block at that point (fold R7: no null-hash fallback).
+    static bool RecordRelevant(const ForkRecord& rec);
+    /// Fold R7 (A3): our chain EXTENDED from the tip recorded with the record.
+    static bool RecordProgressed(const ForkRecord& rec);
+
+    /// Hash-keyed (or height-keyed) in-flight clear; called by the transitions only.
+    void ClearInFlightState(NodeContext& ctx, int32_t forkPointHeight, const ForkCandidate* fork = nullptr);
+    /// Cancel body; caller holds the stage lock and has verified identity.
+    ForkTransition CancelLocked(NodeContext& ctx, std::shared_ptr<ForkCandidate> fork,
+                                CancelReason why, const std::string& detail);
 
     // Validation helpers
-    bool ValidatePoW(const CBlock& block, const uint256& hash);
-    bool ValidateMIK(const CBlock& block, int32_t height, ForkCandidate* fork);
-    bool ValidateBlockStructure(const CBlock& block);
+    static bool ValidatePoW(const CBlock& block, const uint256& hash, int32_t height);
+    static bool CheckFixedNBitsWorkRule(const CBlock& block, int32_t height);
+    /// `transientOut` (fold R7): set when the failure is node state (identity DB not initialised), not the block.
+    bool ValidateMIK(const CBlock& block, int32_t height, ForkCandidate* fork, bool* transientOut = nullptr);
+    bool ValidateBlockStructure(const CBlock& block, bool* transientOut = nullptr);
 };
 
 #endif // DILITHION_NODE_FORK_MANAGER_H

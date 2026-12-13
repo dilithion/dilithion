@@ -27,7 +27,7 @@ sleep 2
 
 # Start Node 1 (Seed Node) - Port 8444
 echo -e "${GREEN}Starting Node 1 (Seed) - Port 8444, RPC 8445${NC}"
-./dilithion-node \
+./dilithion-node --no-upnp \
   --datadir=/tmp/dilithion_node1 \
   --port=8444 \
   --rpcport=8445 \
@@ -40,7 +40,7 @@ sleep 5
 
 # Start Node 2 - Port 9444, connects to Node 1
 echo -e "${GREEN}Starting Node 2 - Port 9444, RPC 9445${NC}"
-./dilithion-node \
+./dilithion-node --no-upnp \
   --datadir=/tmp/dilithion_node2 \
   --port=9444 \
   --rpcport=9445 \
@@ -54,7 +54,7 @@ sleep 5
 
 # Start Node 3 - Port 10444, connects to Node 1
 echo -e "${GREEN}Starting Node 3 - Port 10444, RPC 10445${NC}"
-./dilithion-node \
+./dilithion-node --no-upnp \
   --datadir=/tmp/dilithion_node3 \
   --port=10444 \
   --rpcport=10445 \

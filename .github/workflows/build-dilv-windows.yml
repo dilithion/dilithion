@@ -2,60 +2,172 @@ name: Build DilV Windows Release
 
 on:
   workflow_dispatch:  # Manual trigger
+    inputs:
+      build_ref:
+        description: 'Release tag to build (e.g. v4.6.1): checks out refs/tags/<tag>, stamps and checks it as a release. Empty = dev build.'
+        required: false
+        default: ''
   push:
     tags:
       - 'v*'  # Trigger on version tags (same tags as DIL releases)
+      - '!v*.*.*.*'  # a four-part hotfix tag (v4.6.0.1) builds the Linux seed binaries only
+      - '!v0-rehearsal-*'  # a private build rehearsal tag: never triggers a tag-push build
+
+# Least privilege: read-only by default. The jobs below widen their own permissions (job level) where they need to.
+permissions:
+  contents: read
 
 jobs:
   build-dilv-windows:
     runs-on: windows-latest
+    timeout-minutes: 120
+
+    # Build job: read-only, no token kept in .git/config, no way to attest or publish. Attesting runs in the attest-dilv-windows job and the
+    # Release upload in the upload-dilv-windows job below: each downloads this job's artifact and re-checks its sums (review R1 M5, R2 L-3).
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.get_version.outputs.version }}
 
     steps:
+    - name: Do not convert line endings at checkout
+      # windows-latest's Git for Windows has core.autocrlf=true, so every submodule file is written with CRLF. The outer repo is
+      # pinned to LF by .gitattributes, but the submodules have none, and the MSYS2 git that runs `git describe --dirty` has no autocrlf:
+      # it reads every CRLF file in all four submodules as modified, and stamped v4.6.0 "-dirty". LF at checkout agrees for both gits.
+      shell: bash
+      run: git config --global core.autocrlf false
+
     - name: Checkout code
-      uses: actions/checkout@v7
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
+        # A release is built from its tag, whether the tag push or a dispatch with build_ref started the run (v4.6.0, 11 Dec)
+        ref: ${{ inputs.build_ref && format('refs/tags/{0}', inputs.build_ref) || github.ref }}
         submodules: recursive
+        persist-credentials: false
+
+    - name: Extract version from tag
+      # Fails (before any build time is spent) when a tag-ref run carries a build_ref for a DIFFERENT version, and when a tag push
+      # is not a release-format tag. A dev build (no tag, no build_ref) is stamped dev-<first 12 of the commit>, never an old
+      # release number (review R1 H1, H3).
+      id: get_version
+      shell: bash
+      env:
+        BUILD_REF: ${{ inputs.build_ref }}
+      run: |
+        set -euo pipefail
+        TAG_RE='^v[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?(-[A-Za-z0-9.]+)?$'
+        if [[ $GITHUB_REF == refs/tags/* && -n "$BUILD_REF" && "$BUILD_REF" != "$GITHUB_REF_NAME" ]]; then
+          echo "::error::this run is on tag $GITHUB_REF_NAME but build_ref is '$BUILD_REF': a tag-ref run builds its own tag only"
+          exit 1
+        fi
+        if [ -n "$BUILD_REF" ]; then
+          VERSION=$BUILD_REF
+        elif [[ $GITHUB_REF == refs/tags/* ]]; then
+          VERSION=$GITHUB_REF_NAME
+        else
+          VERSION="dev-${GITHUB_SHA:0:12}"
+        fi
+        if [ "$GITHUB_EVENT_NAME" = "push" ] && ! [[ $VERSION =~ $TAG_RE ]]; then
+          echo "::error::tag '$VERSION' is not a release tag (vMAJOR.MINOR.PATCH[.HOTFIX][-suffix])"
+          exit 1
+        fi
+        [[ $VERSION =~ ^[A-Za-z0-9._-]+$ ]] || { echo "::error::version '$VERSION' has characters outside A-Za-z0-9._-"; exit 1; }
+        echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+        echo "Detected version: $VERSION"
 
     - name: Set up MSYS2
-      uses: msys2/setup-msys2@v2
+      uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2.34.0
       with:
         update: true
         install: >-
           mingw-w64-x86_64-gcc
           mingw-w64-x86_64-make
-          mingw-w64-x86_64-leveldb
           mingw-w64-x86_64-openssl
           mingw-w64-x86_64-cmake
           mingw-w64-x86_64-miniupnpc
           mingw-w64-x86_64-gmp
+          mingw-w64-x86_64-boost
           git
           make
+
+    - name: Build LevelDB 1.23 from pinned source
+      # MSYS2 removed mingw-w64-x86_64-leveldb from the mingw64 repo in Oct 2026.
+      # This rebuilds the library the v4.5.2 release shipped (upstream tag 1.23 at
+      # a pinned commit, no snappy) and installs it into /mingw64, so the Makefile
+      # and the packaging script use it unchanged and the node keeps the same
+      # on-disk table format. The script verifies the commit and the DLL imports.
+      shell: msys2 {0}
+      run: bash scripts/build-leveldb-windows.sh /mingw64 "$(cygpath -u "$RUNNER_TEMP")/leveldb-1.23" 4
 
     - name: Build RandomX (for shared Makefile compatibility)
       shell: msys2 {0}
       run: |
-        cd depends/randomx
-        mkdir -p build-windows
-        cd build-windows
-        cmake -G "MinGW Makefiles" -DCMAKE_BUILD_TYPE=Release ..
-        mingw32-make -j4
+        # Out of the submodule tree: depends/randomx/build-windows is not in RandomX's .gitignore, so building there left an
+        # untracked directory in the submodule and `git describe --dirty` stamped "-dirty". The Makefile reads the same path (WIN_DEPS_BUILD_ROOT).
+        cmake -G "MinGW Makefiles" -DCMAKE_BUILD_TYPE=Release -S depends/randomx -B deps-build/windows/randomx
+        mingw32-make -C deps-build/windows/randomx -j4
 
     - name: Build dilv-node
       shell: msys2 {0}
       run: |
+        # Fail before building if the compile flags lost -O2 / stack protector / fortify (measured, not assumed).
+        bash scripts/check_release_compile_flags.sh --self-test
+        MAKE=mingw32-make bash scripts/check_release_compile_flags.sh
         mingw32-make dilv-node check-wallet-balance -j4
 
-    - name: Extract version from tag
-      id: get_version
-      shell: bash
+    - name: Consensus security test suites + no-test-hooks proof (BLOCKING — before any packaging/upload)
+      # Mirrors build-dilv-linux.yml: tag builds previously ran ZERO tests on this
+      # platform, so a Windows release could be packaged and uploaded from a
+      # tree whose connect-path validator, VDF verify, malleability gate or
+      # reorg cap were broken. Builds the Boost aggregate and runs the roster's
+      # `boost:` security suites PER-SUITE (single-sourced from
+      # scripts/run_test_suites.sh --list-boost, so the gated set cannot drift
+      # from the roster; per-suite because the whole-aggregate run hangs on
+      # Windows). Then `make check-no-test-hooks` proves via nm that the
+      # PRODUCTION binary carries no CChainState test-override setter (the
+      # DILITHION_TEST_HOOKS seam lives only in test_dilithion's chain object).
+      # Any failure fails the job here, before package / clean-room / upload.
+      shell: msys2 {0}
       run: |
-        if [[ $GITHUB_REF == refs/tags/* ]]; then
-          VERSION=${GITHUB_REF#refs/tags/}
-        else
-          VERSION="v1.0.0"
-        fi
-        echo "version=$VERSION" >> $GITHUB_OUTPUT
-        echo "Detected version: $VERSION"
+        mingw32-make test_dilithion -j4
+        SUITES="$(bash scripts/run_test_suites.sh --list-boost fast)"
+        [ -n "$SUITES" ] || { echo "ERROR: --list-boost produced no suites (roster parse error?)"; exit 1; }
+        rc=0
+        for s in $SUITES; do
+          echo "::group::test_dilithion --run_test=$s"
+          if ! timeout 900 ./test_dilithion.exe --run_test="$s" --report_level=short --log_level=error; then
+            echo "::error::security suite FAILED: $s"; rc=1
+          fi
+          echo "::endgroup::"
+        done
+        mingw32-make check-no-test-hooks NODE_BIN=dilv-node || { echo "::error::production dilv-node binary contains a CChainState test-override setter"; rc=1; }
+        exit $rc
+
+    - name: Checkout the release check scripts from this workflow's own commit
+      # A dispatch with build_ref checks out the TAG, whose tree may predate the scripts. This sparse copy of the
+      # workflow's own commit goes in .release-tools AFTER the build, so it cannot touch the stamp (untracked, not --dirty).
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        ref: ${{ github.sha }}
+        path: .release-tools
+        sparse-checkout: .github/scripts
+        persist-credentials: false
+
+    - name: Assert no tracked file is modified by the build (BLOCKING)
+      # `git describe --dirty` stamps the binary "-dirty" when the build leaves ANY file in the repo or a submodule modified or
+      # untracked (v4.6.0 Windows builds, 11 Dec 2026). Runs on EVERY build, release or dev: it has no `if`.
+      shell: msys2 {0}
+      run: bash .release-tools/.github/scripts/assert_clean_tree.sh
+
+    - name: Assert binary version stamp matches release tag (BLOCKING)
+      # Proves the stamp by VALUE: version.stamp == tag, the binary is newer than version.o and carries GetVersionString,
+      # and version.o linked into a three-line program returns the tag (.github/scripts/assert_version_stamp.sh).
+      # Runs on EVERY release path: a tag push, or a dispatch with build_ref (checked by check_release_blocking_steps.py). Blocks upload.
+      if: startsWith(github.ref, 'refs/tags/') || inputs.build_ref
+      shell: msys2 {0}
+      env:
+        VERSION: ${{ steps.get_version.outputs.version }}
+      run: bash .release-tools/.github/scripts/assert_version_stamp.sh dilv-node.exe "$VERSION"
 
     - name: Package Windows Release
       shell: msys2 {0}
@@ -80,10 +192,18 @@ jobs:
       run: |
         set -e
         RELEASE_NAME="dilv-${VERSION}-mainnet-windows-x64"
-        PKG="releases/${RELEASE_NAME}"
+        # Test the SHIPPED archive, not the folder it was made from: extract the .zip into a fresh folder and run that (review R2 L-7).
+        ZIP="releases/${RELEASE_NAME}.zip"
+        [ -f "${ZIP}" ] || { echo "CLEAN-ROOM FAIL: ${ZIP} was not built"; exit 1; }
+        PKG=$(mktemp -d)
+        powershell.exe -NoProfile -Command "Expand-Archive -LiteralPath '$(cygpath -w "${ZIP}")' -DestinationPath '$(cygpath -w "${PKG}")'" || { echo "CLEAN-ROOM FAIL: could not extract ${ZIP}"; exit 1; }
         BIN="dilv-node.exe"
-        # Manifest assertion: exe + a couple of key DLLs present.
-        for f in "${BIN}" libstdc++-6.dll libssl-3-x64.dll; do
+        # Manifest assertion: exe + key DLLs present. The libssl DLL name follows the
+        # OpenSSL major the build linked (libssl-3-x64.dll, libssl-4-x64.dll), so it
+        # is read from the exe's imports rather than named here.
+        SSL_DLL=$(objdump -p "${PKG}/${BIN}" | awk '/DLL Name/ {print $3}' | grep -i -E '^libssl-[0-9]+(-x64)?\.dll$' || true)
+        [ -n "${SSL_DLL}" ] || { echo "CLEAN-ROOM FAIL: ${BIN} imports no libssl DLL"; exit 1; }
+        for f in "${BIN}" libstdc++-6.dll libleveldb.dll "${SSL_DLL}"; do
           [ -f "${PKG}/${f}" ] || { echo "CLEAN-ROOM FAIL: missing ${f} in package"; exit 1; }
         done
         # System DLL allowlist (case-insensitive). Anything imported but not on
@@ -92,38 +212,145 @@ jobs:
         FAIL=0
         echo "PE imports for ${BIN}:"
         objdump -p "${PKG}/${BIN}" | grep -i 'DLL Name' | awk '{print $3}' | while read -r dll; do echo "  $dll"; done
-        for dll in $(objdump -p "${PKG}/${BIN}" | grep -i 'DLL Name' | awk '{print $3}'); do
-          lc=$(echo "$dll" | tr 'A-Z' 'a-z')
-          case "$SYS_DLLS" in
-            *" $lc "*) ;;  # system DLL, fine
-            *)
-              if [ ! -f "${PKG}/${dll}" ]; then
-                echo "CLEAN-ROOM FAIL: imported DLL not bundled and not system: $dll"
-                FAIL=1
-              fi
-              ;;
-          esac
+        # Check the exe AND every bundled DLL: a bundled DLL (libleveldb.dll is built
+        # in this workflow) can import a DLL that the exe itself does not.
+        for mod in "${PKG}/${BIN}" "${PKG}"/*.dll; do
+          for dll in $(objdump -p "$mod" | grep -i 'DLL Name' | awk '{print $3}'); do
+            lc=$(echo "$dll" | tr 'A-Z' 'a-z')
+            case "$SYS_DLLS" in
+              *" $lc "*) ;;  # system DLL, fine
+              *)
+                case "$lc" in api-ms-win-*|ext-ms-*) continue ;; esac  # Windows API sets
+                if [ ! -f "${PKG}/${dll}" ]; then
+                  echo "CLEAN-ROOM FAIL: $(basename "$mod") imports $dll, which is neither bundled nor a system DLL"
+                  FAIL=1
+                fi
+                ;;
+            esac
+          done
         done
         [ "$FAIL" -eq 0 ] || exit 1
         # Must actually start (prints usage banner; --help/--version exit non-zero by design).
         cd "${PKG}"
         out=$(timeout 20 ./"${BIN}" --help 2>&1 || true)
-        echo "$out" | head -3
+        printf '%s\n' "$out" | sed -n '1,3p'
         # Assert on the post-main() banner only the RUNNING exe prints; a "loading shared
         # libraries"/path error echoes the exe name (contains "dilv") and must NOT count as start.
-        echo "$out" | grep -q "Quantum-Resistant VDF Payment Chain" || { echo "CLEAN-ROOM FAIL: exe did not start (no post-main banner)"; exit 1; }
+        case "$out" in *"Quantum-Resistant VDF Payment Chain"*) ;; *) echo "CLEAN-ROOM FAIL: exe did not start (no post-main banner)"; exit 1 ;; esac
         echo "CLEAN-ROOM PASS"
 
+    - name: Write SHA256SUMS for this job's release asset
+      # One line per asset: <64 lowercase hex><two spaces><file name>, written explicitly with printf (MSYS2's sha256sum writes
+      # `<hex> *name`, which release-assemble rejects, review R1 M1). The sums file goes into the workflow artifact only, not the Release:
+      # the publish job re-checks it against the asset, and release-assemble merges the six into one SHA256SUMS.txt.
+      shell: msys2 {0}
+      env:
+        VERSION: ${{ steps.get_version.outputs.version }}
+      run: |
+        set -euo pipefail
+        cd releases
+        f="dilv-${VERSION}-mainnet-windows-x64.zip"
+        h=$(sha256sum < "$f" | cut -d' ' -f1)
+        [[ $h =~ ^[0-9a-f]{64}$ ]] || { echo "ERROR: bad digest '$h' for $f"; exit 1; }
+        printf '%s  %s\n' "$h" "$f" > SHA256SUMS-windows-dilv.txt
+        cat SHA256SUMS-windows-dilv.txt
+
     - name: Upload artifact
-      uses: actions/upload-artifact@v7
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: dilv-${{ steps.get_version.outputs.version }}-mainnet-windows-x64
-        path: releases/dilv-${{ steps.get_version.outputs.version }}-mainnet-windows-x64.zip
+        if-no-files-found: error
+        path: |
+          releases/dilv-${{ steps.get_version.outputs.version }}-mainnet-windows-x64.zip
+          releases/SHA256SUMS-windows-dilv.txt
+
+  attest-dilv-windows:
+    # Attest only: runs on a release path, after the whole build job (version, clean-tree, smoke and the tests) passed. It holds
+    # id-token + attestations and NO contents: write, and runs first-party actions only, so no third-party code can mint an OIDC
+    # token or attest bytes under this workflow's identity (review R2 L-3). It checks out nothing.
+    needs: build-dilv-windows
+    if: startsWith(github.ref, 'refs/tags/') || inputs.build_ref
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    env:
+      VERSION: ${{ needs.build-dilv-windows.outputs.version }}
+    steps:
+    - name: Download the build artifact
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        name: dilv-${{ needs.build-dilv-windows.outputs.version }}-mainnet-windows-x64
+        path: dist
+
+    - name: Re-check the per-job sums against the downloaded files
+      # The sums file the build job wrote must be exactly one line for the asset, and must match the asset's bytes now.
+      run: |
+        set -euo pipefail
+        cd dist
+        asset="dilv-${VERSION}-mainnet-windows-x64.zip"
+        sums="SHA256SUMS-windows-dilv.txt"
+        set -- *
+        [ "$#" -eq 2 ] && [ -f "$asset" ] && [ -f "$sums" ] || { echo "ERROR: dist must hold exactly $asset and $sums"; ls -l; exit 1; }
+        h=$(sha256sum < "$asset" | cut -d' ' -f1)
+        want=$(printf '%s  %s' "$h" "$asset")
+        got=$(cat "$sums")
+        [ "$got" = "$want" ] || { echo "ERROR: $sums does not match $asset"; echo "want: $want"; echo "got:  $got"; exit 1; }
+        echo "per-job sums match: $want"
+
+    - name: Attest build provenance of the release asset (keyless)
+      uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+      with:
+        subject-path: |
+          dist/dilv-${{ needs.build-dilv-windows.outputs.version }}-mainnet-windows-x64.zip
+          dist/SHA256SUMS-windows-dilv.txt
+
+  upload-dilv-windows:
+    # Upload only: after the attest job passed, on a tag push to the public repository only. It holds contents: write and NO id-token
+    # or attestations, so the third-party release action never holds an OIDC token (review R2 L-3). It re-downloads the same
+    # artifact by name and re-checks its sums before uploading. It checks out nothing.
+    needs: [build-dilv-windows, attest-dilv-windows]
+    if: github.event_name == 'push' && github.repository == 'dilithion/dilithion' && startsWith(github.ref, 'refs/tags/v') && !startsWith(github.ref_name, 'v0-rehearsal-')
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.build-dilv-windows.outputs.version }}
+    steps:
+    - name: Download the build artifact
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        name: dilv-${{ needs.build-dilv-windows.outputs.version }}-mainnet-windows-x64
+        path: dist
+
+    - name: Re-check the per-job sums against the downloaded files
+      # The sums file the build job wrote must be exactly one line for the asset, and must match the asset's bytes now.
+      run: |
+        set -euo pipefail
+        cd dist
+        asset="dilv-${VERSION}-mainnet-windows-x64.zip"
+        sums="SHA256SUMS-windows-dilv.txt"
+        set -- *
+        [ "$#" -eq 2 ] && [ -f "$asset" ] && [ -f "$sums" ] || { echo "ERROR: dist must hold exactly $asset and $sums"; ls -l; exit 1; }
+        h=$(sha256sum < "$asset" | cut -d' ' -f1)
+        want=$(printf '%s  %s' "$h" "$asset")
+        got=$(cat "$sums")
+        [ "$got" = "$want" ] || { echo "ERROR: $sums does not match $asset"; echo "want: $want"; echo "got:  $got"; exit 1; }
+        echo "per-job sums match: $want"
 
     - name: Upload to release (if tag)
-      if: startsWith(github.ref, 'refs/tags/')
-      uses: softprops/action-gh-release@v3
+      # Only a real tag push on the public repository writes a Release; a dispatch, a re-run of a dispatch and the private
+      # rehearsal never do. The Release gets the asset only: the per-job sums stay in the workflow artifact (review R1 H1, M4).
+      if: github.event_name == 'push' && github.repository == 'dilithion/dilithion' && startsWith(github.ref, 'refs/tags/v') && !startsWith(github.ref_name, 'v0-rehearsal-')
+      uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
       with:
-        files: releases/dilv-${{ steps.get_version.outputs.version }}-mainnet-windows-x64.zip
+        draft: true
+        fail_on_unmatched_files: true
+        overwrite_files: false
+        files: |
+          dist/dilv-${{ needs.build-dilv-windows.outputs.version }}-mainnet-windows-x64.zip
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

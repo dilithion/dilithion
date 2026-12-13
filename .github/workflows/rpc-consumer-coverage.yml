@@ -1,0 +1,74 @@
+name: RPC consumer coverage
+
+# Fails when a real consumer calls an RPC method the credential it actually uses
+# cannot reach.
+#
+# This exists because C-15 (2026-08-19) passed a 7-point security check on all 8
+# production daemons -- every check correct -- and still took four public
+# explorer pages dark. The checks tested the NODE; nothing tested the things that
+# CONSUME it, and the break was in methods that were never in the permission map
+# to audit in the first place.
+#
+# See docs/RPC-CONSUMER-INVENTORY.md.
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'src/rpc/permissions.cpp'
+      - 'src/rpc/permissions.h'
+      - 'src/rpc/server.cpp'
+      - 'scripts/rpc_consumer_inventory.json'
+      - 'scripts/check_rpc_consumer_coverage.py'
+      - '.github/workflows/rpc-consumer-coverage.yml'
+  push:
+    branches:
+      - main
+    paths:
+      - 'src/rpc/permissions.cpp'
+      - 'src/rpc/permissions.h'
+      - 'src/rpc/server.cpp'
+      - 'scripts/rpc_consumer_inventory.json'
+      - 'scripts/check_rpc_consumer_coverage.py'
+
+# Least privilege: read-only by default. The jobs below widen their own permissions (job level) where they need to.
+permissions:
+  contents: read
+
+jobs:
+  consumer-coverage:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.11'
+
+      # No pip install: the checker is standard library only, deliberately, so
+      # this gate cannot be broken by a dependency change.
+      - name: Check RPC consumer coverage
+        run: python scripts/check_rpc_consumer_coverage.py
+
+      # A guard that cannot go red is not a guard. Recreate the exact C-16
+      # outage (drop the getconnectioncount mapping) and require the checker to
+      # FAIL. If this step ever passes, the checker has stopped detecting the
+      # very defect it was written for.
+      - name: Verify the guard can actually fail
+        run: |
+          cp src/rpc/permissions.cpp /tmp/permissions.pristine
+          sed -i '/m_methodPermissions\["getconnectioncount"\]/d' src/rpc/permissions.cpp
+          if python scripts/check_rpc_consumer_coverage.py > /tmp/mutant.log 2>&1; then
+            echo "::error::Guard did NOT fail with the getconnectioncount mapping removed."
+            echo "The checker has stopped detecting the C-16 defect it exists to catch."
+            cat /tmp/mutant.log
+            cp /tmp/permissions.pristine src/rpc/permissions.cpp
+            exit 1
+          fi
+          echo "Guard correctly failed on the injected defect."
+          cp /tmp/permissions.pristine src/rpc/permissions.cpp
+          # Restore verified by content, not by exit status.
+          cmp -s src/rpc/permissions.cpp /tmp/permissions.pristine \
+            || { echo "::error::restore failed"; exit 1; }

@@ -6,6 +6,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <functional>
 #include <mutex>
 #include <thread>
@@ -147,6 +148,11 @@ private:
     std::thread m_thread;
     std::atomic<bool> m_running{false};
     std::atomic<bool> m_shutdown{false};
+    // Interruptible sleep: Stop() sets m_shutdown under m_wait_mutex and notifies,
+    // so the thread wakes at once instead of finishing a CHECK_INTERVAL_MS sleep.
+    // INVARIANT: every writer that sets m_shutdown holds m_wait_mutex and notifies m_wait_cv.
+    std::mutex m_wait_mutex;
+    std::condition_variable m_wait_cv;
 
     // Configuration
     size_t m_memory_limit{2ULL * 1024 * 1024 * 1024};  // Default 2GB

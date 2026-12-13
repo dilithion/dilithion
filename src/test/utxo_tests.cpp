@@ -25,14 +25,19 @@
 #include <primitives/transaction.h>
 #include <primitives/block.h>
 #include <consensus/validation.h>
+#include <consensus/connect_checks.h>
+#include <test/connect_checks_test_util.h>  // five-argument ConnectBlockChecks (verdict only)
 #include <amount.h>
 #include <uint256.h>
 #include <crypto/sha3.h>
 
 #include <vector>
+#include <stdexcept>
 #include <memory>
 #include <cstring>
 #include <filesystem>
+#include <leveldb/db.h>
+#include <leveldb/options.h>
 
 BOOST_AUTO_TEST_SUITE(utxo_tests)
 
@@ -562,6 +567,19 @@ BOOST_AUTO_TEST_CASE(utxo_reorg_handling) {
     std::vector<CTransactionRef> transactions = {coinbase, spending};
     CBlock block = CreateTestBlock(transactions, 2);
 
+    // C-R3 INVERSION: the low-level UTXO mutator ApplyBlock still ACCEPTS this
+    // garbage-signature spend (it only checks input existence / dup-txid); that
+    // is exactly the connect-path gap. The new unified connect-path validator
+    // ConnectBlockChecks — the gate ConnectTip now runs BEFORE ApplyBlock —
+    // REJECTS the same block for an invalid ML-DSA signature. (The spend is
+    // value-valid 100 -> 90, so the rejection is attributable to the signature.)
+    {
+        std::string ccError;
+        BOOST_CHECK_MESSAGE(
+            !ConnectBlockChecks(block, utxo, 2, /*fVerifyScripts=*/true, ccError),
+            "connect-path validator must reject the garbage-signature spend");
+    }
+
     BOOST_CHECK(utxo.ApplyBlock(block, 2, block.GetHash()));
 
     // After applying: prev_out should be spent, new outputs should exist
@@ -899,5 +917,260 @@ BOOST_AUTO_TEST_CASE(utxo_foreach_iterator) {
     utxo.Close();
     CleanupTestUTXOSet(path);
 }
+
+/**
+ * ForEach releases its leveldb iterator when the callback THROWS.
+ *
+ * The scan holds a leveldb iterator for its whole run. If it is released by
+ * hand after the loop, an exception out of the caller's callback skips the
+ * release, and the iterator outlives the scan. Closing the database then
+ * destroys a leveldb::DB that still has a live iterator, which leveldb itself
+ * asserts against ("~VersionSet: dummy_versions_.next_ == &dummy_versions_",
+ * SIGABRT) in a build that keeps its assertions (the distribution package that
+ * CI installs). The control is therefore the Close() that follows each throw:
+ * with the iterator leaked the process aborts there, with it owned the close is
+ * clean. A build whose leveldb has no such assertion cannot show the leak
+ * through this test; the source guard check-leveldb-iterator-ownership covers
+ * that case.
+ *
+ * Mutation: own the iterator by a raw pointer again, deleted by hand on the
+ * normal ends only => the first Close() after a throw aborts => RED (Linux).
+ */
+BOOST_AUTO_TEST_CASE(utxo_foreach_releases_iterator_when_callback_throws) {
+    const std::string path = (std::filesystem::temp_directory_path() /
+        ("utxo_foreach_throw_" + std::to_string(time(nullptr)))).string();
+    std::filesystem::create_directories(path);
+
+    const size_t count = 5;
+    // Throw on the first entry, in the middle, and on the last one.
+    const size_t throw_at[] = {1, 3, count};
+    for (size_t target : throw_at) {
+        CUTXOSet utxo;
+        BOOST_REQUIRE(utxo.Open(path, true));
+        if (target == throw_at[0]) {
+            for (size_t i = 0; i < count; i++) {
+                COutPoint outpoint(MakeTestHash(static_cast<uint8_t>(0xC0 + i)), 0);
+                std::vector<uint8_t> scriptPubKey(25, static_cast<uint8_t>(i));
+                CTxOut txout((i + 1) * COIN, scriptPubKey);
+                BOOST_REQUIRE(utxo.AddUTXO(outpoint, txout, 100 + i, false));
+            }
+            BOOST_REQUIRE(utxo.Flush());
+        }
+
+        size_t seen = 0;
+        BOOST_CHECK_THROW(
+            utxo.ForEach([&](const COutPoint&, const CUTXOEntry&) -> bool {
+                if (++seen == target) throw std::runtime_error("injected callback failure");
+                return true;
+            }),
+            std::runtime_error);
+        BOOST_CHECK_EQUAL(seen, target);
+
+        // The set is still usable after the throw: a full scan sees every entry.
+        size_t after = 0;
+        utxo.ForEach([&](const COutPoint&, const CUTXOEntry&) { ++after; return true; });
+        BOOST_CHECK_EQUAL(after, count);
+
+        // Destroys the leveldb::DB: aborts here if a scan left an iterator behind.
+        utxo.Close();
+        BOOST_CHECK(!utxo.IsOpen());
+    }
+
+    CleanupTestUTXOSet(path);
+}
+
+// ============================================================================
+// CON-21(b): a failed ApplyBlock must not leave its half-applied `stats` behind.
+// ============================================================================
+//
+// ApplyBlock mutates the in-memory `stats` per transaction and has several
+// `return false` exits before the batch commit. Close(), Flush() and the next
+// successful block's batch all persist that struct, so without a rollback a
+// rejected block permanently corrupts the on-disk counters. The tests compare the
+// SAME instance, and a fresh instance opened on the same path, to the baseline.
+
+namespace {
+
+struct FailedApplyFixture {
+    CUTXOSet utxo;
+    std::string path;
+    COutPoint prev_out;
+    CUTXOStats baseline;
+
+    FailedApplyFixture() {
+        static int n = 0;
+        path = (std::filesystem::temp_directory_path() /
+                ("utxo_con21b_" + std::to_string(time(nullptr)) + "_" + std::to_string(n++)))
+                   .string();
+        std::filesystem::create_directories(path);
+        BOOST_REQUIRE(utxo.Open(path, true));
+        BOOST_REQUIRE(utxo.IsOpen());
+        prev_out = COutPoint(MakeTestHash(0x71), 0);
+        std::vector<uint8_t> scriptPubKey(25, 0xFF);
+        CTxOut prev_txout(100 * COIN, scriptPubKey);
+        BOOST_REQUIRE(utxo.AddUTXO(prev_out, prev_txout, 1, false));
+        BOOST_REQUIRE(utxo.Flush());
+        baseline = utxo.GetStats();
+        BOOST_REQUIRE_EQUAL(baseline.nUTXOs, 1u);
+        BOOST_REQUIRE_EQUAL(baseline.nTotalAmount, 100 * COIN);
+    }
+    ~FailedApplyFixture() {
+        utxo.Close();  // close first: Close() persists stats into the directory
+        CleanupTestUTXOSet(path);
+    }
+
+    void CheckStatsAre(const CUTXOStats& want, const char* what) {
+        const CUTXOStats got = utxo.GetStats();
+        BOOST_CHECK_MESSAGE(got.nUTXOs == want.nUTXOs, what << ": nUTXOs " << got.nUTXOs
+                                                            << " != " << want.nUTXOs);
+        BOOST_CHECK_MESSAGE(got.nTotalAmount == want.nTotalAmount,
+                            what << ": nTotalAmount " << got.nTotalAmount << " != " << want.nTotalAmount);
+        BOOST_CHECK_MESSAGE(got.nHeight == want.nHeight, what << ": nHeight " << got.nHeight
+                                                              << " != " << want.nHeight);
+    }
+};
+
+} // namespace
+
+// AC-21: a block whose LAST transaction spends a missing input fails after the
+// earlier transactions already mutated `stats`; stats must be the baseline again,
+// in memory and as read back from disk after Close()/Open().
+BOOST_AUTO_TEST_CASE(utxo_apply_block_failed_apply_restores_stats_mid_block_input_missing) {
+    FailedApplyFixture f;
+
+    CTransactionRef coinbase = CreateTestTransaction({}, {50 * COIN}, true, 2);
+    CTransactionRef spends_real = CreateTestTransaction({f.prev_out}, {90 * COIN}, false);
+    CTransactionRef spends_missing =
+        CreateTestTransaction({COutPoint(MakeTestHash(0x99), 0)}, {10 * COIN}, false);
+    CBlock block = CreateTestBlock({coinbase, spends_real, spends_missing}, 2);
+
+    BOOST_REQUIRE(!f.utxo.ApplyBlock(block, 2, block.GetHash()));
+    f.CheckStatsAre(f.baseline, "after failed ApplyBlock");
+
+    f.utxo.Close();
+    CUTXOSet fresh;
+    BOOST_REQUIRE(fresh.Open(f.path, false));
+    const CUTXOStats disk = fresh.GetStats();
+    fresh.Close();
+    BOOST_CHECK_EQUAL(disk.nUTXOs, f.baseline.nUTXOs);
+    BOOST_CHECK_EQUAL(disk.nTotalAmount, f.baseline.nTotalAmount);
+    BOOST_CHECK_EQUAL(disk.nHeight, f.baseline.nHeight);
+}
+
+// AC-22: every failure exit restores, not just one. Duplicate-txid exit (after a
+// mutating transaction) and the deserialize exit.
+BOOST_AUTO_TEST_CASE(utxo_apply_block_failed_apply_restores_stats_missing_input_and_duplicate_txid_exits) {
+    FailedApplyFixture f;
+
+    // Duplicate txid: tx2 is byte-identical to tx1, so the duplicate guard returns
+    // false AFTER tx1 spent prev_out and created its output.
+    {
+        CTransactionRef coinbase = CreateTestTransaction({}, {50 * COIN}, true, 3);
+        CTransactionRef spend = CreateTestTransaction({f.prev_out}, {90 * COIN}, false);
+        CBlock block = CreateTestBlock({coinbase, spend, spend}, 3);
+        BOOST_REQUIRE(!f.utxo.ApplyBlock(block, 3, block.GetHash()));
+        f.CheckStatsAre(f.baseline, "duplicate-txid exit");
+    }
+
+    // Deserialize exit (before any mutation): still the baseline.
+    {
+        CBlock block = CreateTestBlock({CreateTestTransaction({}, {50 * COIN}, true, 4)}, 4);
+        block.vtx = {0x05, 0xFF};
+        BOOST_REQUIRE(!f.utxo.ApplyBlock(block, 4, block.GetHash()));
+        f.CheckStatsAre(f.baseline, "deserialize exit");
+    }
+
+    // A rejected block does not poison a following good block: stats after the
+    // good block equal baseline + that block's own deltas only.
+    {
+        CTransactionRef coinbase = CreateTestTransaction({}, {50 * COIN}, true, 5);
+        CBlock good = CreateTestBlock({coinbase}, 5);
+        BOOST_REQUIRE(f.utxo.ApplyBlock(good, 5, good.GetHash()));
+        CUTXOStats want = f.baseline;
+        want.nUTXOs += 1;
+        want.nTotalAmount += 50 * COIN;
+        want.nHeight = 5;
+        f.CheckStatsAre(want, "good block after rejected blocks");
+    }
+}
+
+// UndoBlock has the same eager-stats shape as ApplyBlock: step 3a decrements `stats`
+// per output before step 3b's early returns. A failed undo must leave the baseline,
+// in memory and as read back from disk. The failure is a structurally short undo
+// record with a valid checksum (spentCount = 1, no entries), written straight into
+// the database between a Close and an Open.
+BOOST_AUTO_TEST_CASE(utxo_undo_block_failed_undo_restores_stats) {
+    FailedApplyFixture f;
+
+    CTransactionRef coinbase = CreateTestTransaction({}, {50 * COIN}, true, 2);
+    CTransactionRef spend = CreateTestTransaction({f.prev_out}, {90 * COIN}, false);
+    CBlock block = CreateTestBlock({coinbase, spend}, 2);
+    const uint256 blockHash = block.GetHash();
+    BOOST_REQUIRE(f.utxo.ApplyBlock(block, 2, blockHash));
+    const CUTXOStats afterApply = f.utxo.GetStats();
+    BOOST_REQUIRE_EQUAL(afterApply.nUTXOs, 2u);
+    f.utxo.Close();
+
+    {
+        leveldb::DB* raw = nullptr;
+        leveldb::Options o;
+        o.create_if_missing = false;
+        BOOST_REQUIRE(leveldb::DB::Open(o, f.path, &raw).ok());
+        std::unique_ptr<leveldb::DB> db(raw);
+        std::string key = "undo_";
+        key.append(reinterpret_cast<const char*>(blockHash.data), 32);
+        std::string existing;
+        BOOST_REQUIRE(db->Get(leveldb::ReadOptions(), key, &existing).ok());
+        std::string payload(4, '\0');
+        const uint32_t spentCount = 1;
+        std::memcpy(&payload[0], &spentCount, 4);
+        uint8_t sum[32];
+        SHA3_256(reinterpret_cast<const uint8_t*>(payload.data()), payload.size(), sum);
+        payload.append(reinterpret_cast<const char*>(sum), 32);
+        BOOST_REQUIRE(db->Put(leveldb::WriteOptions(), key, payload).ok());
+    }
+    BOOST_REQUIRE(f.utxo.Open(f.path, false));
+    f.CheckStatsAre(afterApply, "reopened before the undo");
+
+    BOOST_REQUIRE(!f.utxo.UndoBlock(block, blockHash));
+    f.CheckStatsAre(afterApply, "after failed UndoBlock");
+
+    f.utxo.Close();
+    CUTXOSet fresh;
+    BOOST_REQUIRE(fresh.Open(f.path, false));
+    const CUTXOStats disk = fresh.GetStats();
+    fresh.Close();
+    BOOST_CHECK_EQUAL(disk.nUTXOs, afterApply.nUTXOs);
+    BOOST_CHECK_EQUAL(disk.nTotalAmount, afterApply.nTotalAmount);
+    BOOST_CHECK_EQUAL(disk.nHeight, afterApply.nHeight);
+    // The fixture destructor closes f.utxo again (a no-op once closed).
+    BOOST_REQUIRE(f.utxo.Open(f.path, false));
+}
+
+// AC-23: a successful ApplyBlock updates stats exactly as before the guard.
+BOOST_AUTO_TEST_CASE(utxo_apply_block_success_stats_unchanged_by_guard) {
+    FailedApplyFixture f;
+
+    CTransactionRef coinbase = CreateTestTransaction({}, {50 * COIN}, true, 2);
+    CTransactionRef spend = CreateTestTransaction({f.prev_out}, {90 * COIN}, false);
+    CBlock block = CreateTestBlock({coinbase, spend}, 2);
+    BOOST_REQUIRE(f.utxo.ApplyBlock(block, 2, block.GetHash()));
+
+    CUTXOStats want;
+    want.nUTXOs = 2;                       // seed(1) + coinbase(+1) - spent(-1) + new(+1)
+    want.nTotalAmount = 50 * COIN + 90 * COIN;
+    want.nHeight = 2;
+    f.CheckStatsAre(want, "after successful ApplyBlock");
+
+    f.utxo.Close();
+    CUTXOSet fresh;
+    BOOST_REQUIRE(fresh.Open(f.path, false));
+    const CUTXOStats disk = fresh.GetStats();
+    fresh.Close();
+    BOOST_CHECK_EQUAL(disk.nUTXOs, want.nUTXOs);
+    BOOST_CHECK_EQUAL(disk.nTotalAmount, want.nTotalAmount);
+    BOOST_CHECK_EQUAL(disk.nHeight, want.nHeight);
+}
+
 
 BOOST_AUTO_TEST_SUITE_END()

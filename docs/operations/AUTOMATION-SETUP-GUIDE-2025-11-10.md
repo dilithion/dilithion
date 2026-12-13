@@ -14,7 +14,7 @@ If you want to run automated backups from your local machine:
 
 ```bash
 # Navigate to project directory
-cd /c/Users/will/dilithion
+cd <repo>
 
 # Run automation setup script
 ./scripts/setup-automation-2025-11-10.sh
@@ -90,7 +90,7 @@ grep "2025-11-10" corpus-backup.log
 crontab -l
 
 # You should see:
-# 0 0 * * * cd /c/Users/will/dilithion && ./scripts/backup-corpus-2025-11-10.sh >> corpus-backup.log 2>&1
+# 0 0 * * * cd <repo> && ./scripts/backup-corpus-2025-11-10.sh >> corpus-backup.log 2>&1
 ```
 
 ### Check Backup History
@@ -109,7 +109,7 @@ cat corpus_backups/$(ls -1 corpus_backups/ | grep "^20" | sort -r | head -1)/man
 You can always run a backup manually without waiting for the scheduled time:
 
 ```bash
-cd /c/Users/will/dilithion
+cd <repo>
 ./scripts/backup-corpus-2025-11-10.sh
 ```
 
@@ -172,7 +172,7 @@ To remove the automated backup:
 crontab -e
 
 # Delete the line containing:
-# 0 0 * * * cd /c/Users/will/dilithion && ./scripts/backup-corpus-2025-11-10.sh
+# 0 0 * * * cd <repo> && ./scripts/backup-corpus-2025-11-10.sh
 
 # Or remove all cron jobs:
 crontab -r

@@ -69,13 +69,13 @@ Perfect global coverage across 3 continents!
 
 ```bash
 # NYC Node
-ssh -i C:\Users\will\.ssh\id_ed25519 root@134.122.4.164
+ssh -i ~/.ssh/<key> root@134.122.4.164
 
 # London Node
-ssh -i C:\Users\will\.ssh\id_ed25519 root@209.97.177.197
+ssh -i ~/.ssh/<key> root@209.97.177.197
 
 # Singapore Node
-ssh -i C:\Users\will\.ssh\id_ed25519 root@188.166.255.63
+ssh -i ~/.ssh/<key> root@188.166.255.63
 ```
 
 ### Quick Status Check
@@ -260,9 +260,9 @@ vFixedSeeds.push_back(CAddress(CService("188.166.255.63", 18444))); // Singapore
 **Windows PowerShell:**
 ```powershell
 # Check all nodes (run in separate windows or script)
-ssh -i C:\Users\will\.ssh\id_ed25519 root@134.122.4.164 "ps aux | grep dilithion-node"
-ssh -i C:\Users\will\.ssh\id_ed25519 root@209.97.177.197 "ps aux | grep dilithion-node"
-ssh -i C:\Users\will\.ssh\id_ed25519 root@188.166.255.63 "ps aux | grep dilithion-node"
+ssh -i ~/.ssh/<key> root@134.122.4.164 "ps aux | grep dilithion-node"
+ssh -i ~/.ssh/<key> root@209.97.177.197 "ps aux | grep dilithion-node"
+ssh -i ~/.ssh/<key> root@188.166.255.63 "ps aux | grep dilithion-node"
 ```
 
 ### Restart all nodes
@@ -372,7 +372,7 @@ htop
 ## Contact Information
 
 **Droplet Access:**
-- SSH Keys: `C:\Users\will\.ssh\id_ed25519`
+- SSH Keys: `~/.ssh/<key>`
 - Key Name: dilithion-testnet
 
 **Digital Ocean Account:**

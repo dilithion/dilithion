@@ -127,7 +127,7 @@ int64_t NowSecs()
 
 // Promote-to-tried window: addresses with a successful connection in the
 // last 7 days are "recent enough" to skip the new table on import. Mirrors
-// port_phase_1_implementation_plan.md §2.3 step 6.
+// the port's Phase 1 implementation plan, §2.3 step 6.
 constexpr int64_t kPromoteWindowSecs = 7 * 24 * 3600;
 
 }  // anonymous namespace

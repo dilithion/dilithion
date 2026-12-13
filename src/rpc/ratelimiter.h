@@ -4,10 +4,11 @@
 #ifndef DILITHION_RPC_RATELIMITER_H
 #define DILITHION_RPC_RATELIMITER_H
 
-#include <string>
-#include <map>
 #include <chrono>
+#include <functional>
+#include <map>
 #include <mutex>
+#include <string>
 
 /**
  * RPC Rate Limiter
@@ -53,6 +54,12 @@ private:
 
     std::map<std::string, RequestRecord> m_records;
     mutable std::mutex m_mutex;
+    std::function<std::chrono::steady_clock::time_point()>
+        m_testClock;  // test seam; empty in production
+    std::chrono::steady_clock::time_point Now() const
+    {
+        return m_testClock ? m_testClock() : std::chrono::steady_clock::now();
+    }
 
     // RPC-008 FIX: Token bucket configuration (prevents burst DoS)
     static constexpr double TOKEN_BUCKET_CAPACITY = 10.0;    // Max burst: 10 requests instantly
@@ -65,15 +72,28 @@ private:
     static const std::chrono::seconds WINDOW_DURATION;     // 60 seconds
     static const size_t MAX_FAILED_AUTH_ATTEMPTS = 5;     // 5 failed attempts before lockout
 
-    // RPC-006 FIX: Exponential backoff durations
+    // RPC-006 FIX: Exponential backoff base (the MAX and the decay window are
+    // PUBLIC below so the C-13 invariant between them can be machine-pinned).
     static const std::chrono::seconds AUTH_LOCKOUT_BASE;     // 60 seconds (1 minute base)
-    static const std::chrono::seconds AUTH_LOCKOUT_MAX;      // 900 seconds (15 minutes max)
 
     // FIX-013 (RPC-002): Per-method rate limit definitions
     static const std::map<std::string, MethodRateLimit> METHOD_LIMITS;
     static const MethodRateLimit DEFAULT_METHOD_LIMIT;
 
 public:
+    // Auth-lockout policy constants — PUBLIC so the C-13 invariant
+    // (AUTH_FAILURE_DECAY_WINDOW > AUTH_LOCKOUT_MAX) is asserted by a test
+    // rather than trusted to this comment. A decay window shorter than the max
+    // lockout would silently cut active lockouts short and weaken brute-force
+    // defense; that is exactly the comment-enforced-invariant class this
+    // codebase has been bitten by, so it is machine-checked.
+    static const std::chrono::seconds AUTH_LOCKOUT_MAX;           // 900 s (15 min max)
+    // After this much quiet, prior auth failures stop counting. Without decay,
+    // failedAttempts/lockoutCount only ever grow, so a long-lived node
+    // accumulates permanent hair-triggers: one stale request from an IP that
+    // failed months ago re-arms a 15-minute lockout.
+    static const std::chrono::seconds AUTH_FAILURE_DECAY_WINDOW;  // 3600 s (1 hour)
+
     CRateLimiter() = default;
 
     /**
@@ -103,6 +123,16 @@ public:
     bool AllowMethodRequest(const std::string& ipAddress, const std::string& method);
 
     /**
+     * Test seam: replace the clock AllowMethodRequest reads. Install before any
+     * request thread starts (the function object is not synchronised). Empty =
+     * std::chrono::steady_clock::now().
+     */
+    void SetClockForTest(std::function<std::chrono::steady_clock::time_point()> clock)
+    {
+        m_testClock = std::move(clock);
+    }
+
+    /**
      * Record authentication failure from IP
      * Implements exponential backoff after multiple failures
      *
@@ -127,6 +157,19 @@ public:
     bool IsLockedOut(const std::string& ipAddress) const;
 
     /**
+     * C-13 FIX (2026-08-16): is this a loopback address?
+     *
+     * Loopback clients are exempt from the auth LOCKOUT (never from rate
+     * limiting). A process that can reach the node on loopback is already on
+     * the machine and can read the credential from dilithion.conf, so lockout
+     * buys no security there, and a lockout keyed on loopback would
+     * lock out the explorer, the monitor and the forensic scanners together.
+     * Public so callers/tests
+     * can assert the policy directly.
+     */
+    static bool IsLoopbackAddress(const std::string& ipAddress);
+
+    /**
      * Get current request count for IP
      * (for monitoring/debugging)
      *
@@ -134,6 +177,19 @@ public:
      * @return current request count in window
      */
     size_t GetRequestCount(const std::string& ipAddress) const;
+
+    /**
+     * Test/monitoring seam: number of distinct method names
+     * with an active token bucket for this IP. Does NOT create a record —
+     * an IP never seen before reports 0. Used to pin the invariant that an
+     * unrecognised method name never allocates a methodTokens entry (see
+     * CRPCServer::ExecuteBatchRPC, which checks m_handlers before calling
+     * AllowMethodRequest).
+     *
+     * @param ipAddress IP address to check
+     * @return count of methodTokens entries for ipAddress, or 0 if no record exists
+     */
+    size_t GetMethodTokenCount(const std::string& ipAddress) const;
 
     /**
      * Clear old records (periodic cleanup)

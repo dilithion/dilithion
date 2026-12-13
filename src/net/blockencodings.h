@@ -92,6 +92,12 @@ public:
     //! Prefilled transactions (always includes coinbase)
     std::vector<PrefilledTransaction> prefilledtxn;
 
+    //! NETH-1 R2c: set by ProcessCmpctBlockMessage when shortids + prefilled exceed
+    //! the uint16 BIP152 index domain (NetProtocol::BIP152_INDEX_DOMAIN). Only the
+    //! header is then meaningful (lists are left empty); HandleCmpctBlock treats it
+    //! as READ_STATUS_FAILED (full-block getdata, no score). Never set by a sender.
+    bool index_domain_exceeded = false;
+
     /**
      * Calculate short ID for a transaction
      *

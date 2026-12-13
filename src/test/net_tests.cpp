@@ -6,6 +6,8 @@
 #include <net/peers.h>
 #include <net/net.h>
 #include <net/connman.h>
+#include <core/chainparams.h>
+#include <crypto/randomx_hash.h>
 #include <iostream>
 #include <cassert>
 #include <cstring>
@@ -152,61 +154,66 @@ void test_message_creation() {
 void test_peer_manager() {
     std::cout << "Testing peer manager..." << std::endl;
 
-    g_peer_manager = std::make_unique<CPeerManager>();
+    CPeerManager peer_manager;  // local instance: the g_peer_manager global was removed (062af9d2)
 
     // Test adding peers
     NetProtocol::CAddress addr1;
     addr1.SetIPv4(0x7F000001);  // 127.0.0.1
     addr1.port = 8444;
 
-    auto peer1 = g_peer_manager->AddPeer(addr1);
+    auto peer1 = peer_manager.AddPeer(addr1);
     assert(peer1 != nullptr);
     assert(peer1->id == 1);
 
     std::cout << "  ✓ Add peer: " << peer1->ToString() << std::endl;
 
     // Test peer lookup
-    auto peer1_lookup = g_peer_manager->GetPeer(1);
+    auto peer1_lookup = peer_manager.GetPeer(1);
     assert(peer1_lookup != nullptr);
     assert(peer1_lookup->id == 1);
 
     std::cout << "  ✓ Peer lookup works" << std::endl;
 
     // Test connection limits
-    assert(g_peer_manager->CanAcceptConnection());
+    assert(peer_manager.CanAcceptConnection());
 
     // Test stats
-    auto stats = g_peer_manager->GetStats();
+    auto stats = peer_manager.GetStats();
     assert(stats.total_peers == 1);
 
     std::cout << "  ✓ Stats: " << stats.total_peers << " peers" << std::endl;
 
     // Test misbehavior
-    g_peer_manager->Misbehaving(1, 50);
-    peer1_lookup = g_peer_manager->GetPeer(1);
-    assert(g_peer_manager->GetMisbehaviorScore(1) == 50);
+    peer_manager.Misbehaving(1, 50);
+    peer1_lookup = peer_manager.GetPeer(1);
+    assert(peer_manager.GetMisbehaviorScore(1) == 50);
 
     std::cout << "  ✓ Misbehavior tracking works" << std::endl;
 
     // Test banning
-    g_peer_manager->BanPeer(1, 3600);
-    peer1_lookup = g_peer_manager->GetPeer(1);
+    peer_manager.BanPeer(1, 3600);
+    peer1_lookup = peer_manager.GetPeer(1);
     assert(peer1_lookup->IsBanned());
 
     std::cout << "  ✓ Banning works" << std::endl;
 
     // Cleanup
-    g_peer_manager.reset();
 }
 
 void test_message_processor() {
     std::cout << "Testing message processor..." << std::endl;
 
-    g_peer_manager = std::make_unique<CPeerManager>();
-    CNetMessageProcessor processor(*g_peer_manager);
+    CPeerManager peer_manager;  // local instance: the g_peer_manager global was removed (062af9d2)
+    CNetMessageProcessor processor(peer_manager);
 
     // Test creating version message
-    CNetMessage version_msg = processor.CreateVersionMessage();
+    NetProtocol::CAddress addr_recv;
+    addr_recv.SetIPv4(0x7F000001);
+    addr_recv.port = 8444;
+    NetProtocol::CAddress addr_from;
+    addr_from.SetIPv4(0x7F000002);
+    addr_from.port = 8444;
+    CNetMessage version_msg = processor.CreateVersionMessage(addr_recv, addr_from);
     assert(version_msg.header.GetCommand() == "version");
     assert(version_msg.IsValid());
 
@@ -241,8 +248,8 @@ void test_message_processor() {
 void test_connman() {
     std::cout << "Testing CConnman (event-driven connection manager)..." << std::endl;
 
-    g_peer_manager = std::make_unique<CPeerManager>();
-    CNetMessageProcessor processor(*g_peer_manager);
+    CPeerManager peer_manager;  // local instance: the g_peer_manager global was removed (062af9d2)
+    CNetMessageProcessor processor(peer_manager);
 
     // Create CConnman with options
     CConnman connman;
@@ -253,10 +260,9 @@ void test_connman() {
     options.nMaxTotal = 125;
 
     // Start the connection manager
-    bool started = connman.Start(*g_peer_manager, processor, options);
+    bool started = connman.Start(peer_manager, processor, options);
     if (!started) {
         std::cout << "  ✗ Failed to start CConnman (may need network)" << std::endl;
-        g_peer_manager.reset();
         return;
     }
     std::cout << "  ✓ CConnman started successfully" << std::endl;
@@ -267,7 +273,7 @@ void test_connman() {
     addr.port = 8444;
 
     // ConnectNode returns CNode* on success, nullptr on failure
-    CNode* node = connman.ConnectNode(addr);
+    auto node = connman.ConnectNode(addr);
     // Connection to localhost:8444 will fail (no server) - this is expected
     std::cout << "  ✓ Connection attempt handled correctly (node="
               << (node ? "connected" : "null/failed") << ")" << std::endl;
@@ -275,22 +281,21 @@ void test_connman() {
     // Give connection attempt time to process
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
 
-    auto stats = g_peer_manager->GetStats();
+    auto stats = peer_manager.GetStats();
     std::cout << "  ✓ CConnman peer stats: " << stats.total_peers << " peers" << std::endl;
 
     // Clean shutdown
     connman.Stop();
     std::cout << "  ✓ CConnman stopped cleanly" << std::endl;
 
-    g_peer_manager.reset();
 }
 
 void test_seed_nodes() {
     std::cout << "Testing seed nodes..." << std::endl;
 
-    g_peer_manager = std::make_unique<CPeerManager>();
+    CPeerManager peer_manager;  // local instance: the g_peer_manager global was removed (062af9d2)
 
-    auto seeds = g_peer_manager->GetSeedNodes();
+    auto seeds = peer_manager.GetSeedNodes();
     assert(seeds.size() > 0);
 
     std::cout << "  ✓ Seed nodes: " << seeds.size() << " configured" << std::endl;
@@ -299,7 +304,6 @@ void test_seed_nodes() {
         std::cout << "    - " << seed.ToString() << std::endl;
     }
 
-    g_peer_manager.reset();
 }
 
 int main() {
@@ -311,6 +315,12 @@ int main() {
     // Reset global stats
     g_network_stats = CNetworkStats();
     NetProtocol::g_network_magic = NetProtocol::MAINNET_MAGIC;
+    // CreateVersionMessage reads Genesis::GetGenesisHash(), which needs chain params
+    // and a RandomX VM (the other standalone suites install them the same way).
+    static Dilithion::ChainParams s_params = Dilithion::ChainParams::Mainnet();
+    Dilithion::g_chainParams = &s_params;
+    const char* rx_key = "Dilithion-RandomX-v1";
+    randomx_init_for_hashing(rx_key, strlen(rx_key), 1);  // light mode, as the other suites
 
     try {
         test_protocol_basics();

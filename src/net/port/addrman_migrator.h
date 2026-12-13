@@ -4,7 +4,7 @@
 // One-shot migrator from the legacy CAddrMan peers.dat format (v1) to the
 // new IAddressManager-implementing CAddrMan_v2 (v2 on-disk).
 //
-// Per port_phase_1_implementation_plan.md §2 (Cursor OVERRIDE applied):
+// Per the port's Phase 1 implementation plan, §2 (Cursor OVERRIDE applied):
 // existing seeds keep their address book through the upgrade. Migration is
 // best-effort: on any failure, caller falls back to fresh-empty AddrMan plus
 // DNS seeds rather than blocking startup.

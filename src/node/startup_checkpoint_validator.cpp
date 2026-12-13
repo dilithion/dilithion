@@ -158,8 +158,8 @@ bool ValidateLifetimeMinerSnapshot(const CBlockIndex* pindexTip,
                   << "blocks. On those binaries, --reset-chain did NOT help\n"
                   << "(tip would re-advance and the same mismatch would\n"
                   << "return). If you suspect you are on a pre-v4.1.2 binary,\n"
-                  << "upgrade first. See memory/v4_1_lifetime_validator_bug.md\n"
-                  << "for full context.\n"
+                  << "upgrade first (the sliding-window fix shipped in\n"
+                  << "v4.1.2).\n"
                   << "================================================\n\n";
         return false;
     }

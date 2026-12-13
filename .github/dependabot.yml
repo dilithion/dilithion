@@ -16,6 +16,12 @@ updates:
     labels:
       - "dependencies"
       - "github-actions"
+    # Every action is pinned to a commit sha (check_workflow_pins.py); Dependabot rewrites the sha and the version comment.
+    # One grouped PR per week, so pinning adds no routine friction.
+    groups:
+      github-actions:
+        patterns:
+          - "*"
 
   # Bridge relayer / Hardhat / ethers.js stack.
   - package-ecosystem: "npm"

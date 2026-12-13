@@ -2,7 +2,7 @@
 
 Fresh-context adversarial pass. Read-only; no builds, no git writes. **I had no Bash tool, so I could
 not run `git diff origin/main...HEAD`** — every judgement below is from reading the post-fix tree
-(`C:/tmp/a8-p2p15`) plus the branch's own evidence files. Where a verdict depends on knowing the
+(`<worktree>`) plus the branch's own evidence files. Where a verdict depends on knowing the
 PRE-fix text, I say so explicitly rather than guessing.
 
 Family A routing applied (lenses 1,2,3,4 + 6, 8).

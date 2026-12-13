@@ -8,7 +8,7 @@
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=DM+Serif+Display&family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
-    <script src="https://cdn.jsdelivr.net/npm/ethers@5.7.2/dist/ethers.umd.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/ethers@5.7.2/dist/ethers.umd.min.js" integrity="sha384-Htz1SE4Sl5aitpvFgr2j0sfsGUIuSXI6t8hEyrlQ93zflEF3a29bH2AvkUROUw7J" crossorigin="anonymous"></script>
     <style>
         :root {
             --primary: #C8A24E;
@@ -725,6 +725,9 @@
         let connectedAddress = null;
         let selectedDepositChain = 'dil';
         let selectedWithdrawChain = 'dil';
+        // True from the start of a deposit to its last message: the chain toggle, the Node RPC box and the button
+        // are locked, and a second deposit cannot start.
+        let bridgeDepositRunning = false;
 
         // ── Tab switching ────────────────────────────────────────────
 
@@ -749,6 +752,7 @@
         // ── Chain selection ──────────────────────────────────────────
 
         function selectDepositChain(chain) {
+            if (bridgeDepositRunning) return;   // the deposit that is running stays on the chain it started on
             selectedDepositChain = chain;
             const toggles = document.querySelectorAll('#deposit-panel .chain-option');
             toggles.forEach(t => t.classList.remove('active'));
@@ -791,7 +795,36 @@
             dilv: { maxPerDeposit: 5000,  dailyCap: 10000, coin: 'DilV', wrapped: 'wDILV' },
         };
 
+        // The 0x address the wrapped coins are sent to. Its 20 bytes go into the deposit's OP_RETURN, so
+        // a mistyped character would send the coins to an address nobody holds. Returns '' when the
+        // address is acceptable, otherwise the reason. Exactly 0x + 40 hexadecimal characters; not the
+        // all-zero address; and when it mixes upper and lower case it must carry a correct EIP-55
+        // checksum (all-lower-case and all-upper-case carry none and are accepted). The checksum is
+        // checked with ethers, which the page already loads; if ethers is missing, a mixed-case address
+        // is refused (fails closed) because its checksum cannot be checked.
+        function bridgeValidateBaseAddress(addr) {
+            if (!/^0x[0-9a-fA-F]{40}$/.test(addr)) {
+                return 'Address must be 0x + 40 hex characters (0-9, a-f).';
+            }
+            if (/^0x0{40}$/.test(addr)) {
+                return 'The all-zero address is not allowed.';
+            }
+            const hex = addr.slice(2);
+            if (/[a-f]/.test(hex) && /[A-F]/.test(hex)) {
+                if (typeof ethers === 'undefined') {
+                    return "Can't check this address's checksum - reload the page and try again.";
+                }
+                try {
+                    ethers.utils.getAddress(addr);
+                } catch (e) {
+                    return 'Address checksum is wrong - copy it again from MetaMask.';
+                }
+            }
+            return '';
+        }
+
         function validateDepositForm() {
+            if (bridgeDepositRunning) return;   // the button stays off until the running deposit ends
             const addr = document.getElementById('depositBaseAddr').value.trim();
             const amount = document.getElementById('depositAmount').value.trim();
             const btn = document.getElementById('bridgeBtn');
@@ -799,8 +832,14 @@
             const coin = limits.coin;
             const wrapped = limits.wrapped;
 
-            if (!addr || !addr.startsWith('0x') || addr.length !== 42) {
+            if (!addr) {
                 btn.textContent = 'Enter your MetaMask address';
+                btn.disabled = true;
+                return;
+            }
+            const addrProblem = bridgeValidateBaseAddress(addr);
+            if (addrProblem) {
+                btn.textContent = addrProblem;
                 btn.disabled = true;
                 return;
             }
@@ -821,8 +860,11 @@
 
         // ── Node RPC helper ──────────────────────────────────────────
 
-        async function nodeRPC(method, params, timeout) {
-            const rpcUrl = document.getElementById('nodeRpcUrl').value.trim();
+        // urlOverride: a deposit names its node ONCE, when it starts, and passes that address to every call it
+        // makes, so editing the box while it runs cannot send a later step to another node. Every other caller
+        // (Test Connection) leaves it out and reads the box as before.
+        async function nodeRPC(method, params, timeout, urlOverride) {
+            const rpcUrl = urlOverride !== undefined ? urlOverride : document.getElementById('nodeRpcUrl').value.trim();
             const controller = new AbortController();
             const timer = setTimeout(() => controller.abort(), timeout || 30000);
 
@@ -961,8 +1003,14 @@
             return b;
         }
 
+        // Throws on anything that is not an even-length string of hexadecimal characters, rather than
+        // encoding garbage bytes into a transaction.
         function hexToBytes(hex) {
-            return new Uint8Array(hex.match(/.{2}/g).map(b => parseInt(b, 16)));
+            if (typeof hex !== 'string' || hex.length % 2 !== 0 || !/^[0-9a-fA-F]*$/.test(hex)) {
+                throw new Error('hexToBytes: not a hexadecimal string');
+            }
+            const pairs = hex.match(/.{2}/g) || [];
+            return new Uint8Array(pairs.map(b => parseInt(b, 16)));
         }
 
         function bytesToHex(bytes) {
@@ -982,6 +1030,14 @@
                 offset += arr.length;
             }
             return result;
+        }
+
+        // The node refuses every money output below 50,000 ions after signing (src/consensus/tx_validation.cpp:294-298).
+        // Change below that is not made into an output: it goes to the fee, as the node's own wallet does. Same rule
+        // as wallet.html (bridgeHasChangeOutput, TransactionBuilder.MIN_OUTPUT_VALUE).
+        const BRIDGE_MIN_OUTPUT_IONS = 50000;
+        function bridgeHasChangeOutput(changeSats) {
+            return changeSats >= BRIDGE_MIN_OUTPUT_IONS;
         }
 
         function buildRawTransaction(inputs, bridgeAddress, depositSats, changeAddress, changeSats, opReturnData) {
@@ -1006,8 +1062,9 @@
                 parts.push(uint32LE(0xFFFFFFFF));
             }
 
-            // 3 outputs: bridge payment + OP_RETURN + change
-            parts.push(compactSize(3));
+            // 2 outputs (bridge payment + OP_RETURN), or 3 when there is change worth keeping
+            const withChange = bridgeHasChangeOutput(changeSats);
+            parts.push(compactSize(withChange ? 3 : 2));
 
             // Output 1: Payment to bridge
             const bridgePKH = getPubKeyHash(bridgeAddress);
@@ -1022,12 +1079,14 @@
             parts.push(compactSize(opReturnScript.length));
             parts.push(opReturnScript);
 
-            // Output 3: Change
-            const changePKH = getPubKeyHash(changeAddress);
-            const changeScript = buildP2PKHScript(changePKH);
-            parts.push(uint64LE(changeSats));
-            parts.push(compactSize(changeScript.length));
-            parts.push(changeScript);
+            // Output 3: Change (only when it is at least the minimum output; smaller change goes to the fee)
+            if (withChange) {
+                const changePKH = getPubKeyHash(changeAddress);
+                const changeScript = buildP2PKHScript(changePKH);
+                parts.push(uint64LE(changeSats));
+                parts.push(compactSize(changeScript.length));
+                parts.push(changeScript);
+            }
 
             // Locktime
             parts.push(uint32LE(0));
@@ -1037,7 +1096,172 @@
 
         // ── Execute bridge deposit ───────────────────────────────────
 
+        // Whole ions from a coin amount the node reports. listunspent writes "amount" in COINS as a JSON number with
+        // eight decimals (src/rpc/server.cpp:3334 through FormatAmount, :3127-3140). The conversion is done on the
+        // decimal text, so there is no floating-point error, and anything that is not an exact amount returns null:
+        // the caller refuses, it never guesses. A number at or above 2^26 coins (67,108,864) cannot hold every ion
+        // as a double, so it is refused too.
+        function bridgeAmountToIons(amount) {
+            let text;
+            if (typeof amount === 'string') {
+                text = amount;
+            } else if (typeof amount === 'number' && Number.isFinite(amount) && amount > 0 && amount < 67108864) {
+                text = amount.toFixed(8);
+                if (Number(text) !== amount) return null;   // more than eight decimals: not an amount the node writes
+            } else {
+                return null;
+            }
+            const m = /^(\d{1,9})(?:\.(\d{1,8}))?$/.exec(text);
+            if (!m) return null;
+            const ions = parseInt(m[1], 10) * 100000000 + parseInt((m[2] || '').padEnd(8, '0'), 10);
+            return Number.isSafeInteger(ions) && ions > 0 ? ions : null;
+        }
+
+        // Read the outputs of a serialised transaction: [{ value (ions), scriptHex }]. Strict: anything that is not a
+        // well-formed transaction, including bytes left over, throws. (Same reader as TransactionBuilder.decodeOutputs
+        // in website/js/transaction-builder.js; this page does not load that file.)
+        function decodeTxOutputs(hex) {
+            if (typeof hex !== 'string' || hex.length < 20 || hex.length % 2 !== 0 || !/^[0-9a-fA-F]+$/.test(hex)) {
+                throw new Error('not a transaction');
+            }
+            const n = hex.length / 2;
+            const b = new Uint8Array(n);
+            for (let i = 0; i < n; i++) b[i] = parseInt(hex.substr(i * 2, 2), 16);
+            let o = 0;
+            const need = (k) => { if (o + k > n) throw new Error('truncated transaction'); };
+            const varint = () => {
+                need(1);
+                const f = b[o++];
+                if (f < 253) return f;
+                if (f === 253) { need(2); const v = b[o] | (b[o + 1] << 8); o += 2; return v; }
+                if (f === 254) { need(4); const v = (b[o] | (b[o + 1] << 8) | (b[o + 2] << 16)) + b[o + 3] * 0x1000000; o += 4; return v; }
+                throw new Error('count too large');
+            };
+            need(4); o += 4;                                  // version
+            const nIn = varint();
+            for (let i = 0; i < nIn; i++) {
+                need(36); o += 36;                            // prevout
+                const sl = varint(); need(sl); o += sl;       // scriptSig
+                need(4); o += 4;                              // sequence
+            }
+            const nOut = varint();
+            const outputs = [];
+            for (let i = 0; i < nOut; i++) {
+                need(8);
+                const lo = (b[o] | (b[o + 1] << 8) | (b[o + 2] << 16)) + b[o + 3] * 0x1000000;
+                const hi = (b[o + 4] | (b[o + 5] << 8) | (b[o + 6] << 16)) + b[o + 7] * 0x1000000;
+                o += 8;
+                if (hi >= 0x200000) throw new Error('output amount too large');   // above 2^53: not a number this page can hold
+                const sl = varint(); need(sl);
+                let scriptHex = '';
+                for (let k = 0; k < sl; k++) scriptHex += b[o + k].toString(16).padStart(2, '0');
+                o += sl;
+                outputs.push({ value: hi * 0x100000000 + lo, scriptHex });
+            }
+            need(4); o += 4;                                  // locktime
+            if (o !== n) throw new Error('bytes left over after the transaction');
+            return outputs;
+        }
+
+        // Read the inputs of a serialised transaction: [{ txid, vout }], txid as the node writes it (the prevout hash
+        // is stored reversed, so it is reversed back here). Same reader as TransactionBuilder.decodeInputs in
+        // website/js/transaction-builder.js (this page does not load that file); the bytes left over after the
+        // transaction are refused by decodeTxOutputs, which is always called as well.
+        function decodeTxInputs(hex) {
+            if (typeof hex !== 'string' || hex.length < 20 || hex.length % 2 !== 0 || !/^[0-9a-fA-F]+$/.test(hex)) {
+                throw new Error('not a transaction');
+            }
+            const n = hex.length / 2;
+            const b = new Uint8Array(n);
+            for (let i = 0; i < n; i++) b[i] = parseInt(hex.substr(i * 2, 2), 16);
+            let o = 0;
+            const need = (k) => { if (o + k > n) throw new Error('truncated transaction'); };
+            const varint = () => {
+                need(1);
+                const f = b[o++];
+                if (f < 253) return f;
+                if (f === 253) { need(2); const v = b[o] | (b[o + 1] << 8); o += 2; return v; }
+                if (f === 254) { need(4); const v = (b[o] | (b[o + 1] << 8) | (b[o + 2] << 16)) + b[o + 3] * 0x1000000; o += 4; return v; }
+                throw new Error('count too large');
+            };
+            need(4); o += 4;                                  // version
+            const nIn = varint();
+            const inputs = [];
+            for (let i = 0; i < nIn; i++) {
+                need(36);
+                let txid = '';
+                for (let k = 31; k >= 0; k--) txid += b[o + k].toString(16).padStart(2, '0');
+                const vout = (b[o + 32] | (b[o + 33] << 8) | (b[o + 34] << 16)) + b[o + 35] * 0x1000000;
+                o += 36;                                      // prevout
+                const sl = varint(); need(sl); o += sl;       // scriptSig
+                need(4); o += 4;                              // sequence
+                inputs.push({ txid, vout });
+            }
+            return inputs;
+        }
+
+        // What a node-signed transaction spends, against the coins that were selected and confirmed (`selected`:
+        // [{ txid, vout }]). Returns '' when the signed inputs are exactly those coins (none added, none missing, none
+        // swapped, none twice), otherwise a plain reason. Without this the node could add inputs and let the surplus
+        // go to the fee.
+        function signedInputsProblem(signedHex, selected) {
+            let ins;
+            try { ins = decodeTxInputs(signedHex); } catch (e) { return 'the signed transaction could not be read'; }
+            if (ins.length !== selected.length) return 'it spends ' + ins.length + ' coins, not the ' + selected.length + ' that were confirmed';
+            const want = new Set(selected.map(u => String(u.txid).toLowerCase() + ':' + u.vout));
+            const seen = new Set();
+            for (const i of ins) {
+                const key = i.txid + ':' + i.vout;
+                if (!want.has(key) || seen.has(key)) return 'it spends a coin that was not one of the coins that were confirmed';
+                seen.add(key);
+            }
+            return '';
+        }
+
+        // What a node-signed transaction pays, against what the customer confirmed. `expected` is the list of
+        // outputs the page built ({ value, scriptHex }: the bridge payment, the bridge marker, then change when
+        // there is any); `changeAllowed` the output scripts of the selected inputs' own addresses. Returns '' when it
+        // is exactly that, otherwise a plain reason. A node that signs is trusted to sign, not to choose the outputs.
+        function signedOutputsProblem(signedHex, expected, changeAllowed) {
+            let outs;
+            try { outs = decodeTxOutputs(signedHex); } catch (e) { return 'the signed transaction could not be read'; }
+            if (outs.length !== expected.length) return 'it has ' + outs.length + ' outputs, not the ' + expected.length + ' that were confirmed';
+            for (let i = 0; i < expected.length; i++) {
+                if (outs[i].value !== expected[i].value || outs[i].scriptHex !== expected[i].scriptHex) {
+                    return 'output ' + (i + 1) + ' is not what was confirmed';
+                }
+            }
+            if (outs.length === 3 && !changeAllowed.includes(outs[2].scriptHex)) {
+                return 'the change does not go back to one of your own addresses';
+            }
+            return '';
+        }
+
+        // Entry point of the Deposit button. The Node RPC address is read ONCE, here, and every call of this deposit
+        // goes to that address; the box, the chain toggle and the button are locked until the deposit ends, on every exit.
         async function executeBridgeDeposit() {
+            if (bridgeDepositRunning) return;
+            // The flag and the locks are taken INSIDE the try, so that whatever throws while they are being taken
+            // (a missing element, say) still reaches the finally that releases them.
+            let rpcBox = null;
+            let toggles = [];
+            try {
+                bridgeDepositRunning = true;
+                rpcBox = document.getElementById('nodeRpcUrl');
+                const rpcUrl = rpcBox.value.trim();
+                toggles = document.querySelectorAll('#deposit-panel .chain-option');
+                rpcBox.disabled = true;
+                toggles.forEach(t => { t.style.pointerEvents = 'none'; t.style.opacity = '0.6'; });
+                await runBridgeDeposit(rpcUrl);
+            } finally {
+                bridgeDepositRunning = false;
+                if (rpcBox) rpcBox.disabled = false;
+                toggles.forEach(t => { t.style.pointerEvents = ''; t.style.opacity = ''; });
+                validateDepositForm();
+            }
+        }
+
+        async function runBridgeDeposit(rpcUrl) {
             const baseAddr = document.getElementById('depositBaseAddr').value.trim();
             const amountStr = document.getElementById('depositAmount').value.trim();
             const chain = selectedDepositChain;
@@ -1053,30 +1277,87 @@
             const depositSats = Math.round(parseFloat(amountStr) * 1e8);
             const OP_RETURN_VALUE = 50000;
 
-            // Enforce deposit limit
-            if (parseFloat(amountStr) > limits.maxPerDeposit) {
-                statusDiv.style.display = 'block';
-                statusDiv.innerHTML = `<p style="color: var(--error); font-size: 13px;">Maximum deposit is ${limits.maxPerDeposit} ${coin}. Split into multiple smaller transactions.</p>`;
-                btn.disabled = false;
-                return;
-            }
             const FEE_RATE = 6; // volts per byte
             const MAX_INPUTS = 50;
 
+            // Lines are written as TEXT: several carry text that came from the node (error messages, the signing
+            // result, the transaction id), which must never be parsed as HTML.
             function log(msg, type) {
                 const color = type === 'error' ? 'var(--error)' : type === 'success' ? 'var(--success)' : 'var(--text-secondary)';
-                statusDiv.innerHTML += `<p style="color: ${color}; font-size: 13px; margin: 4px 0;">${msg}</p>`;
+                const line = document.createElement('p');
+                line.style.color = color;
+                line.style.fontSize = '13px';
+                line.style.margin = '4px 0';
+                line.textContent = String(msg);
+                statusDiv.appendChild(line);
                 statusDiv.scrollTop = statusDiv.scrollHeight;
             }
 
-            statusDiv.innerHTML = '';
+            statusDiv.textContent = '';
+
+            // Enforce deposit limit
+            if (parseFloat(amountStr) > limits.maxPerDeposit) {
+                log(`Maximum deposit is ${limits.maxPerDeposit} ${coin}. Split into multiple smaller transactions.`, 'error');
+                btn.disabled = false;
+                return;
+            }
+            // The 0x address goes into the deposit as 20 raw bytes. Check it again here (the button state is not a
+            // check), before anything is asked of the node.
+            const addrProblem = bridgeValidateBaseAddress(baseAddr);
+            if (addrProblem) {
+                log(addrProblem + ' Nothing was sent.', 'error');
+                btn.disabled = false;
+                return;
+            }
+            // A payment below the node's smallest money output is refused by the node after signing: refuse it here,
+            // before anything is asked of the node.
+            if (!(depositSats >= BRIDGE_MIN_OUTPUT_IONS)) {
+                log('Amount is below the network minimum of ' + (BRIDGE_MIN_OUTPUT_IONS / 1e8).toFixed(4) + ' per payment. Nothing was sent.', 'error');
+                btn.disabled = false;
+                return;
+            }
 
             try {
                 // Step 1: Connect to node
                 log('Connecting to your node...');
+                // Ask the NODE which network it is on before anything is listed, signed or sent. The Node RPC box can
+                // hold any host and port, so the DIL / DilV toggle says nothing about the node that will sign and
+                // broadcast. getblockchaininfo "chain" is the node's own network name: "mainnet" for DIL, "dilv" for
+                // DilV (src/rpc/server.cpp RPC_GetBlockchainInfo, GetNetworkName in src/core/chainparams.h).
+                // Anything else, or no answer, refuses.
+                let nodeInfo;
+                try {
+                    nodeInfo = await nodeRPC('getblockchaininfo', [], 10000, rpcUrl);
+                } catch (e) {
+                    log('Could not ask the node which network it is on. Is it running? Nothing was sent.', 'error');
+                    btn.disabled = false;
+                    return;
+                }
+                const expectedNodeChain = chain === 'dilv' ? 'dilv' : 'mainnet';
+                const reportedNodeChain = nodeInfo && typeof nodeInfo.chain === 'string' ? nodeInfo.chain : '';
+                if (reportedNodeChain !== expectedNodeChain) {
+                    log('The node you are connected to reports its network as "' + (reportedNodeChain || 'unknown') + '", but this deposit is for ' + coin +
+                        ' (it needs a "' + expectedNodeChain + '" node). Change the Node RPC address to your ' + coin + ' node and try again. Nothing was sent.', 'error');
+                    btn.disabled = false;
+                    return;
+                }
+                // Ask again, at the node this deposit started with, just before signing and just before broadcast: a node
+                // that answers differently now is not the one that was checked. Refuses with nothing sent.
+                async function recheckNetwork(stage) {
+                    let reported = '';
+                    try {
+                        const info = await nodeRPC('getblockchaininfo', [], 10000, rpcUrl);
+                        reported = info && typeof info.chain === 'string' ? info.chain : '';
+                    } catch (e) { reported = ''; }
+                    if (reported === expectedNodeChain) return true;
+                    log('The node\'s network changed, or could not be confirmed, ' + stage + ' (it reports "' + (reported || 'unknown') + '", this deposit needs "' +
+                        expectedNodeChain + '"). Nothing was sent.', 'error');
+                    btn.disabled = false;
+                    return false;
+                }
                 let utxos;
                 try {
-                    utxos = await nodeRPC('listunspent');
+                    utxos = await nodeRPC('listunspent', [], 30000, rpcUrl);
                 } catch (e) {
                     log('Could not connect to your node.', 'error');
                     log('Error: ' + e.message, 'error');
@@ -1094,9 +1375,15 @@
 
                 // Step 2: Select UTXOs
                 // Convert amounts and exclude bridge address UTXOs
+                // Every amount is converted exactly; one that is not an amount the node writes stops the deposit.
                 for (const u of utxos) {
-                    const amt = u.amount;
-                    u.amount_sats = (typeof amt === 'number' && amt < 10000) ? Math.round(amt * 1e8) : parseInt(amt);
+                    const ions = bridgeAmountToIons(u.amount);
+                    if (ions === null) {
+                        log('The node returned a coin amount this page cannot read exactly (' + JSON.stringify(u.amount === undefined ? null : u.amount).slice(0, 40) + '), so the deposit was stopped. Nothing was sent.', 'error');
+                        btn.disabled = false;
+                        return;
+                    }
+                    u.amount_sats = ions;
                 }
                 utxos = utxos.filter(u => u.address !== bridgeAddr);
                 utxos.sort((a, b) => b.amount_sats - a.amount_sats);
@@ -1126,10 +1413,14 @@
 
                 const changeSats = totalSats - depositSats - OP_RETURN_VALUE - feeSats;
                 const changeAddr = selected[0].address;
-                const feeCoins = (feeSats / 1e8).toFixed(4);
+                // The fee actually paid: whatever the inputs hold that the outputs do not carry. Change below the
+                // minimum output is left to the fee, so this can be larger than the estimate feeSats.
+                const keptChange = bridgeHasChangeOutput(changeSats);
+                const paidFeeSats = keptChange ? feeSats : feeSats + changeSats;
+                const feeCoins = (paidFeeSats / 1e8).toFixed(4);
 
                 log(`Selected ${selected.length} wallet entries totaling ${(totalSats / 1e8).toFixed(4)} ${coin}`);
-                log(`Bridge amount: ${amountStr} ${coin} | Fee: ${feeCoins} ${coin} | Change: ${(changeSats / 1e8).toFixed(4)} ${coin}`);
+                log(`Bridge amount: ${amountStr} ${coin} | Fee: ${feeCoins} ${coin} | Change: ${((keptChange ? changeSats : 0) / 1e8).toFixed(4)} ${coin}`);
 
                 // Step 3: Build OP_RETURN data (DBRG tag + Base address)
                 const tag = new Uint8Array([0x44, 0x42, 0x52, 0x47]); // "DBRG"
@@ -1159,9 +1450,10 @@
                     return;
                 }
 
-                // Step 6: Sign the transaction
+                // Step 6: Sign the transaction (after asking the node its network once more)
+                if (!(await recheckNetwork('before signing'))) return;
                 log(`Signing transaction (${selected.length} inputs, this may take a moment)...`);
-                const signResult = await nodeRPC('signrawtransaction', { hex: rawHex }, 120000);
+                const signResult = await nodeRPC('signrawtransaction', { hex: rawHex }, 120000, rpcUrl);
 
                 if (!signResult.complete) {
                     log('Transaction signing failed! ' + JSON.stringify(signResult), 'error');
@@ -1179,9 +1471,30 @@
                     return;
                 }
 
-                // Step 7: Broadcast
+                // What the node signed must pay exactly what was confirmed: the bridge address and amount, the bridge
+                // marker, and change (when there is any) back to one of the coins' own addresses. Checked here, on the
+                // signed bytes, before anything is broadcast.
+                const hashScript = (addr) => bytesToHex(buildP2PKHScript(getPubKeyHash(addr)));
+                const expectedOutputs = [
+                    { value: depositSats, scriptHex: hashScript(bridgeAddr) },
+                    { value: OP_RETURN_VALUE, scriptHex: bytesToHex(buildOpReturnScript(opReturnData)) }
+                ];
+                if (keptChange) expectedOutputs.push({ value: changeSats, scriptHex: hashScript(changeAddr) });
+                const changeAllowed = [];
+                for (const u of selected) { try { changeAllowed.push(hashScript(u.address)); } catch (e) { /* an address this page cannot read cannot receive change */ } }
+                // The same for what it spends: exactly the coins that were selected and confirmed, so that nothing the
+                // node adds can be taken from the customer as fee.
+                const outputsProblem = signedInputsProblem(signedHex, inputs) || signedOutputsProblem(signedHex, expectedOutputs, changeAllowed);
+                if (outputsProblem) {
+                    log('The signed transaction does not match what you confirmed: ' + outputsProblem + '. It was not sent. Nothing was sent.', 'error');
+                    btn.disabled = false;
+                    return;
+                }
+
+                // Step 7: Broadcast (after asking the node its network once more)
+                if (!(await recheckNetwork('before sending'))) return;
                 log('Broadcasting transaction...');
-                const txid = await nodeRPC('sendrawtransaction', { hex: signedHex }, 120000);
+                const txid = await nodeRPC('sendrawtransaction', { hex: signedHex }, 120000, rpcUrl);
                 log(`Transaction sent! TxID: ${txid}`, 'success');
                 log(`Your wrapped tokens will arrive in your MetaMask wallet after confirmations.`, 'success');
 
@@ -1277,7 +1590,29 @@
 
             const resultDiv = document.getElementById('withdrawResult');
             resultDiv.style.display = 'block';
-            resultDiv.innerHTML = '<p>Processing burn transaction...</p>';
+            // Everything written below is text: the amount and address are typed by the user, and the balance, the
+            // transaction hash, the receipt and any error come from the wallet or the network. None is parsed as HTML.
+            const addP = (text, color, extra) => {
+                const p = document.createElement('p');
+                if (color) p.style.color = color;
+                if (extra) Object.assign(p.style, extra);
+                p.textContent = String(text);
+                resultDiv.appendChild(p);
+            };
+            const addRow = (label, valueNode) => {
+                const row = document.createElement('div');
+                row.className = 'status-row';
+                const l = document.createElement('span');
+                l.className = 'status-label';
+                l.textContent = label;
+                valueNode.className = valueNode.className || 'status-value';
+                row.appendChild(l);
+                row.appendChild(valueNode);
+                resultDiv.appendChild(row);
+            };
+            const textSpan = (text, cls) => { const s = document.createElement('span'); s.className = cls || 'status-value'; s.textContent = String(text); return s; };
+            resultDiv.textContent = '';
+            addP('Processing burn transaction...');
 
             try {
                 const contract = new ethers.Contract(contractAddr, BRIDGE_CONFIG.burnAbi, signer);
@@ -1286,41 +1621,31 @@
 
                 const balance = await contract.balanceOf(connectedAddress);
                 if (balance.lt(amountWei)) {
-                    resultDiv.innerHTML = `<p style="color: var(--error)">Insufficient balance. You have ${ethers.utils.formatUnits(balance, decimals)}</p>`;
+                    resultDiv.textContent = '';
+                    addP('Insufficient balance. You have ' + ethers.utils.formatUnits(balance, decimals), 'var(--error)');
                     return;
                 }
 
                 const tx = await contract.burn(amountWei, nativeAddr);
-                resultDiv.innerHTML = `<p>Transaction submitted: ${tx.hash.slice(0, 16)}...</p><p>Waiting for confirmation...</p>`;
+                resultDiv.textContent = '';
+                addP('Transaction submitted: ' + String(tx.hash).slice(0, 16) + '...');
+                addP('Waiting for confirmation...');
 
                 const receipt = await tx.wait();
                 const symbol = selectedWithdrawChain === 'dil' ? 'wDIL' : 'wDILV';
                 const coin = selectedWithdrawChain === 'dil' ? 'DIL' : 'DilV';
 
-                resultDiv.innerHTML = `
-                    <div class="status-row">
-                        <span class="status-label">Status</span>
-                        <span class="badge badge-confirmed">Burned</span>
-                    </div>
-                    <div class="status-row">
-                        <span class="status-label">Amount</span>
-                        <span class="status-value">${amount} ${symbol}</span>
-                    </div>
-                    <div class="status-row">
-                        <span class="status-label">Native Address</span>
-                        <span class="status-value">${nativeAddr}</span>
-                    </div>
-                    <div class="status-row">
-                        <span class="status-label">Base TX</span>
-                        <span class="status-value">${receipt.transactionHash.slice(0, 20)}...</span>
-                    </div>
-                    <p style="margin-top: 12px; color: var(--text-secondary); font-size: 13px;">
-                        The bridge will send ${coin} to your address after 12 Base block confirmations (~30 seconds).
-                    </p>
-                `;
+                resultDiv.textContent = '';
+                addRow('Status', textSpan('Burned', 'badge badge-confirmed'));
+                addRow('Amount', textSpan(amount + ' ' + symbol));
+                addRow('Native Address', textSpan(nativeAddr));
+                addRow('Base TX', textSpan(String(receipt.transactionHash).slice(0, 20) + '...'));
+                addP('The bridge will send ' + coin + ' to your address after 12 Base block confirmations (~30 seconds).',
+                    'var(--text-secondary)', { marginTop: '12px', fontSize: '13px' });
             } catch (e) {
                 console.error('Burn failed:', e);
-                resultDiv.innerHTML = `<p style="color: var(--error)">Burn failed: ${e.reason || e.message}</p>`;
+                resultDiv.textContent = '';
+                addP('Burn failed: ' + (e.reason || e.message), 'var(--error)');
             }
         }
 

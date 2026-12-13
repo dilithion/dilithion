@@ -10,7 +10,15 @@ struct TestCase {
     std::string passphrase;
     bool should_pass;
     std::string description;
+    std::string expect_tip;  // if non-empty: result.warnings must contain a tip with this substring
 };
+
+static bool HasTip(const std::vector<std::string>& warnings, const std::string& needle) {
+    for (const auto& w : warnings) {
+        if (w.find(needle) != std::string::npos) return true;
+    }
+    return false;
+}
 
 int main() {
     std::cout << "========================================" << std::endl;
@@ -26,9 +34,17 @@ int main() {
         {"short", false, "Too short (< 12 characters)"},
         {"password", false, "Common password"},
         {"password123", false, "Common password variant"},
-        {"123456789012", false, "No uppercase, lowercase, or special chars"},
-        {"abcdefghijkl", false, "No uppercase, digits, or special chars"},
-        {"ABCDEFGHIJKL", false, "No lowercase, digits, or special chars"},
+        {"123456789012", false, "Common-password list (contains \"123456789\" as a substring)"},
+        // Character-class complexity is ADVISORY, not enforced: commit ac09642a (Will,
+        // 2026-04-03) "Lower minimum from 16 to 8 characters (complexity now advisory).
+        // Show tips like '[TIP] For stronger security, add: special character'. Common
+        // passwords still rejected as a hard requirement." These two were expected-REJECT
+        // since ec117d98/f954b0fd (2025-10-30) and were never updated. They are now
+        // ACCEPTED, and must carry the advisory tip naming the missing classes.
+        {"abcdefghijkl", true, "Advisory-only (ac09642a): no uppercase, digits, special",
+         "add: uppercase letter, number and special character"},
+        {"ABCDEFGHIJKL", true, "Advisory-only (ac09642a): no lowercase, digits, special",
+         "add: lowercase letter, number and special character"},
         {"Welcome123", false, "Common password"},
         {"P@ssw0rd", false, "Too short and common"},
 
@@ -72,6 +88,10 @@ int main() {
 
         // Check if result matches expectation
         bool test_passed = (result.is_valid == test.should_pass);
+        if (!test.expect_tip.empty() && !HasTip(result.warnings, test.expect_tip)) {
+            std::cout << "  Missing advisory tip containing: " << test.expect_tip << std::endl;
+            test_passed = false;
+        }
 
         if (test_passed) {
             std::cout << "  Status: ✓ TEST PASSED" << std::endl;
@@ -84,6 +104,31 @@ int main() {
         }
 
         std::cout << std::endl;
+    }
+
+    // CONTROLS for the advisory-tip assertion (must be able to fail):
+    {
+        // (a) a fully-mixed passphrase carries no missing-class tip, so the tip is
+        //     discriminating rather than always present.
+        PassphraseValidationResult strong = validator.Validate("MyStr0ng!P@ss");
+        bool c1 = strong.is_valid && !HasTip(strong.warnings, "For stronger security, add:");
+        // (b) the same check run on the abcdefghijkl result with the tip removed
+        //     must report the tip missing (mutant: tip vanishes -> check fails).
+        PassphraseValidationResult weak = validator.Validate("abcdefghijkl");
+        std::vector<std::string> stripped;
+        for (const auto& w : weak.warnings) {
+            if (w.find("For stronger security, add:") == std::string::npos) stripped.push_back(w);
+        }
+        bool c2 = HasTip(weak.warnings, "add: uppercase letter, number and special character") &&
+                  !HasTip(stripped, "add: uppercase letter, number and special character");
+        // (c) common-password rejection stays a hard requirement.
+        bool c3 = !validator.Validate("password").is_valid;
+        std::cout << "Control (no tip on strong pass): " << (c1 ? "OK" : "FAILED") << std::endl;
+        std::cout << "Control (HasTip helper discriminates (tip present vs stripped)): " << (c2 ? "OK" : "FAILED") << std::endl;
+        std::cout << "Control (common password rejected): " << (c3 ? "OK" : "FAILED") << std::endl;
+        if (c1) passed++; else failed++;
+        if (c2) passed++; else failed++;
+        if (c3) passed++; else failed++;
     }
 
     std::cout << "========================================" << std::endl;

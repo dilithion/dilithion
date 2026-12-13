@@ -34,7 +34,7 @@ Professional launch website for Dilithion cryptocurrency with countdown timer an
    # Windows:
    start website/index.html
 
-   # Or double-click: C:\Users\will\dilithion\website\index.html
+   # Or double-click: <repo>\website\index.html
    ```
 
 2. **View locally:**

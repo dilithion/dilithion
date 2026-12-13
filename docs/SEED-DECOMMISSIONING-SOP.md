@@ -25,7 +25,7 @@ When a seed is permanently taken offline (sold, destroyed, region-migrated, repl
 3. **Deploy the new binary to all remaining seeds** via the normal rolling-restart procedure.
 4. **Verify**: from one of the live seeds, send a high-rate burst from an outsider IP and confirm rate-limit kicks in. Then verify the same burst from one of the remaining live seed IPs is still allowed (no regression).
 5. **Update operational state files**:
-   - `dilithion-strategy/00-context/CURRENT_STATE.md` — update the seed-mesh table.
+   - `<strategy-repo>/00-context/CURRENT_STATE.md` — update the seed-mesh table.
    - `memory/snippets.md` (or local equivalent) — update any hardcoded seed-IP references.
    - This README's "Active seeds" section below (keep in sync).
 

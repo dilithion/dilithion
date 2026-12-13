@@ -1,6 +1,7 @@
 #ifndef DILITHION_TIMING_SIGNATURE_H
 #define DILITHION_TIMING_SIGNATURE_H
 
+#include <atomic>
 #include <vector>
 #include <array>
 #include <chrono>
@@ -55,16 +56,40 @@ public:
     // Records timing checkpoints via VDF progress callback.
     TimingSignature collect(const std::array<uint8_t, 32>& challenge);
 
+    // Ask a running collect() to stop at its next checkpoint. The result of a
+    // cancelled collect() is partial and must be discarded by the caller.
+    void request_cancel() { cancel_.store(true); }
+
+    // Clear a previous cancel request. Call ONLY at a serialized start boundary
+    // (no collect() running), never from inside collect().
+    void reset_cancel() { cancel_.store(false); }
+
+    // Test seam: the phase collect() has most recently entered (0 before the first
+    // collect(); left at its last value when collect() returns). A test waits for
+    // a phase before requesting the cancel, so the cancel provably lands inside it.
+    enum Phase : int {
+        PHASE_NONE = 0,
+        PHASE_CHECKPOINTS = 1,  // the checkpointed benchmark loop
+        PHASE_VDF_SQUARING = 2,  // vdf::compute_cancellable(): sequential squarings
+        PHASE_VDF_PROOF = 3  // vdf::compute_cancellable(): proof generation
+    };
+    int phase() const
+    {
+        return phase_.load();
+    }
+
     // Get progress during collection (0.0 to 1.0)
-    double get_progress() const { return progress_; }
+    double get_progress() const { return progress_.load(); }
 
     // Check if collection is in progress
-    bool is_collecting() const { return collecting_; }
+    bool is_collecting() const { return collecting_.load(); }
 
 private:
     TimingConfig config_;
-    double progress_ = 0.0;
-    bool collecting_ = false;
+    std::atomic<double> progress_{0.0};
+    std::atomic<bool> collecting_{false};
+    std::atomic<bool> cancel_{false};
+    std::atomic<int> phase_{PHASE_NONE};
 
     // Compute derived metrics from checkpoints
     void compute_derived_metrics(TimingSignature& sig);

@@ -8,6 +8,7 @@
 #include <consensus/pow.h>
 #include <consensus/validation.h>  // For CheckCoinbase
 #include <node/blockchain_storage.h>
+#include <node/block_processing.h>  // StoredBlockBytesMutex (the block-bytes lock)
 #include <net/port/sync_coordinator.h>  // Phase 6 PR6.5a: OnBlockConnected via adapter
 #include <net/net.h>               // A5: For SendRejectMessage()
 #include <core/node_context.h>
@@ -20,13 +21,29 @@
 #include <node/block_index.h>  // For CBlockIndex
 #include <primitives/block.h>  // For CBlock
 #include <util/logging.h>
+#include <util/live_thread_count.h>
 
 #include <cassert>  // LOW-a: BLOCKER-1 by-hash-resolve debug guard
 #include <iostream>
 #include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <mutex>
 #include <queue>  // IBD HANG FIX #23b: For orphan queue
+#include <string>
 
 extern NodeContext g_node_context;
+
+// Format a 32-bit value as lower-case hex into a LOCAL buffer. Streaming the
+// hex / dec manipulators into the shared std::cerr changes the stream's global
+// format state, which races with every other thread writing to it; these
+// refusal lines are reachable from several threads at once. "%x" with no
+// padding prints exactly what the manipulator printed, so the text is unchanged.
+static std::string HexU32(uint32_t v) {
+    char buf[16];
+    std::snprintf(buf, sizeof buf, "%x", static_cast<unsigned int>(v));
+    return buf;
+}
 
 CBlockValidationQueue::CBlockValidationQueue(CChainState& chainstate, CBlockchainDB& db)
     : m_chainstate(chainstate), m_db(db) {}
@@ -45,14 +62,14 @@ bool CBlockValidationQueue::Start() {
     // (skipping is impossible - breaks blockchain connectivity since Block N+1's parent is Block N)
     m_watchdog.Start();
 
-    // PR #129 round-2 (external panel, kimi): the worker is about to rely on
+    // The worker is about to rely on
     // eviction clause (d) pinning its queued and in-flight blocks. That pin is
     // delivered by a provider registered in the NODE WIRING
     // (dilithion-node.cpp / dilv-node.cpp), not by this class — so a wiring that
     // forgets it produces no error and no test failure; the pin just silently
     // never applies, and the queue path's safety argument loses its first link.
     //
-    // ⚠️ A RUNTIME CHECK, NOT ONLY AN assert (external panel, grok). An assert is
+    // ⚠️ A RUNTIME CHECK, NOT ONLY AN assert. An assert is
     // compiled out under NDEBUG, so in a production build a third wiring that
     // forgot to register would fail SILENTLY — which is the exact failure this
     // check exists to prevent, surviving in the exact build where it matters most.
@@ -92,11 +109,48 @@ void CBlockValidationQueue::Stop() {
         return;  // Already stopped
     }
 
-    m_running.store(false);
+    // v4.6.0 lane E: whether the worker was still running when this stop
+    // began (read BEFORE the flag is cleared), for the marker below.
+    const int running_at_stop = m_live_threads.load();
+
+    // v4.6.0 lane E: the stop flag is written UNDER m_queue_mutex and the
+    // notify follows the release. The worker evaluates its wait predicate
+    // (which reads m_running) while holding m_queue_mutex and then blocks in
+    // an UNTIMED m_queue_cv.wait(). An unlocked store + notify could land
+    // between those two steps: the notify found no waiter, the worker then
+    // blocked with the flag already false, and the join() below waited
+    // forever -- a shutdown parked in this stage until the watchdog's forced
+    // exit. Measured as a 300 s hang of shutdown_order_tests, which stops the
+    // queue microseconds after starting it. Taking the mutex means the store
+    // happens either before the worker's predicate check (it sees false and
+    // never waits) or after it is waiting (the notify wakes it). Same shape as
+    // the mempool expiration-thread fix (43fdcf7f).
+    {
+        std::lock_guard<std::mutex> lock(m_queue_mutex);
+        m_running.store(false);
+    }
     m_queue_cv.notify_all();  // Wake worker to check m_running
 
+    // VEU fold 1: J is COUNTED from the join that ran (it used to be the
+    // literal "1 joined"), and N is whether a worker had been spawned.
+    const int spawned = m_worker.joinable() ? 1 : 0;
+    int joined = 0;
     if (m_worker.joinable()) {
         m_worker.join();
+        ++joined;
+    }
+    {
+        // v4.6.0 lane E: a COMPLETION marker -- the worker has exited. It is
+        // a CNode* holder: the block-connect callbacks it fires can reach
+        // CConnman::PushMessage(node id), which uses the CNode after
+        // releasing cs_vNodes (the DNA verification challenge). The
+        // unwind-order arm (scripts/shutdown_unwind_order_test.sh) asserts
+        // it precedes the CNode free and that the worker was running when
+        // the stop began, and J == N.
+        try {
+            LogPrintf(ALL, INFO, "[Shutdown] joined: block validation queue worker (%d joined, %d spawned, %d running when the stop began)",
+                      joined, spawned, running_at_stop);
+        } catch (...) {}
     }
 
     // Stop watchdog after worker thread is done
@@ -126,7 +180,7 @@ bool CBlockValidationQueue::QueueBlock(int peer_id, const CBlock& block, int exp
     // Height-dependent validation (DFMP identity lookup, coinbase rules) can only be
     // authoritative when parent is on active chain. Otherwise, defer to ActivateBestChain.
     //
-    // ⚠️ UAF FIX (external panel round 3, gpt6 HIGH). This used to be:
+    // ⚠️ UAF FIX. This used to be:
     //     CBlockIndex* pParent = m_chainstate.GetBlockIndex(block.hashPrevBlock);
     //     bool parentOnActiveChain = pParent && (pParent->nStatus & BLOCK_VALID_CHAIN);
     // GetBlockIndex takes cs_main, looks up, and RELEASES it before returning, so
@@ -209,28 +263,99 @@ bool CBlockValidationQueue::QueueBlock(int peer_id, const CBlock& block, int exp
             }
             if (block.nBits != expectedNBits) {
                 std::cerr << "[ValidationQueue] Block from peer " << peer_id << " has wrong difficulty" << std::endl;
-                std::cerr << "  Block nBits:    0x" << std::hex << block.nBits << std::endl;
-                std::cerr << "  Expected nBits: 0x" << expectedNBits << std::dec << std::endl;
+                std::cerr << "  Block nBits:    0x" << HexU32(block.nBits) << std::endl;
+                std::cerr << "  Expected nBits: 0x" << HexU32(expectedNBits) << std::endl;
                 return false;
             }
 
-            // Run full DFMP check
-            int dfmpActivationHeight = Dilithion::g_chainParams ?
-                Dilithion::g_chainParams->dfmpActivationHeight : 0;
-
-            if (!CheckProofOfWorkDFMP(block, blockHash, block.nBits, blockHeight, dfmpActivationHeight)) {
-                std::cerr << "[ValidationQueue] Block from peer " << peer_id << " has invalid PoW (DFMP check failed), rejecting" << std::endl;
-                SendRejectMessage(peer_id, "block", "Invalid proof of work (DFMP check failed)");
-
-                // Invalidate header to prevent re-requesting this block
+            // STATELESS rules stay authoritative here (audit CON-1 / review G-1,
+            // G-2): a block's version must be legal at its height, and a non-VDF
+            // block must carry real work under its own nBits. Neither depends on
+            // tip state, so a failure is honest-impossible and is rejected now.
+            if (!IsBlockVersionValidAtHeight(block, blockHeight)) {
+                std::cerr << "[ValidationQueue] Block from peer " << peer_id << " has a version that is invalid at height "
+                          << blockHeight << ", rejecting" << std::endl;
+                SendRejectMessage(peer_id, "block", "Block version invalid at this height");
                 if (g_node_context.headers_manager) {
                     g_node_context.headers_manager->InvalidateHeader(blockHash);
                 }
-
+                if (g_node_context.peer_manager) {
+                    g_node_context.peer_manager->Misbehaving(peer_id, 100, MisbehaviorType::INVALID_BLOCK_POW);
+                }
+                return false;
+            }
+            if (!block.IsVDFBlock() && !CheckProofOfWork(blockHash, block.nBits)) {
+                std::cerr << "[ValidationQueue] Block from peer " << peer_id << " has invalid basic PoW, rejecting" << std::endl;
+                SendRejectMessage(peer_id, "block", "Invalid proof of work");
+                if (g_node_context.headers_manager) {
+                    g_node_context.headers_manager->InvalidateHeader(blockHash);
+                }
                 if (g_node_context.peer_manager) {
                     g_node_context.peer_manager->Misbehaving(peer_id, 100, MisbehaviorType::INVALID_BLOCK_POW);  // Severe: invalid PoW
                 }
                 return false;
+            }
+
+            // The STATE-DEPENDENT DFMP verdict is ADVISORY here, exactly as on the
+            // synchronous path in ProcessNewBlock (audit CON-1). CheckProofOfWorkDFMP
+            // reads TIP-relative heat state, which is only correct when the parent
+            // IS the tip; "parent on the active chain" is not that. This path is
+            // taken precisely when we are >10 blocks behind — the from-genesis sync
+            // where 43 canonical blocks were wrongly judged. Before CON-1 a wrong
+            // verdict here was unreachable (ProcessNewBlock returned first); after
+            // it, an authoritative verdict here would invalidate the honest header
+            // (sticky, via the rejected-hash set) and ban the sync peer — header
+            // sync wedged at that height for the process lifetime. So: log and
+            // fall through. ConnectTip runs the same check with the RIGHT state,
+            // single-threaded under cs_main, and is the only writer of the verdict.
+            int dfmpActivationHeight = Dilithion::g_chainParams ?
+                Dilithion::g_chainParams->dfmpActivationHeight : 0;
+            // Same (IBD || checkpoint-anchored)
+            // evidence as ConnectTip for the assume-valid skip, so the advisory
+            // verdict uses ConnectTip's predicate. Unknown => full check.
+            bool fIBD_dfmp = false;
+            bool fAnchored_dfmp = false;
+            {
+                const int dfmpAVH = Dilithion::g_chainParams ?
+                    Dilithion::g_chainParams->dfmpAssumeValidHeight : 0;
+                if (dfmpAVH > 0 && blockHeight <= dfmpAVH) {
+                    fIBD_dfmp = g_node_context.sync_coordinator &&
+                                g_node_context.sync_coordinator->IsInitialBlockDownload();
+                    if (!fIBD_dfmp) {
+                        fAnchored_dfmp = m_chainstate.IsCheckpointAnchored(blockHeight, blockHash);
+                    }
+                }
+            }
+            // v4.6.0 activation discipline (D-15): the IDENTITY half of the DFMP
+            // verdict is not tip-relative, and v4.5.2 rejected on it here
+            // whatever the arrival order. On FAIL this queue refuses the block
+            // (returns false) and invalidates its header in memory; no
+            // BLOCK_FAILED_VALID, no peer score. (Its callers then do what they
+            // do with any refusal: ProcessNewBlock's PHASE 6 falls back to the
+            // synchronous path, where its own PHASE 2 identity verdict and
+            // ConnectTip judge the block; the orphan path keeps it pooled.)
+            // Same assume-valid evidence as ConnectTip; the premise (parent on
+            // the active chain, block not already connected) and the FAIL acted
+            // on are taken under ONE cs_main hold (DFMPIdentityFailIsActionable,
+            // block_processing.cpp; LF-1). The heat half below stays advisory,
+            // and so does STATE_UNAVAILABLE (our identity DB, not the block).
+            // Every block reaching here passed ProcessNewBlock's body-commitment
+            // gate first (its PHASE 6 queues it; an orphan was pooled at its
+            // PHASE 5). See the ProcessNewBlock twin.
+            // The header is invalidated INSIDE that hold (R2-1), not after it.
+            if (DFMPIdentityFailIsActionable(m_chainstate, g_node_context.headers_manager.get(), block, blockHash,
+                                             blockHeight, dfmpActivationHeight, fIBD_dfmp, fAnchored_dfmp)) {
+                std::cerr << "[ValidationQueue] Block from peer " << peer_id << " at height " << blockHeight
+                          << " failed the DFMP identity check (MIK / registration), rejecting" << std::endl;
+                return false;
+            }
+            if (!CheckProofOfWorkDFMP(block, blockHash, block.nBits, blockHeight, dfmpActivationHeight,
+                                      fIBD_dfmp, fAnchored_dfmp)) {
+                std::cerr << "[ValidationQueue] ADVISORY: arrival-time DFMP check failed for block at height "
+                          << blockHeight << " hash=" << blockHash.GetHex().substr(0, 16)
+                          << "... from peer " << peer_id
+                          << " (tip-relative state; ConnectTip is authoritative — not rejecting here)"
+                          << std::endl;
             }
         }
     }
@@ -263,8 +388,8 @@ bool CBlockValidationQueue::QueueBlock(int peer_id, const CBlock& block, int exp
 
     // SSOT FIX #3: Add to queue and update stats
     // Use GetQueueDepth() after adding to get accurate count
-    // PUBLISH THE PIN ATOMICALLY AGAINST A RUNNING EVICTION (external panel
-    // round 3, gpt6 MEDIUM). The evictor SNAPSHOTS pending hashes under cs_main
+    // PUBLISH THE PIN ATOMICALLY AGAINST A RUNNING EVICTION.
+    // The evictor SNAPSHOTS pending hashes under cs_main
     // (calling the provider, which takes m_queue_mutex) and then DELETES under the
     // same cs_main. Publishing under m_queue_mutex alone therefore loses a race
     // that has nothing to do with the queue mutex: eviction snapshots (this block
@@ -280,7 +405,7 @@ bool CBlockValidationQueue::QueueBlock(int peer_id, const CBlock& block, int exp
         m_queue.push(queued_block);
         m_queued_heights.insert(expected_height);  // O(1) lookup for IsHeightQueued
         m_queued_hashes.insert(blockHash);          // PR #129 MEDIUM-2: pin source
-        // PR #129 round-2: the PARENT too, so clause (d) can pin it by hash even
+        // The PARENT too, so clause (d) can pin it by hash even
         // while this block itself is not yet in mapBlockIndex (the create path).
         m_queued_parent_hashes.insert(block.hashPrevBlock);
     }
@@ -359,8 +484,7 @@ std::set<uint256> CBlockValidationQueue::GetPendingBlockHashes() const {
     if (m_has_inflight) {
         pending.insert(m_inflight_hash);
     }
-    // PR #129 round-2 (external panel, found independently by gpt6 and kimi):
-    // report each pending block's PARENT as well.
+    // Report each pending block's PARENT as well.
     //
     // Clause (d) pins a pending block and walks its pprev ancestors, but the walk
     // begins at mapBlockIndex.find(h) and CONTINUEs on a miss. A queued block that
@@ -382,6 +506,7 @@ std::set<uint256> CBlockValidationQueue::GetPendingBlockHashes() const {
 }
 
 void CBlockValidationQueue::ValidationWorker() {
+    LiveThreadScope live_scope(m_live_threads);  // v4.6.0 lane E: see Stop()
     if (g_verbose.load(std::memory_order_relaxed))
         std::cout << "[ValidationQueue] Worker thread started" << std::endl;
 
@@ -434,7 +559,7 @@ void CBlockValidationQueue::ValidationWorker() {
                 m_queue.pop();
                 m_queued_heights.erase(queued_block.expected_height);  // O(1) removal for IsHeightQueued
                 m_queued_hashes.erase(queued_block.hash);              // PR #129 MEDIUM-2
-                // PR #129 round-2: drop ONE instance of this block's parent.
+                // Drop ONE instance of this block's parent.
                 // erase(find(x)) NOT erase(x): several queued blocks can share a
                 // parent, and multiset::erase(key) removes EVERY equal element,
                 // which would unpin a parent the other siblings still need.
@@ -451,7 +576,7 @@ void CBlockValidationQueue::ValidationWorker() {
                 // ancestors rather than freeing them.
                 m_inflight_hash = queued_block.hash;
                 m_has_inflight = true;
-                // PR #129 round-2: carry the parent into the in-flight slot in the
+                // Carry the parent into the in-flight slot in the
                 // SAME m_queue_mutex scope. The parent pin must not lapse in the
                 // instant between leaving the queued multiset and entering the
                 // in-flight slot — that gap is the whole reason the block hash
@@ -484,7 +609,7 @@ void CBlockValidationQueue::ValidationWorker() {
         {
             std::lock_guard<std::mutex> lock(m_queue_mutex);
             m_has_inflight = false;
-            m_has_inflight_parent = false;   // PR #129 round-2
+            m_has_inflight_parent = false;
         }
         auto end_time = std::chrono::steady_clock::now();
         auto validation_time = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -544,13 +669,20 @@ bool CBlockValidationQueue::ProcessBlock(const QueuedBlock& queued_block) {
         // For orphan blocks (peer_id == -1), block should already be saved before queueing
         // For regular blocks, block is saved in block handler before queueing
         // This is a safety check - should already be saved, but verify
-        if (!m_db.BlockExists(blockHash)) {
-            std::cerr << "[ValidationQueue] WARNING: Block not in database, saving now (should be rare)" << std::endl;
-            if (!m_db.WriteBlock(blockHash, block)) {
-                std::cerr << "[ValidationQueue] ERROR: Failed to save block to database" << std::endl;
-                m_watchdog.ReportValidationComplete();
-                return false;
+        // The check and the store run under the block-bytes lock (see
+        // StoredBlockBytesMutex): a leaf lock, taken here with nothing else.
+        bool saved = true;
+        {
+            std::lock_guard<std::mutex> bytesLock(StoredBlockBytesMutex());
+            if (!m_db.BlockExists(blockHash)) {
+                std::cerr << "[ValidationQueue] WARNING: Block not in database, saving now (should be rare)" << std::endl;
+                saved = m_db.WriteBlock(blockHash, block);
             }
+        }
+        if (!saved) {
+            std::cerr << "[ValidationQueue] ERROR: Failed to save block to database" << std::endl;
+            m_watchdog.ReportValidationComplete();
+            return false;
         }
 
     // Get or create block index.
@@ -597,8 +729,7 @@ bool CBlockValidationQueue::ProcessBlock(const QueuedBlock& queued_block) {
     // replaced, so the address of an existing entry is stable across a merge.
     // A rule kept for a mechanism that does not exist is one nobody can maintain.
     //
-    // WHY THE EXISTING-ENTRY POINTER IS ACTUALLY SAFE (external panel, gpt6
-    // BLOCKER: "show address stability under AddBlockIndex destroy-and-replace, or
+    // WHY THE EXISTING-ENTRY POINTER IS ACTUALLY SAFE (review BLOCKER: "show address stability under AddBlockIndex destroy-and-replace, or
     // protect resolve+consume"). Three links, each checkable, and ALL THREE are
     // required — if any one is broken by a later change, this argument dies and
     // the resolve+consume region must be brought under one MainLockGuard instead:
@@ -675,13 +806,13 @@ bool CBlockValidationQueue::ProcessBlock(const QueuedBlock& queued_block) {
         // "clause (d) pins all pending blocks' ancestors, but this block is not yet
         // in mapBlockIndex (provider lookup misses it), so its parent is NOT pinned
         // via this block." That was TRUE when written and is FALSE as of the
-        // round-2 fold: GetPendingBlockHashes now reports each pending block's
+        // GetPendingBlockHashes now reports each pending block's
         // hashPrevBlock, so clause (d) pins the parent BY HASH whether or not the
         // child has an index entry — which is precisely this create-path case.
         //
         // Corrected rather than left standing, because a stale DENIAL is the
         // dangerous direction: it reads as licence to remove the pin, and the next
-        // edit re-opens a hole that is currently closed. (External panel, grok.)
+        // edit re-opens a hole that is currently closed.
         //
         // The ordering above is still load-bearing and is NOT redundant with the
         // pin: pinning stops the cascade freeing the parent, while resolve-after-
@@ -889,8 +1020,14 @@ bool CBlockValidationQueue::ProcessBlock(const QueuedBlock& queued_block) {
                     pOrphanIndex->nHeight = orphanHeight;
                     pOrphanIndex->BuildChainWork();
 
-                    // Save block to database
-                    if (!m_db.WriteBlock(orphanBlockHash, orphanBlock)) {
+                    // Save block to database (under the block-bytes lock, a
+                    // leaf lock: nothing else is acquired while it is held)
+                    bool orphanSaved = false;
+                    {
+                        std::lock_guard<std::mutex> bytesLock(StoredBlockBytesMutex());
+                        orphanSaved = m_db.WriteBlock(orphanBlockHash, orphanBlock);
+                    }
+                    if (!orphanSaved) {
                         std::cerr << "[ValidationQueue] Failed to save orphan block to database" << std::endl;
                         continue;
                     }

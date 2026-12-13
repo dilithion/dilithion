@@ -1,6 +1,7 @@
 #ifndef DILITHION_LATENCY_FINGERPRINT_H
 #define DILITHION_LATENCY_FINGERPRINT_H
 
+#include <atomic>
 #include <string>
 #include <vector>
 #include <array>
@@ -56,6 +57,13 @@ public:
     void set_samples_per_seed(uint32_t samples) { samples_per_seed_ = samples; }
     void set_timeout_ms(uint32_t timeout) { timeout_ms_ = timeout; }
 
+    // Ask a running collect()/measure_seed() to stop before its next sample.
+    void request_cancel() { cancel_.store(true); }
+
+    // Clear a previous cancel request. Call ONLY at a serialized start boundary
+    // (no collect()/measure_seed() running), never from inside collect().
+    void reset_cancel() { cancel_.store(false); }
+
     // Collection
     LatencyFingerprint collect();
     LatencyStats measure_seed(const SeedNode& seed);
@@ -66,6 +74,7 @@ public:
 private:
     uint32_t samples_per_seed_ = 100;
     uint32_t timeout_ms_ = 5000;
+    std::atomic<bool> cancel_{false};
 
     // Statistical helpers
     static double compute_median(std::vector<double>& values);

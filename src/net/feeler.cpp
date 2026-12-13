@@ -47,13 +47,14 @@ bool CFeelerManager::ProcessFeelerConnections() {
         return false;
     }
 
-    CNode* pnode = m_connman->ConnectNode(addr);
+    CNodeRef pnode = m_connman->ConnectNode(addr);
     if (!pnode) {
         LogPrintNet(DEBUG, "Failed to initiate feeler connection to %s", addr.ToString().c_str());
         return false;
     }
 
     int peer_id = pnode->id;
+    pnode = CNodeRef();  // only the id is used from here (PushMessage(int) pins for itself)
 
     // Send VERSION message for outbound feeler connection
     // PEER DISCOVERY FIX: Use learned external IP instead of 0.0.0.0

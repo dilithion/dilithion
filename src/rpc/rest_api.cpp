@@ -1,17 +1,20 @@
 // Copyright (c) 2025 The Dilithion Core developers
 // Distributed under the MIT software license
 
-#include <rpc/rest_api.h>
-#include <rpc/ratelimiter.h>
-#include <node/mempool.h>
-#include <node/blockchain_storage.h>
-#include <node/utxo_set.h>
+#include <consensus/activation.h>
 #include <consensus/chain.h>
 #include <consensus/fees.h>
 #include <consensus/tx_validation.h>
-#include <wallet/wallet.h>
-#include <util/strencodings.h>
+#include <node/blockchain_storage.h>
+#include <node/mempool.h>
+#include <net/net.h>   // AnnounceTransactionToPeers
+#include <node/utxo_set.h>
 #include <primitives/transaction.h>
+#include <rpc/ratelimiter.h>
+#include <rpc/rest_api.h>
+#include <rpc/server.h>
+#include <util/strencodings.h>
+#include <wallet/wallet.h>
 
 #include <sstream>
 #include <iomanip>
@@ -28,6 +31,18 @@ static const std::string ENDPOINT_FEE = "api_fee";
 
 // Maximum UTXOs to return per request (DoS protection)
 static const size_t MAX_UTXOS_PER_RESPONSE = 1000;
+
+namespace {
+// One copy of the block-reward maturity rule, shared by /balance, the scan
+// totals and /utxos: a reward is still maturing while the view height is below
+// its creation height plus the maturity for that creation height. Any other
+// coin is never immature.
+bool IsImmatureCoinbase(bool coinbase, unsigned int viewHeight, unsigned int coinHeight)
+{
+    return coinbase &&
+           viewHeight < coinHeight + CoinbaseMaturityForCoin(Dilithion::g_chainParams, coinHeight);
+}
+}  // namespace
 
 CRestAPI::CRestAPI()
     : m_mempool(nullptr)
@@ -124,6 +139,204 @@ bool CRestAPI::CheckRateLimit(const std::string& clientIP, const std::string& en
     return m_rateLimiter->AllowMethodRequest(clientIP, endpoint);
 }
 
+std::chrono::steady_clock::time_point CRestAPI::Now() const
+{
+    return m_testClock ? m_testClock() : std::chrono::steady_clock::now();
+}
+
+// RAII release of the single-flight scan gate.
+namespace {
+struct ScanGateRelease
+{
+    std::atomic<bool>& flag;
+    explicit ScanGateRelease(std::atomic<bool>& f) : flag(f)
+    {
+    }
+    ~ScanGateRelease()
+    {
+        flag.store(false);
+    }
+};
+// RAII for the "scans active" gauge: raised on the first ForEach callback,
+// lowered on every exit path (including an exception out of the callback).
+struct ScanActiveGuard
+{
+    std::atomic<int>& gauge;
+    bool entered{false};
+    explicit ScanActiveGuard(std::atomic<int>& g) : gauge(g)
+    {
+    }
+    ~ScanActiveGuard()
+    {
+        if (entered)
+            gauge.fetch_sub(1);
+    }
+};
+}  // namespace
+
+// Cache lookup under the cache mutex: a fresh entry is promoted and copied
+// out; a stale one is erased.
+bool CRestAPI::CacheLookup(const std::string& key, ScanView& out)
+{
+    std::lock_guard<std::mutex> lock(m_scanCacheMutex);
+    auto it = m_scanIndex.find(key);
+    if (it == m_scanIndex.end())
+        return false;
+    const auto age = Now() - it->second->stored;
+    if (age < std::chrono::seconds(kScanCacheTtlSeconds)) {
+        m_scanLru.splice(m_scanLru.begin(), m_scanLru, it->second);
+        out = it->second->view;
+        return true;
+    }
+    m_scanCachedMatches -= it->second->view.matches.size();
+    m_scanLru.erase(it->second);
+    m_scanIndex.erase(it);
+    return false;
+}
+
+std::string CRestAPI::ScanKey(const std::string& addrString, uint64_t viewGeneration) const
+{
+    return addrString + "|" + std::to_string(viewGeneration);
+}
+
+// One answer for both /balance and /utxos: the UTXO-set entries that pay
+// `addr`, in key order, taken from the (address, view generation) cache when
+// fresh, otherwise from ONE gated scan of the UTXO set. Retention during the
+// scan is bounded (ScanView). The view identity (generation and height) is the
+// UTXO set's own, read inside the scan while cs_utxo is held, so the matches
+// and the height they are reported against come from one committed view.
+CRestAPI::ScanOutcome CRestAPI::GetAddressMatches(
+    const CDilithiumAddress& addr, const std::string& addrString, ScanView& out)
+{
+    out = ScanView();
+
+    // No tip means the chain is not initialised: answer before any keying.
+    {
+        CChainState::MainLockGuard main_lock(*m_chainstate);
+        if (m_chainstate->GetTip() == nullptr)
+            return ScanOutcome::UNAVAILABLE;
+    }
+    std::string key = ScanKey(addrString, m_utxo_set->ViewGeneration());
+
+    if (CacheLookup(key, out))
+        return ScanOutcome::OK;
+
+    if (m_preGateHook)
+        m_preGateHook();
+
+    // Single-flight gate: one UTXO scan in flight across balance + utxos.
+    bool expected = false;
+    if (!m_scanInFlight.compare_exchange_strong(expected, true)) {
+        return ScanOutcome::BUSY;
+    }
+    ScanGateRelease release(m_scanInFlight);
+
+    // Another request may have scanned and published this key while this one
+    // waited for the gate: look again (on the generation as it is now) before
+    // paying for, and counting, a scan.
+    key = ScanKey(addrString, m_utxo_set->ViewGeneration());
+    if (CacheLookup(key, out))
+        return ScanOutcome::OK;
+
+    m_scanCount.fetch_add(1);
+
+    const std::vector<uint8_t>& addrData = addr.GetData();
+    ScanActiveGuard active(m_scansActive);
+    m_utxo_set->ForEach([&](const COutPoint& outpoint, const CUTXOEntry& entry) {
+        if (!active.entered) {
+            // First callback == cs_utxo is held by this scan.
+            active.entered = true;
+            const int now = m_scansActive.fetch_add(1) + 1;
+            int prev = m_scansMaxActive.load();
+            while (now > prev && !m_scansMaxActive.compare_exchange_weak(prev, now)) {
+            }
+            const CUTXOSet::ViewIdentity id = m_utxo_set->GetViewIdentity();
+            out.viewHeight = id.height;
+            out.viewGeneration = id.generation;
+            if (m_scanEntryHook)
+                m_scanEntryHook();
+        }
+        if (entry.out.IsNull() || entry.out.scriptPubKey.size() < 20 || addrData.size() < 21) {
+            return true;
+        }
+        const std::vector<uint8_t>& script = entry.out.scriptPubKey;
+        bool loose = false;
+        bool strict = false;
+        if (script.size() == 20) {
+            loose = strict =
+                std::equal(addrData.begin() + 1, addrData.begin() + 21, script.begin());
+        } else if (script.size() >= 23 && script[0] == 0x76 && script[1] == 0xa9 &&
+            script[2] == 0x14) {
+            loose = std::equal(addrData.begin() + 1, addrData.begin() + 21, script.begin() + 3);
+            strict = loose && script.size() == 25 && script[23] == 0x88 && script[24] == 0xac;
+        }
+        if (!loose)
+            return true;
+
+        // An output the mempool already spends is not part of the answer
+        // (balance would overstate, a light wallet would re-select it). It
+        // makes the view mempool-dependent, so it cannot be cached.
+        if (m_mempool && m_mempool->IsSpent(outpoint)) {
+            out.droppedSpent = true;
+            return true;
+        }
+        if (strict) {
+            if (IsImmatureCoinbase(entry.fCoinBase, static_cast<unsigned int>(out.viewHeight),
+                                   entry.nHeight)) {
+                out.streamImmature += entry.out.nValue;
+            } else {
+                out.streamConfirmed += entry.out.nValue;
+            }
+        }
+        if (out.matches.size() < kScanRetainMax) {
+            ScanMatch m;
+            m.outpoint = outpoint;
+            m.value = entry.out.nValue;
+            m.height = entry.nHeight;
+            m.coinbase = entry.fCoinBase;
+            m.strictP2PKH = strict;
+            out.matches.push_back(m);
+            size_t seen = m_scanMaxRetained.load();
+            while (out.matches.size() > seen &&
+                !m_scanMaxRetained.compare_exchange_weak(seen, out.matches.size())) {
+            }
+        } else {
+            out.overflow = true;
+        }
+        return true;  // Continue iteration
+    });
+
+    // Publish only a view that is bound to the UTXO state it read: the
+    // generation read after the scan must equal the one read inside it. A
+    // block applied (or applied and undone) during the scan moves it, so such a
+    // view is answered but never cached. A scan whose callback never ran (an
+    // empty set) read no identity and is not cached either.
+    if (active.entered && out.Complete() && m_utxo_set->ViewGeneration() == out.viewGeneration) {
+        key = ScanKey(addrString, out.viewGeneration);
+        std::lock_guard<std::mutex> lock(m_scanCacheMutex);
+        auto it = m_scanIndex.find(key);
+        if (it != m_scanIndex.end()) {
+            m_scanCachedMatches -= it->second->view.matches.size();
+            m_scanLru.erase(it->second);
+            m_scanIndex.erase(it);
+        }
+        ScanCacheEntry e;
+        e.key = key;
+        e.stored = Now();
+        e.view = out;
+        m_scanCachedMatches += e.view.matches.size();
+        m_scanLru.push_front(std::move(e));
+        m_scanIndex[key] = m_scanLru.begin();
+        while (m_scanLru.size() > kScanCacheMaxEntries ||
+            m_scanCachedMatches > m_cacheMaxTotalMatches) {
+            m_scanCachedMatches -= m_scanLru.back().view.matches.size();
+            m_scanIndex.erase(m_scanLru.back().key);
+            m_scanLru.pop_back();
+        }
+    }
+    return ScanOutcome::OK;
+}
+
 std::string CRestAPI::HandleBalance(const std::string& address, const std::string& clientIP) {
     // Rate limit check
     if (!CheckRateLimit(clientIP, ENDPOINT_BALANCE)) {
@@ -149,50 +362,38 @@ std::string CRestAPI::HandleBalance(const std::string& address, const std::strin
     int64_t confirmed = 0;
     int64_t immature = 0;
     int64_t unconfirmed = 0;
-    unsigned int currentHeight = m_chainstate->GetHeight();
-    static const unsigned int COINBASE_MATURITY = 100;
 
-    // Get confirmed balance from UTXO set
-    m_utxo_set->ForEach([&](const COutPoint& outpoint, const CUTXOEntry& entry) {
-        // Check if this UTXO belongs to the address
-        if (!entry.out.IsNull() && entry.out.scriptPubKey.size() >= 20) {
-            // Extract pubkey hash from scriptPubKey (P2PKH format)
-            // Script format: OP_DUP OP_HASH160 <20-byte hash> OP_EQUALVERIFY OP_CHECKSIG
-            // Or simplified: <20-byte hash> for P2SH-like
-            const std::vector<uint8_t>& script = entry.out.scriptPubKey;
-            const std::vector<uint8_t>& addrData = addr.GetData();
-
-            // Compare address data (version byte + 20-byte hash)
-            if (addrData.size() >= 21) {
-                bool matches = false;
-                if (script.size() == 25 &&
-                    script[0] == 0x76 && script[1] == 0xa9 && script[2] == 0x14 &&
-                    script[23] == 0x88 && script[24] == 0xac) {
-                    // P2PKH: OP_DUP OP_HASH160 PUSH20 <20-byte hash> OP_EQUALVERIFY OP_CHECKSIG
-                    matches = std::equal(addrData.begin() + 1, addrData.begin() + 21, script.begin() + 3);
-                } else if (script.size() == 20) {
-                    // Direct 20-byte hash (legacy)
-                    matches = std::equal(addrData.begin() + 1, addrData.begin() + 21, script.begin());
-                }
-
-                if (matches) {
-                    // Skip UTXOs already spent by an in-flight mempool tx —
-                    // otherwise balance overstates what's actually spendable
-                    // and the light wallet picks a "rich" address whose
-                    // funds are all locked.
-                    if (m_mempool && m_mempool->IsSpent(outpoint)) {
-                        return true;
-                    }
-                    if (entry.fCoinBase && currentHeight < entry.nHeight + COINBASE_MATURITY) {
-                        immature += entry.out.nValue;
-                    } else {
-                        confirmed += entry.out.nValue;
-                    }
-                }
+    // Confirmed matches: cached per (address, view generation) or from ONE gated scan.
+    ScanView view;
+    const ScanOutcome outcome = GetAddressMatches(addr, address, view);
+    if (outcome == ScanOutcome::BUSY) {
+        return BuildBusyResponse();
+    }
+    if (outcome == ScanOutcome::UNAVAILABLE) {
+        return BuildErrorResponse(503, 2001, "Blockchain not initialized");
+    }
+    if (view.Complete()) {
+        // Every match was retained: the mempool filter is a per-request part.
+        const unsigned int currentHeight = static_cast<unsigned int>(view.viewHeight);
+        for (const ScanMatch& m : view.matches) {
+            if (!m.strictP2PKH)
+                continue;
+            if (m_mempool && m_mempool->IsSpent(m.outpoint)) {
+                continue;
+            }
+            if (IsImmatureCoinbase(m.coinbase, currentHeight, m.height)) {
+                immature += m.value;
+            } else {
+                confirmed += m.value;
             }
         }
-        return true;  // Continue iteration
-    });
+    } else {
+        // More matches than the retention bound (or some spent by the mempool):
+        // the totals were summed while the set streamed past, so they are
+        // complete whatever the match count.
+        confirmed = view.streamConfirmed;
+        immature = view.streamImmature;
+    }
 
     // Add unconfirmed balance from mempool transactions
     if (m_mempool) {
@@ -256,61 +457,54 @@ std::string CRestAPI::HandleUTXOs(const std::string& address, const std::string&
         return BuildErrorResponse(400, 1003, "Invalid address format");
     }
 
-    int currentHeight = m_chainstate->GetHeight();
-
-    // Collect UTXOs for this address
+    // Collect UTXOs for this address: cached per (address, view generation) or from
+    // ONE gated scan; the mempool spent-filter is applied per request. The
+    // height the confirmations are counted against is the one the scan saw.
     std::vector<std::string> utxoJsons;
     size_t count = 0;
 
-    m_utxo_set->ForEach([&](const COutPoint& outpoint, const CUTXOEntry& entry) {
+    ScanView view;
+    const ScanOutcome outcome = GetAddressMatches(addr, address, view);
+    if (outcome == ScanOutcome::BUSY) {
+        return BuildBusyResponse();
+    }
+    if (outcome == ScanOutcome::UNAVAILABLE) {
+        return BuildErrorResponse(503, 2001, "Blockchain not initialized");
+    }
+    const int currentHeight = view.viewHeight;
+    for (const ScanMatch& m : view.matches) {
         if (count >= MAX_UTXOS_PER_RESPONSE) {
-            return false;  // Stop iteration
+            break;
+        }
+        // Skip UTXOs already spent by an in-flight mempool tx. Light
+        // wallets have no independent view of the mempool, so without
+        // this filter they re-select these outputs and the next
+        // broadcast is rejected as a double-spend.
+        if (m_mempool && m_mempool->IsSpent(m.outpoint)) {
+            continue;
         }
 
-        // Check if this UTXO belongs to the address
-        if (!entry.out.IsNull() && entry.out.scriptPubKey.size() >= 20) {
-            const std::vector<uint8_t>& script = entry.out.scriptPubKey;
-            const std::vector<uint8_t>& addrData = addr.GetData();
+        int confirmations =
+            (m.height > 0 && currentHeight >= (int)m.height) ? (currentHeight - m.height + 1) : 0;
 
-            bool matches = false;
-            if (addrData.size() >= 21 && script.size() >= 20) {
-                if (script.size() == 20) {
-                    matches = std::equal(addrData.begin() + 1, addrData.begin() + 21, script.begin());
-                } else if (script.size() >= 23) {
-                    if (script[0] == 0x76 && script[1] == 0xa9 && script[2] == 0x14) {
-                        matches = std::equal(addrData.begin() + 1, addrData.begin() + 21, script.begin() + 3);
-                    }
-                }
-            }
+        std::ostringstream utxo;
+        utxo << "{";
+        utxo << "\"txid\":\"" << m.outpoint.hash.GetHex() << "\",";
+        utxo << "\"vout\":" << m.outpoint.n << ",";
+        utxo << "\"amount\":" << m.value << ",";
+        utxo << "\"amount_formatted\":\"" << FormatAmount(m.value) << "\",";
+        utxo << "\"confirmations\":" << confirmations << ",";
+        utxo << "\"coinbase\":" << (m.coinbase ? "true" : "false") << ",";
+        // Spendable now? A block reward is not until it has matured; a browser
+        // wallet must not select a coin whose "mature" is false.
+        utxo << "\"mature\":"
+             << (IsImmatureCoinbase(m.coinbase, static_cast<unsigned int>(currentHeight), m.height)
+                     ? "false" : "true");
+        utxo << "}";
 
-            if (matches) {
-                // Skip UTXOs already spent by an in-flight mempool tx. Light
-                // wallets have no independent view of the mempool, so without
-                // this filter they re-select these outputs and the next
-                // broadcast is rejected as a double-spend.
-                if (m_mempool && m_mempool->IsSpent(outpoint)) {
-                    return true;  // continue iterating, skip this one
-                }
-
-                int confirmations = (entry.nHeight > 0 && currentHeight >= (int)entry.nHeight)
-                    ? (currentHeight - entry.nHeight + 1) : 0;
-
-                std::ostringstream utxo;
-                utxo << "{";
-                utxo << "\"txid\":\"" << outpoint.hash.GetHex() << "\",";
-                utxo << "\"vout\":" << outpoint.n << ",";
-                utxo << "\"amount\":" << entry.out.nValue << ",";
-                utxo << "\"amount_formatted\":\"" << FormatAmount(entry.out.nValue) << "\",";
-                utxo << "\"confirmations\":" << confirmations << ",";
-                utxo << "\"coinbase\":" << (entry.fCoinBase ? "true" : "false");
-                utxo << "}";
-
-                utxoJsons.push_back(utxo.str());
-                count++;
-            }
-        }
-        return true;  // Continue iteration
-    });
+        utxoJsons.push_back(utxo.str());
+        count++;
+    }
 
     // Build response
     std::ostringstream oss;
@@ -323,7 +517,8 @@ std::string CRestAPI::HandleUTXOs(const std::string& address, const std::string&
     }
     oss << "],";
     oss << "\"count\":" << utxoJsons.size() << ",";
-    oss << "\"truncated\":" << (count >= MAX_UTXOS_PER_RESPONSE ? "true" : "false");
+    oss << "\"truncated\":"
+        << ((count >= MAX_UTXOS_PER_RESPONSE || view.overflow) ? "true" : "false");
     oss << "}";
 
     return BuildHTTPResponse(200, oss.str());
@@ -347,72 +542,38 @@ std::string CRestAPI::HandleTransaction(const std::string& txid, const std::stri
     uint256 hash;
     hash.SetHex(txid);
 
-    // Check mempool first
-    if (m_mempool->Exists(hash)) {
-        std::ostringstream oss;
-        oss << "{";
-        oss << "\"txid\":\"" << hash.GetHex() << "\",";
+    // Mempool -> healthy txindex -> 404. No block walk: this endpoint used to
+    // read up to 1000 block bodies per request (RPCH PR-1, RPC-2/3).
+    TxLookupResult found;
+    std::string lookupErr;
+    if (!CRPCServer::LookupTransaction(m_mempool, m_blockchain, m_chainstate, hash, nullptr, found,
+            lookupErr, m_txBlockReader)) {
+        // A definitive miss (and a node run without txindex, as before) is a
+        // 404. "Index still syncing", "index unusable" and "chain not
+        // initialized" are the node's state, so a client (explorer, relayer)
+        // retries or alerts on a 503 that carries the reason instead of
+        // concluding the tx does not exist.
+        if (found.status == TxLookupStatus::MISS || found.status == TxLookupStatus::NO_INDEX) {
+            return BuildErrorResponse(404, 3001, "Transaction not found");
+        }
+        return BuildErrorResponse(503, 2002, lookupErr);
+    }
+
+    std::ostringstream oss;
+    oss << "{";
+    oss << "\"txid\":\"" << hash.GetHex() << "\",";
+    if (found.in_mempool) {
         oss << "\"confirmations\":0,";
         oss << "\"in_mempool\":true";
-        oss << "}";
-        return BuildHTTPResponse(200, oss.str());
+    } else {
+        oss << "\"blockhash\":\"" << found.block_hash.GetHex() << "\",";
+        oss << "\"blockheight\":" << found.height << ",";
+        oss << "\"in_active_chain\":" << (found.in_active_chain ? "true" : "false") << ",";
+        oss << "\"confirmations\":" << found.confirmations << ",";
+        oss << "\"in_mempool\":false";
     }
-
-    // Search blockchain (last 1000 blocks for performance)
-    CBlockIndex* pTip = m_chainstate->GetTip();
-    if (!pTip) {
-        return BuildErrorResponse(503, 2002, "Chain state not initialized");
-    }
-
-    const int MAX_BLOCKS_TO_SEARCH = 1000;
-    int blocksSearched = 0;
-    CBlockIndex* pCurrent = pTip;
-
-    while (pCurrent && blocksSearched < MAX_BLOCKS_TO_SEARCH) {
-        CBlock block;
-        uint256 blockHash = pCurrent->GetBlockHash();
-
-        if (!m_blockchain->ReadBlock(blockHash, block)) {
-            pCurrent = pCurrent->pprev;
-            blocksSearched++;
-            continue;
-        }
-
-        // Search transactions in block
-        const uint8_t* ptr = block.vtx.data();
-        const uint8_t* end = block.vtx.data() + block.vtx.size();
-
-        while (ptr < end) {
-            CTransaction tx;
-            size_t bytesConsumed = 0;
-            std::string deserializeError;
-
-            if (!tx.Deserialize(ptr, end - ptr, &deserializeError, &bytesConsumed)) {
-                break;
-            }
-
-            if (tx.GetHash() == hash) {
-                int confirmations = pTip->nHeight - pCurrent->nHeight + 1;
-
-                std::ostringstream oss;
-                oss << "{";
-                oss << "\"txid\":\"" << hash.GetHex() << "\",";
-                oss << "\"blockhash\":\"" << blockHash.GetHex() << "\",";
-                oss << "\"blockheight\":" << pCurrent->nHeight << ",";
-                oss << "\"confirmations\":" << confirmations << ",";
-                oss << "\"in_mempool\":false";
-                oss << "}";
-                return BuildHTTPResponse(200, oss.str());
-            }
-
-            ptr += bytesConsumed;
-        }
-
-        pCurrent = pCurrent->pprev;
-        blocksSearched++;
-    }
-
-    return BuildErrorResponse(404, 3001, "Transaction not found");
+    oss << "}";
+    return BuildHTTPResponse(200, oss.str());
 }
 
 std::string CRestAPI::HandleBroadcast(const std::string& body, const std::string& clientIP) {
@@ -476,7 +637,8 @@ std::string CRestAPI::HandleBroadcast(const std::string& body, const std::string
         return BuildErrorResponse(400, 1009, "Failed to add to mempool: " + mempool_error);
     }
 
-    // Success - transaction will be relayed to network
+    // Success: announce to peers now, as the wallet send does (the rebroadcast loop is only the backstop).
+    AnnounceLocalTransaction(txid);
     std::ostringstream oss;
     oss << "{";
     oss << "\"txid\":\"" << txid.GetHex() << "\",";
@@ -533,6 +695,11 @@ std::string CRestAPI::HandleInfo(const std::string& clientIP) {
     oss << "\"height\":" << height << ",";
     oss << "\"bestblockhash\":\"" << bestBlockHash.GetHex() << "\",";
     oss << "\"chain\":\"" << chain << "\",";
+    // "chain" is only main or test: DIL and DilV both answer "main". "network" is the node's own network name
+    // (mainnet, dilv, testnet, regtest), the one answer that tells the two coins apart. A wallet that must be
+    // sure which coin it is paying (a bridge deposit) reads this field.
+    oss << "\"network\":\""
+        << (Dilithion::g_chainParams ? Dilithion::g_chainParams->GetNetworkName() : "unknown") << "\",";
     oss << "\"difficulty\":" << difficulty;
     oss << "}";
 
@@ -578,7 +745,9 @@ std::string CRestAPI::HandleFee(const std::string& clientIP) {
 
 // Helper methods
 
-std::string CRestAPI::BuildHTTPResponse(int statusCode, const std::string& body) {
+std::string CRestAPI::BuildHTTPResponse(
+    int statusCode, const std::string& body, const std::string& extraHeaders)
+{
     std::string statusText;
     switch (statusCode) {
         case 200: statusText = "OK"; break;
@@ -597,6 +766,7 @@ std::string CRestAPI::BuildHTTPResponse(int statusCode, const std::string& body)
     // CVE-2026-RPC-CORS: NO CORS headers. Same-origin only. Browsers cannot
     // read REST responses cross-origin, preventing drive-by data exfil.
     response << "Cache-Control: no-cache\r\n";
+    response << extraHeaders;
     response << "Connection: close\r\n";
     response << "\r\n";
     response << body;
@@ -606,6 +776,14 @@ std::string CRestAPI::BuildHTTPResponse(int statusCode, const std::string& body)
 
 std::string CRestAPI::BuildRateLimitResponse() {
     return BuildHTTPResponse(429, "{\"error\":{\"code\":4001,\"message\":\"Rate limit exceeded\"}}");
+}
+
+std::string CRestAPI::BuildBusyResponse()
+{
+    return BuildHTTPResponse(503,
+        "{\"error\":{\"code\":4003,\"message\":\"Busy: a UTXO scan is already in progress, retry "
+        "shortly\"}}",
+        "Retry-After: " + std::to_string(kScanBusyRetryAfterSeconds) + "\r\n");
 }
 
 std::string CRestAPI::BuildNotFoundResponse() {

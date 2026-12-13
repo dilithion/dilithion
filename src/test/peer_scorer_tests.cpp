@@ -3,7 +3,7 @@
 //
 // Phase 2 Day 2 AM: CPeerScorer unit tests.
 //
-// Covers (per port_phase_2_implementation_plan.md §4.1):
+// Covers (per the port's Phase 2 implementation plan, §4.1):
 //   * Public IPeerScorer API: both Misbehaving overloads, GetScore,
 //     ResetScore, SetBanThreshold, GetBanThreshold
 //   * DefaultWeight policy table parity

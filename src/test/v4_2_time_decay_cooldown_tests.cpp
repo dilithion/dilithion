@@ -1,6 +1,6 @@
 // v4.2.0 — Time-decay cooldown unit tests.
 //
-// Spec: .claude/contracts/v4_2_time_decay_cooldown_spec.md (§7.1)
+// Spec: the v4.2 time-decay cooldown spec (internal), §7.1
 // Tests the new self-correcting cooldown rule that REPLACES the v4.1
 // stall-exemption-tier system. Coverage:
 //
@@ -467,7 +467,7 @@ void test_time_decay_does_not_subsume_consecutive_check() {
     int64_t ts_after_43min = 1010000 + 43*60;
     V42_CHECK(!t.IsInCooldown(attacker, 201, ts_after_43min));
 
-    // chain.cpp's CheckConsecutiveMiner would reject this even though
+    // chain.cpp's LegacyTrackerCheckConsecutiveMiner would reject this even though
     // IsInCooldown returns false — they enforce separate invariants.
     // This test ONLY verifies that IsInCooldown does NOT pretend to
     // enforce the consecutive constraint. That orthogonality is the

@@ -19,7 +19,7 @@ The authoritative spec is the master roadmap at `.claude/contracts/archived_wall
 ## Repo & stack
 
 - **GitHub:** `github.com/dilithion/Wallet` — private during build, public when Phase 4 ships
-- **Local path:** `c:\Users\will\wallet` (lowercase to satisfy npm; GitHub repo is capitalized as `Wallet`)
+- **Local path:** `<wallet-repo>` (lowercase to satisfy npm; GitHub repo is capitalized as `Wallet`)
 - **Stack:** Next.js 16 (App Router) + React 19 + TypeScript + Tailwind v4 + shadcn/ui (new-york, neutral, css-vars) + pnpm
 - **pnpm install:** use `npx pnpm@latest` — corepack global install needs admin rights this machine doesn't have
 - **Build constraint:** `pnpm build` must exit clean. Never enable `ignoreBuildErrors` in `next.config.*`. Strict TS, no `any` without explicit `// reason:` comment
@@ -59,7 +59,7 @@ These are not up for renegotiation inside a phase. If a phase forces revisiting 
 
 ## Critical crypto parameters (MUST MATCH legacy exactly)
 
-The legacy web wallet at `c:\Users\will\dilithion\website\wallet.html` already implements all of this — when in doubt, port from there. These values are non-negotiable because existing IndexedDB blobs and node-wallet imports must continue to decrypt.
+The legacy web wallet at `<repo>\website\wallet.html` already implements all of this — when in doubt, port from there. These values are non-negotiable because existing IndexedDB blobs and node-wallet imports must continue to decrypt.
 
 ### Encryption
 - PBKDF2-SHA256, **100,000 iterations**, 16-byte random salt, AES-256-GCM
@@ -80,7 +80,7 @@ The legacy web wallet at `c:\Users\will\dilithion\website\wallet.html` already i
 
 ### Signing
 - WASM Dilithium3 (`dilithium.js` exposing `_dilithium_keypair / _sign / _verify`)
-- Built from the Dilithium reference implementation. Existing build at `c:\Users\will\dilithion\website\js\dilithium.wasm` (24KB)
+- Built from the Dilithium reference implementation. Existing build at `<repo>\website\js\dilithium.wasm` (24KB)
 - **Per-input weight: 5,265 bytes** (signature 3,309 + pubkey 1,952). Critical for fee estimation and consolidation thresholds.
 
 ---

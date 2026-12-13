@@ -1,0 +1,17 @@
+# expect: no build_ref input
+name: fixture
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*', '!v0-rehearsal-*']
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+    - name: Build
+      run: make
+    - name: Assert binary version stamp matches release tag (BLOCKING)
+      if: startsWith(github.ref, 'refs/tags/')
+      run: bash assert_version_stamp.sh x v1
+    - name: Assert no tracked file is modified by the build (BLOCKING)
+      run: bash assert_clean_tree.sh

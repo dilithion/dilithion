@@ -4,13 +4,18 @@
 #ifndef DILITHION_NODE_FORK_CANDIDATE_H
 #define DILITHION_NODE_FORK_CANDIDATE_H
 
+#include <node/fork_stage_mutex.h>
 #include <primitives/block.h>
 #include <uint256.h>
 #include <atomic>
 #include <chrono>
+#include <functional>
 #include <map>
 #include <mutex>
+#include <optional>
+#include <set>
 #include <string>
+#include <vector>
 
 /**
  * @brief Status of a block within a fork candidate
@@ -37,6 +42,11 @@ inline const char* ForkBlockStatusToString(ForkBlockStatus status) {
     }
 }
 
+/// Fold R7 (A2): the CLASS of a pre-validation rejection, recorded by the kernel (not recovered from
+/// the reason string). Definitive = intrinsic to the block; Transient = may clear later or depends on
+/// this node's state (future timestamp, identity DB not initialised).
+enum class ForkRejectKind { None, Definitive, Transient };
+
 /**
  * @brief A single block within a fork candidate
  *
@@ -48,6 +58,7 @@ struct ForkBlock {
     int32_t height;             // Block height
     ForkBlockStatus status;     // Current validation status
     std::string invalidReason;  // Reason for rejection (if INVALID)
+    ForkRejectKind rejectKind{ForkRejectKind::None};  // fold R7: set by the kernel with every rejection
 
     ForkBlock() : height(0), status(ForkBlockStatus::PENDING) {}
 
@@ -68,7 +79,14 @@ struct ForkBlock {
  * Key principle: The current chain is NEVER disconnected until ALL fork
  * blocks are pre-validated and ready for activation via ActivateBestChain.
  *
- * Thread-safety: Methods that modify state are protected by m_mutex.
+ * Thread-safety (NETH-4 fold R3, ONE lock): every mutating or state-reading
+ * method takes the manager's stage mutex (ForkStageMutex, recursive), passed
+ * to the constructor. There is no per-candidate mutex. No method hands out a
+ * pointer or reference into fork state: a ForkBlock is observed only by value
+ * (CopyForkBlockAtHeight) or by status (GetBlockStatus), and its verdict is
+ * written only by SetBlockVerdict under the lock. Immutable-after-construction
+ * accessors (GetForkId, GetForkPointHeight, GetExpectedTipHeight,
+ * GetTimeoutSeconds, GetBlockCount) are lock-free.
  */
 class ForkCandidate {
 public:
@@ -78,13 +96,18 @@ public:
      * @param forkTipHash     Storage hash of the fork's tip block (from competing tips)
      * @param forkPointHeight Height where fork diverges from main chain
      * @param expectedTipHeight Expected height of fork tip
-     * @param expectedHashes  Map of height -> storage hash for fork ancestry
+     * @param expectedHashes  Map of height -> storage hash for fork ancestry.
+     *                        NETH-4 fold R3: a PARTIAL map (one that does not cover
+     *                        EXACTLY every height in (forkPoint, expectedTip]) is
+     *                        dropped to empty, so a fork is either fully
+     *                        hash-mapped or hash-less, never mixed.
      */
-    ForkCandidate(const uint256& forkTipHash, int32_t forkPointHeight, int32_t expectedTipHeight,
+    ForkCandidate(ForkStageMutex& stageLock, const uint256& forkTipHash, int32_t forkPointHeight,
+                  int32_t expectedTipHeight,
                   const std::map<int32_t, uint256>& expectedHashes = {});
 
     // Accessors
-    const uint256& GetForkId() const { return m_forkId; }
+    uint256 GetForkId() const { return m_forkId; }  // by value: no reference into fork state escapes
     int32_t GetForkPointHeight() const { return m_forkPointHeight; }
     int32_t GetExpectedTipHeight() const { return m_expectedTipHeight; }
     int32_t GetBlockCount() const { return m_expectedTipHeight - m_forkPointHeight; }
@@ -99,14 +122,51 @@ public:
      */
     bool AddBlock(const CBlock& block, const uint256& hash, int32_t height);
 
+    /// NETH-4 fold R3: the pointer accessors (GetBlockAtHeight, GetBlocksInOrder)
+    /// are DELETED. A staged block is observed by value or by status, under the
+    /// stage lock; its verdict is committed only by SetBlockVerdict.
+    bool HasBlockAtHeight(int32_t height) const;
+
+    /// nullopt = no block staged at `height`.
+    std::optional<ForkBlockStatus> GetBlockStatus(int32_t height) const;
+
+    /// A value copy of the staged ForkBlock (block, hash, height, status, reason);
+    /// nullopt = none. Never a pointer into m_blocks.
+    std::optional<ForkBlock> CopyForkBlockAtHeight(int32_t height) const;
+
     /**
-     * @brief Get a block at a specific height
+     * @brief Commit a pre-validation verdict onto the staged block.
      *
-     * @param height Block height to retrieve
-     * @return Pointer to ForkBlock, or nullptr if not present
+     * Under the stage lock: if no block is staged at `height` or the staged
+     * block is not `hash`, log and return false; else write status/reason,
+     * and on PREVALIDATED stamp the activity clock (the stamp follows the
+     * block, so it can never land on a different candidate than the block).
      */
-    ForkBlock* GetBlockAtHeight(int32_t height);
-    const ForkBlock* GetBlockAtHeight(int32_t height) const;
+    bool SetBlockVerdict(int32_t height, const uint256& hash, ForkBlockStatus status,
+                         const std::string& reason);
+
+    /// NETH-4: true only if this fork HAS expected hashes and `hash` is the
+    /// (current) expected hash at `height`. Unlike IsExpectedBlock, a height-only
+    /// acceptance (no expected hashes / no entry at the height) is NOT a match.
+    bool HashMatchesExpected(const uint256& hash, int32_t height) const;
+
+    /// NETH-4: snapshot of the expected hashes (height -> hash).
+    std::map<int32_t, uint256> GetExpectedHashesSnapshot() const;
+
+    /// NETH-4 fold R1 (F-5): every hash this fork ever REQUESTED -- the current
+    /// expected hashes plus those UpdateExpectedHash superseded. The hash-keyed
+    /// in-flight clear must release all of them (a superseded request is still
+    /// this fork's, and would otherwise hold its height slot until it stalls).
+    std::vector<uint256> GetRequestedHashesSnapshot() const;
+
+    /// NETH-4 fold R1: value-copy accessors. They never hand out a pointer
+    /// into m_blocks, so a concurrent RemoveBlockIfHash cannot dangle them.
+    bool GetBlockHashAtHeight(int32_t height, uint256& hashOut) const;
+    bool CopyBlockAtHeight(int32_t height, CBlock& blockOut, uint256& hashOut) const;
+
+    /// NETH-4: drop the staged block at `height` iff it is the block `hash`
+    /// (a failed non-matching block must not squat the slot of the real one).
+    bool RemoveBlockIfHash(int32_t height, const uint256& hash);
 
     /**
      * @brief Check if all expected blocks have been received
@@ -134,19 +194,18 @@ public:
     int32_t GetHighestPrevalidatedHeight() const;
 
     /**
+     * NETH-4 fold R5 (F2): the highest PREVALIDATED height whose block hash
+     * satisfies `indexed` (the caller passes "has a block index"), copied out
+     * in ONE hold: scan and copy cannot disagree, so there is no copy-failure
+     * branch. Returns false if no staged block qualifies.
+     */
+    bool CopyHighestIndexedPrevalidated(const std::function<bool(const uint256&)>& indexed,
+                                        CBlock& blockOut, uint256& hashOut, int32_t& heightOut) const;
+
+    /**
      * @brief Get the number of blocks currently received
      */
     int32_t GetReceivedBlockCount() const;
-
-    /**
-     * @brief Check if any block has failed validation
-     */
-    bool HasValidationFailure() const { return m_validationFailed.load(); }
-
-    /**
-     * @brief Mark that a validation failure occurred
-     */
-    void SetValidationFailed() { m_validationFailed.store(true); }
 
     /**
      * @brief Check if fork has timed out (60s of no blocks)
@@ -154,20 +213,24 @@ public:
     bool IsTimedOut() const;
 
     /**
-     * @brief Update the last block received timestamp
+     * @brief Update the last block received timestamp. Production stamps it
+     *        via SetBlockVerdict (PREVALIDATED), not PreValidateBlock.
      */
     void TouchLastBlockTime();
 
     /**
-     * @brief Record a hash mismatch (block arrived at expected height with wrong hash)
+     * @brief NETH-4 fold R1 (F-2): hash-keyed mismatch count.
      *
-     * Called when ProcessNewBlock receives a block in the fork's height range
-     * but with a different hash than expected. After MAX_HASH_MISMATCHES,
-     * the fork candidate's expected hashes are considered stale.
+     * Counts `hash` once per fork: a hash already counted returns 0 and does
+     * not advance the counter, so replaying one work-bearing block cannot walk
+     * the fork toward MAX_HASH_MISMATCHES.
      *
-     * @return Current mismatch count after increment
+     * @return the new count, or 0 if this hash was already counted
      */
-    int RecordHashMismatch();
+    int RecordHashMismatch(const uint256& hash);
+
+    /// NETH-4 fold R1 (F-2): true if `hash` was already counted as a mismatch.
+    bool IsMismatchCounted(const uint256& hash) const;
 
     /**
      * @brief Check if too many hash mismatches have occurred
@@ -176,12 +239,8 @@ public:
      */
     bool HasExcessiveHashMismatches() const;
 
-    /**
-     * @brief Get all blocks in height order for chain switch
-     *
-     * @return Vector of (height, ForkBlock*) pairs, sorted by height ascending
-     */
-    std::vector<std::pair<int32_t, ForkBlock*>> GetBlocksInOrder();
+    /// Hash mismatches recorded so far (NETH-4 test/diagnostic accessor).
+    int GetHashMismatchCount() const;
 
     /**
      * @brief Get fork statistics for logging
@@ -234,7 +293,7 @@ public:
      *
      * IsTimedOut() compares steady_clock::now() to m_lastBlockTime against
      * GetTimeoutSeconds(). Production code touches m_lastBlockTime via
-     * TouchLastBlockTime() (called when AddBlock advances state). Tests
+     * TouchLastBlockTime() (called by SetBlockVerdict when a block is committed PREVALIDATED). Tests
      * exercising the timeout predicate need to backdate m_lastBlockTime
      * without sleeping — this seam writes it directly.
      *
@@ -248,7 +307,7 @@ public:
      *   bigger Makefile restructuring than the MEDIUM warrants).
      *
      *   Misuse risk being mitigated: IsTimedOut() is consumed by the
-     *   production Tick handler at fork_manager.cpp triggering CancelFork.
+     *   production timeout path, ForkManager::CancelIfTimedOut.
      *   A misuse from any future caller could artificially fire the
      *   timeout path on a live fork → premature cancellation → reorg-
      *   window misbehavior. The deprecated attribute makes the foot-gun
@@ -284,7 +343,12 @@ private:
     int32_t m_forkPointHeight;         // Height where fork diverges
     int32_t m_expectedTipHeight;       // Expected tip height
 
-    mutable std::mutex m_mutex;        // Protects m_blocks
+    // NETH-4 fold R3: the ONE fork lock (the manager's stage mutex). Guards
+    // m_blocks (membership AND ForkBlock contents), m_expectedHashes,
+    // m_retiredHashes, m_forkIdentities, m_countedMismatchHashes,
+    // m_hashMismatchCount and m_lastBlockTime. m_forkId / m_forkPointHeight /
+    // m_expectedTipHeight are immutable after construction (lock-free reads).
+    ForkStageMutex& m_lock;
     std::map<int32_t, ForkBlock> m_blocks;  // height -> ForkBlock
 
     std::map<int32_t, uint256> m_expectedHashes;  // height -> expected storage hash
@@ -293,10 +357,11 @@ private:
     // Captures MIK registrations from earlier fork blocks so later blocks can reference them
     std::map<std::vector<uint8_t>, std::vector<uint8_t>> m_forkIdentities;  // identity bytes -> pubkey
 
-    std::atomic<bool> m_validationFailed{false};  // Any block failed?
-    std::atomic<int> m_hashMismatchCount{0};       // Blocks arriving with wrong hash
+    int m_hashMismatchCount{0};                    // Blocks arriving with wrong hash (m_lock)
 
     std::chrono::steady_clock::time_point m_lastBlockTime;  // For timeout detection
+    std::set<uint256> m_countedMismatchHashes;  // NETH-4 R1: hashes already counted (guarded by m_lock)
+    std::vector<uint256> m_retiredHashes;       // NETH-4 R1: expected hashes UpdateExpectedHash superseded (m_lock)
 
     static constexpr int MAX_HASH_MISMATCHES = 10;    // Cancel fork after this many mismatches
 };

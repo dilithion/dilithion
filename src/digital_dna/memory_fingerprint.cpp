@@ -12,6 +12,10 @@
 
 namespace digital_dna {
 
+// Cancel is polled every CANCEL_CHECK_MASK+1 iterations of the long inner loops
+// (a few ms at DRAM-latency pointer-chase speed).
+static constexpr size_t CANCEL_CHECK_MASK = 0x3FFF;
+
 // Probe sizes: 4KB to 64MB in powers of 2
 const std::vector<uint32_t> MemoryFingerprintCollector::PROBE_SIZES = {
     4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048,
@@ -41,6 +45,7 @@ MemoryProbeResult MemoryFingerprintCollector::probe_random_access(uint32_t worki
 
     std::mt19937 rng(working_set_kb);  // Deterministic seed per size
     for (size_t i = num_entries - 1; i > 0; i--) {
+        if ((i & (CANCEL_CHECK_MASK)) == 0 && cancelled()) return result;
         std::uniform_int_distribution<size_t> dist(0, i);
         size_t j = dist(rng);
         std::swap(indices[i], indices[j]);
@@ -48,6 +53,7 @@ MemoryProbeResult MemoryFingerprintCollector::probe_random_access(uint32_t worki
 
     // Build pointer-chase: buffer[indices[i]] = indices[i+1]
     for (size_t i = 0; i < num_entries - 1; i++) {
+        if ((i & (CANCEL_CHECK_MASK)) == 0 && cancelled()) return result;
         buffer[indices[i]] = indices[i + 1];
     }
     buffer[indices[num_entries - 1]] = indices[0];  // Close the cycle
@@ -55,6 +61,7 @@ MemoryProbeResult MemoryFingerprintCollector::probe_random_access(uint32_t worki
     // Warmup: traverse half the chain
     uint32_t idx = indices[0];
     for (uint32_t i = 0; i < iterations / 4; i++) {
+        if ((i & (CANCEL_CHECK_MASK)) == 0 && cancelled()) return result;
         idx = buffer[idx];
     }
 
@@ -62,6 +69,8 @@ MemoryProbeResult MemoryFingerprintCollector::probe_random_access(uint32_t worki
     auto start = std::chrono::high_resolution_clock::now();
 
     for (uint32_t i = 0; i < iterations; i++) {
+        // One load per CANCEL_CHECK_MASK+1 accesses; the measured chain is unchanged.
+        if ((i & (CANCEL_CHECK_MASK)) == 0 && cancelled()) return result;
         idx = buffer[idx];
     }
 
@@ -73,6 +82,7 @@ MemoryProbeResult MemoryFingerprintCollector::probe_random_access(uint32_t worki
     (void)sink;
 
     result.access_time_ns = static_cast<double>(elapsed_ns) / iterations;
+    if (cancelled()) return result;
     result.bandwidth_mbps = probe_bandwidth(working_set_kb);
 
     return result;
@@ -92,6 +102,7 @@ double MemoryFingerprintCollector::probe_bandwidth(uint32_t working_set_kb) {
     auto start = std::chrono::high_resolution_clock::now();
 
     for (uint32_t p = 0; p < passes; p++) {
+        if (cancelled()) return 0.0;  // one pass is <= ~10 ms (64 MB at DRAM bandwidth)
         const uint64_t* ptr = reinterpret_cast<const uint64_t*>(buffer.data());
         size_t count = size_bytes / sizeof(uint64_t);
         for (size_t i = 0; i < count; i++) {
@@ -169,8 +180,12 @@ MemoryFingerprint MemoryFingerprintCollector::collect() {
     MemoryFingerprint fp;
     fp.access_curve.reserve(PROBE_SIZES.size());
 
+    probes_entered_.store(0);
     for (uint32_t size_kb : PROBE_SIZES) {
+        if (cancelled()) return MemoryFingerprint{};
+        probes_entered_.fetch_add(1);
         auto result = probe_random_access(size_kb, ACCESSES_PER_PROBE);
+        if (cancelled()) return MemoryFingerprint{};  // result may be partial: discard
         fp.access_curve.push_back(result);
     }
 

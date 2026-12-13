@@ -339,6 +339,13 @@ IDNARegistry::RegisterResult DNARegistryDB::update_identity(const DigitalDNA& dn
 
         // Write history entry for the OLD DNA being superseded
         if (oldDna) {
+            std::string histPrefix = HIST_KEY_PREFIX + address_to_hex(dna.mik_identity) + ":";
+            // Evict oldest entries BEFORE adding the new one so the post-write
+            // count stays <= MAX_HISTORY_PER_MIK (digital_dna.h). Same cap as
+            // the register_identity overwrite path above; without it this path
+            // (one call per stored attestation, via UpdateVerificationStatus)
+            // grew a MIK's history without bound.
+            evict_old_history(db_.get(), batch, histPrefix, IDNARegistry::MAX_HISTORY_PER_MIK);
             std::string histKey = make_hist_key(dna.mik_identity, now);
             batch.Put(histKey, existing);  // existing = serialized old DNA
         }

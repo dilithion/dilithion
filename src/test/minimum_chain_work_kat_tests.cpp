@@ -5,7 +5,7 @@
 //
 // A KAT pins what a constant IS. It does not, and must not, assert who chose it
 // or that anyone ratified it. The approval lives in decision row
-// D-DIL-2026-09-07-2 (dilithion-strategy 00-context/DECISION_REGISTER.md) and is
+// D-DIL-2026-09-07-2 (the project decision register) and is
 // cited from chainparams.cpp; this suite deliberately asserts nothing about it.
 // If the row were withdrawn tomorrow these assertions would all still be
 // correct, because they are about arithmetic, not authority.
@@ -263,7 +263,7 @@ void test_thresholds_are_nonzero_and_dilv_margin_is_re_derived()
     // re-derived here, from its own measured tip height, with no literal.
     //
     // The live tip figures are recorded where they belong -- as provenance, in
-    // missions/lp10-headerssync-wiring/PROVENANCE_dil_nbits_dump.md -- not as
+    // the mission provenance notes (<strategy-repo>) -- not as
     // assertions pretending to be checks.
 
     // Strictly above zero, or the gate is a no-op even once wired. This one CAN

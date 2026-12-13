@@ -1873,7 +1873,8 @@
                         <strong style="color: #22c55e;">Full Node Mode</strong>
                         <p style="font-size: 0.85rem; color: var(--text-secondary); margin: 8px 0 0 0;">
                             Connect to your local Dilithion node for faster queries and mining support.
-                            Your keys stay in the browser - the node only provides blockchain data.
+                            In this mode your own node holds your keys and signs your payments, so the page
+                            trusts your node. A bridge deposit is checked against what you confirmed before it is sent.
                         </p>
                     </div>
                     <div id="lightModeDesc" style="display: none; background: rgba(200, 162, 78, 0.1); padding: 12px; border-radius: 8px;">
@@ -1881,6 +1882,8 @@
                         <p style="font-size: 0.85rem; color: var(--text-secondary); margin: 8px 0 0 0;">
                             Connect to Dilithion seed nodes. No local node required.
                             Perfect for checking balance and sending DIL on the go.
+                            Your keys stay in the browser. The page trusts the seed server for coin amounts: a fee
+                            limit catches a wrong fee, but not a server that reports one of your coins as smaller than it is.
                         </p>
                     </div>
                 </div>
@@ -2314,6 +2317,9 @@
         // Active chain: 'dil' or 'dilv'
         let activeChain = 'dil';  // Always start on DIL
         let chainSwitchGen = 0;   // Generation counter to discard stale async responses
+        // 'deposit' or 'send' while a payment is between its start and its final message. While it is set the
+        // network cannot be switched (a payment is built, signed and broadcast on ONE chain).
+        let paymentLock = null;
         let chainPorts = { dil: 8332, dilv: 9332 };
         try {
             const savedPorts = JSON.parse(localStorage.getItem('dilithionChainPorts') || 'null');
@@ -2372,8 +2378,18 @@
             chainPorts[servedOrigin.chain] = servedOrigin.port;
         }
 
+        // A payment is in progress when a deposit or send is running, or a Full Node send has been estimated
+        // and is waiting for Confirm or Cancel (its Confirm would be sent to whichever node is selected then).
+        function paymentInProgress() {
+            return paymentLock !== null || pendingSend !== null;
+        }
+
         function switchChain(chain) {
             if (chain === activeChain) return;
+            if (paymentInProgress()) {
+                showNotification('Finish or cancel the current payment before switching network', 'error');
+                return;
+            }
             // dilv-node-wallet-csp-origin: on a node-served page each chain lives
             // at a different origin (DIL :8332 / DilV :9332) and CSP
             // `connect-src 'self'` forbids reaching the other port from this
@@ -2397,6 +2413,10 @@
             activeChain = chain;
             const myGen = ++chainSwitchGen;  // Capture generation for stale detection
             localStorage.setItem('dilithionActiveChain', chain);
+
+            // A bridge deposit is paid on the wallet's active chain: keep the bridge tab's
+            // deposit toggle on it.
+            bridgeSelectDepositChain(chain);
 
             // Update toggle buttons
             const btnDil = document.getElementById('chainBtnDil');
@@ -2590,6 +2610,12 @@
 
         // Save settings
         function saveSettings() {
+            // A payment names its node when it starts. Pointing the page at another node while one is running (or a
+            // Full Node send is waiting for Confirm) would send it to a node the customer did not review.
+            if (paymentInProgress()) {
+                showNotification('Finish or cancel the current payment before changing settings', 'error');
+                return;
+            }
             rpcConfig.host = document.getElementById('rpcHost').value;
             rpcConfig.port = parseInt(document.getElementById('rpcPort').value);
             // Manual-override credentials are kept in memory only (not persisted).
@@ -3261,9 +3287,17 @@
             const accepted = miningInfo.blocks_accepted || 0;
             const blocksEl = document.getElementById('blocksFound');
             if (submitted > 0 && submitted !== accepted) {
-                blocksEl.innerHTML = '<span style="color:#C8B560;">' + accepted + '</span>' +
-                    ' <span style="color:#8A8A80;font-size:11px;">accepted &middot; ' +
-                    submitted + ' submitted</span>';
+                // The counts are the node's word: written as text, never parsed as HTML.
+                blocksEl.textContent = '';
+                const acc = document.createElement('span');
+                acc.style.color = '#C8B560';
+                acc.textContent = String(accepted);
+                const sub = document.createElement('span');
+                sub.style.cssText = 'color:#8A8A80;font-size:11px;';
+                sub.textContent = 'accepted · ' + submitted + ' submitted';
+                blocksEl.appendChild(acc);
+                blocksEl.appendChild(document.createTextNode(' '));
+                blocksEl.appendChild(sub);
             } else {
                 blocksEl.textContent = accepted;
             }
@@ -4007,7 +4041,14 @@
 
             } catch (e) {
                 console.error('[AddressList] Error:', e);
-                content.innerHTML = '<div style="color: #ff6b6b; font-size: 13px; padding: 12px 0;">Error loading addresses: ' + e.message + '</div>';
+                // e.message can come from a remote node: written as text, never as HTML.
+                content.textContent = '';
+                const errBox = document.createElement('div');
+                errBox.style.color = '#ff6b6b';
+                errBox.style.fontSize = '13px';
+                errBox.style.padding = '12px 0';
+                errBox.textContent = 'Error loading addresses: ' + e.message;
+                content.appendChild(errBox);
             }
         }
 
@@ -4129,7 +4170,11 @@
                     words.forEach((word, index) => {
                         const wordDiv = document.createElement('div');
                         wordDiv.style.cssText = 'background: var(--bg-darker); padding: 10px 12px; border-radius: 6px; border: 1px solid var(--border); font-family: "JetBrains Mono", monospace; font-size: 0.85rem;';
-                        wordDiv.innerHTML = `<span style="color: var(--text-muted); margin-right: 8px;">${index + 1}.</span>${word}`;
+                        const num = document.createElement('span');
+                        num.style.cssText = 'color: var(--text-muted); margin-right: 8px;';
+                        num.textContent = (index + 1) + '.';
+                        wordDiv.appendChild(num);
+                        wordDiv.appendChild(document.createTextNode(String(word)));   // the node's text, never parsed as HTML
                         wordsContainer.appendChild(wordDiv);
                     });
 
@@ -4152,7 +4197,7 @@
                     errorMsg = 'Unable to export recovery phrase. This wallet may have been created before HD wallet support, or the recovery phrase was not saved during wallet creation. Please backup your wallet.dat file instead.';
                 }
 
-                alertDiv.innerHTML = `<div class="alert alert-error">${errorMsg}</div>`;
+                setAlertText(alertDiv, 'error', errorMsg);
             }
         }
 
@@ -4253,7 +4298,7 @@
                     }
                     await refreshBalance();
                 } catch(e) {
-                    alertDiv.innerHTML = `<div class="alert alert-error">Import failed: ${e.message}</div>`;
+                    setAlertText(alertDiv, 'error', 'Import failed: ' + e.message);
                 }
                 return;
             }
@@ -4269,14 +4314,8 @@
 
                 const result = await rpcCall('restorehdwallet', params);
 
-                alertDiv.innerHTML = `
-                    <div class="alert alert-success">
-                        Wallet recovered successfully!<br>
-                        <span style="font-family: 'JetBrains Mono', monospace; font-size: 0.85rem;">
-                            Address: ${result.address || 'Generated'}
-                        </span>
-                    </div>
-                `;
+                // result.address comes from the node: written as text.
+                setAlertText(alertDiv, 'success', 'Wallet recovered successfully! Address: ' + (result.address || 'Generated'));
 
                 // Clear the input fields
                 document.getElementById('recoveryMnemonic').value = '';
@@ -4287,13 +4326,96 @@
                 await refreshReceiveAddress();
                 await refreshTransactions();
             } catch(e) {
-                alertDiv.innerHTML = `<div class="alert alert-error">Recovery failed: ${e.message}</div>`;
+                setAlertText(alertDiv, 'error', 'Recovery failed: ' + e.message);
             }
         }
 
         // Handle send
         // Pending send data for confirmation flow
         let pendingSend = null;
+
+        // Which address handleSend would take an amount from, and the most it can send. `entries` are the
+        // wallet's addresses in listed order: { address, balanceIons (confirmed, as /balance reports it), maxIons (the most
+        // the address can fund with the builder's rule, fee included) }. handleSend takes an amount from the FIRST address
+        // whose confirmed balance covers it, so an amount is certain to go through only when the address chosen is the one
+        // that can send it: the amount is that address's maximum and no earlier address holds that much. Returns the
+        // largest such amount as { address, maxIons }, or null.
+        function lightSendBestAddress(entries) {
+            let best = null;
+            let earlierMaxBalance = 0;
+            for (const e of entries) {
+                if (e.maxIons > 0 && e.maxIons > earlierMaxBalance && (!best || e.maxIons > best.maxIons)) {
+                    best = { address: e.address, maxIons: e.maxIons };
+                }
+                if (e.balanceIons > earlierMaxBalance) earlierMaxBalance = e.balanceIons;
+            }
+            return best;
+        }
+
+        // A light-wallet send spends from ONE address. When no address holds the amount but the
+        // wallet's total would cover it, the funds are split: say so and what to do.
+        function lightSendInsufficientMessage(totalBalance, amount, unit, best) {
+            if (totalBalance >= amount) {
+                const head = `No single address in your wallet holds ${amount} ${unit} plus the network fee. The browser wallet sends from one address at a time, ` +
+                    `and your ${totalBalance.toFixed(8)} ${unit} is spread over several addresses. `;
+                if (best && best.maxIons > 0) {
+                    const max = (best.maxIons / 1e8).toFixed(8);
+                    const a = best.address;
+                    return head + `The most it can send right now is ${max} ${unit}, from address ${a.substring(0, 12)}...${a.substring(a.length - 6)}. ` +
+                        `Enter ${max} ${unit} to send that now.`;
+                }
+                return head + `No single address can make a payment right now.`;
+            }
+            return `Insufficient balance. You have ${totalBalance.toFixed(8)} ${unit} but need ${amount} ${unit}`;
+        }
+
+        // Write a plain-text alert. Error text comes from the node, so it is never parsed as HTML.
+        function setAlertText(alertDiv, kind, text) {
+            alertDiv.textContent = '';
+            const box = document.createElement('div');
+            box.className = 'alert alert-' + kind;
+            box.textContent = text;
+            alertDiv.appendChild(box);
+        }
+
+        // The Full Node send confirmation card, built from DOM nodes with textContent. Nothing in it is parsed as HTML.
+        function sendConfirmCard(toAddress, amount, fee, total, unit) {
+            const mk = (tag, css, text) => {
+                const e = document.createElement(tag);
+                if (css) e.style.cssText = css;
+                if (text !== undefined) e.textContent = String(text);
+                return e;
+            };
+            const row = (label, value, valueCss, rowCss, labelCss) => {
+                const tr = mk('tr', rowCss || '');
+                tr.appendChild(mk('td', labelCss || 'padding: 4px 0; color: var(--text-muted);', label));
+                tr.appendChild(mk('td', valueCss, value));
+                return tr;
+            };
+            const card = mk('div', 'background: var(--bg-secondary); border: 1px solid var(--border); border-radius: 8px; padding: 16px;');
+            card.appendChild(mk('div', 'font-weight: 600; margin-bottom: 12px; font-size: 0.95rem;', 'Confirm Transaction'));
+            const table = mk('table', 'width: 100%; font-size: 0.85rem; border-collapse: collapse;');
+            const to = String(toAddress);
+            table.appendChild(row('To', to.substring(0, 12) + '...' + to.substring(to.length - 6),
+                "padding: 4px 0; text-align: right; font-family: 'JetBrains Mono', monospace; font-size: 0.75rem;"));
+            table.appendChild(row('Amount', amount.toFixed(8) + ' ' + unit, 'padding: 4px 0; text-align: right; font-weight: 600;'));
+            table.appendChild(row('Network Fee', fee.toFixed(8) + ' ' + unit, 'padding: 4px 0; text-align: right;'));
+            table.appendChild(row('Total', total.toFixed(8) + ' ' + unit,
+                'padding: 8px 0 4px; text-align: right; font-weight: 600; color: var(--primary);',
+                'border-top: 1px solid var(--border);', 'padding: 8px 0 4px; font-weight: 600;'));
+            card.appendChild(table);
+            const buttons = mk('div', 'display: flex; gap: 8px; margin-top: 12px;');
+            const ok = mk('button', 'flex: 1;', 'Confirm & Send');
+            ok.className = 'btn btn-primary';
+            ok.onclick = () => confirmSend();
+            const cancel = mk('button', 'flex: 1; background: var(--bg-secondary); border: 1px solid var(--border);', 'Cancel');
+            cancel.className = 'btn';
+            cancel.onclick = () => cancelSend();
+            buttons.appendChild(ok);
+            buttons.appendChild(cancel);
+            card.appendChild(buttons);
+            return card;
+        }
 
         async function handleSend(event) {
             event.preventDefault();
@@ -4306,6 +4428,17 @@
                 alertDiv.innerHTML = '<div class="alert alert-error">Please enter a valid address and amount</div>';
                 return;
             }
+            if (paymentLock !== null) {
+                setAlertText(alertDiv, 'error', 'A payment is already in progress. Wait for it to finish before starting another.');
+                return;
+            }
+            // A send is built, signed and broadcast on the chain it started on: lock the network switch, and
+            // stop if the chain or the switch counter moves by any other route.
+            paymentLock = 'send';
+            const sendChain = activeChain;
+            const sendGen = chainSwitchGen;
+            const chainMovedMsg = 'The wallet switched network while this payment was being prepared. Nothing was sent. Start the payment again.';
+            const sendChainMoved = () => (activeChain !== sendChain || chainSwitchGen !== sendGen) ? chainMovedMsg : '';
 
             sendBtn.disabled = true;
             sendBtn.innerHTML = '<div class="spinner" style="width: 16px; height: 16px; margin: 0;"></div> Estimating fee...';
@@ -4316,35 +4449,18 @@
                 if (isFullNode && connected) {
                     // FULL NODE MODE: Estimate fee first, then show confirmation
                     const estimate = await rpcCall('estimatesendfee', {address: toAddress, amount: amount});
+                    { const moved = sendChainMoved(); if (moved) throw new Error(moved); }
+                    // The fee and total are the node's word: a figure that is not a finite number is not shown and not trusted.
+                    if (!estimate || typeof estimate.fee !== 'number' || !Number.isFinite(estimate.fee) ||
+                        typeof estimate.total !== 'number' || !Number.isFinite(estimate.total)) {
+                        throw new Error('The node returned a fee this page cannot read, so the payment was stopped. Nothing was sent.');
+                    }
                     pendingSend = { address: toAddress, amount: amount, fee: estimate.fee, total: estimate.total };
 
-                    alertDiv.innerHTML = `
-                        <div style="background: var(--bg-secondary); border: 1px solid var(--border); border-radius: 8px; padding: 16px;">
-                            <div style="font-weight: 600; margin-bottom: 12px; font-size: 0.95rem;">Confirm Transaction</div>
-                            <table style="width: 100%; font-size: 0.85rem; border-collapse: collapse;">
-                                <tr>
-                                    <td style="padding: 4px 0; color: var(--text-muted);">To</td>
-                                    <td style="padding: 4px 0; text-align: right; font-family: 'JetBrains Mono', monospace; font-size: 0.75rem;">${toAddress.substring(0, 12)}...${toAddress.substring(toAddress.length - 6)}</td>
-                                </tr>
-                                <tr>
-                                    <td style="padding: 4px 0; color: var(--text-muted);">Amount</td>
-                                    <td style="padding: 4px 0; text-align: right; font-weight: 600;">${amount.toFixed(8)} ${chainUnits[activeChain]}</td>
-                                </tr>
-                                <tr>
-                                    <td style="padding: 4px 0; color: var(--text-muted);">Network Fee</td>
-                                    <td style="padding: 4px 0; text-align: right;">${estimate.fee.toFixed(8)} ${chainUnits[activeChain]}</td>
-                                </tr>
-                                <tr style="border-top: 1px solid var(--border);">
-                                    <td style="padding: 8px 0 4px; font-weight: 600;">Total</td>
-                                    <td style="padding: 8px 0 4px; text-align: right; font-weight: 600; color: var(--primary);">${estimate.total.toFixed(8)} ${chainUnits[activeChain]}</td>
-                                </tr>
-                            </table>
-                            <div style="display: flex; gap: 8px; margin-top: 12px;">
-                                <button class="btn btn-primary" onclick="confirmSend()" style="flex: 1;">Confirm & Send</button>
-                                <button class="btn" onclick="cancelSend()" style="flex: 1; background: var(--bg-secondary); border: 1px solid var(--border);">Cancel</button>
-                            </div>
-                        </div>
-                    `;
+                    // Built from DOM nodes and written as text: the address is typed by the user and the fee and total come
+                    // from the node, so none of them is ever parsed as HTML.
+                    alertDiv.textContent = '';
+                    alertDiv.appendChild(sendConfirmCard(toAddress, amount, estimate.fee, estimate.total, chainUnits[activeChain]));
                     sendBtn.disabled = false;
                     sendBtn.style.display = 'none';
                     return;
@@ -4358,15 +4474,19 @@
                     }
 
                     const addresses = await localWallet.getAddresses();
+                    { const moved = sendChainMoved(); if (moved) throw new Error(moved); }
                     if (addresses.length === 0) {
                         throw new Error('No addresses in wallet. Generate an address first.');
                     }
 
                     let fromAddress = null;
                     let totalBalance = 0;
+                    const balances = [];
                     for (const addr of addresses) {
                         const balanceInfo = await connectionManager.getBalance(addr.address);
+                        { const moved = sendChainMoved(); if (moved) throw new Error(moved); }
                         const balance = (balanceInfo.confirmed || 0) / 100000000;
+                        balances.push({ address: addr.address, balanceIons: balanceInfo.confirmed || 0 });
                         totalBalance += balance;
                         if (balance >= amount && !fromAddress) {
                             fromAddress = addr.address;
@@ -4374,16 +4494,40 @@
                     }
 
                     if (!fromAddress) {
-                        throw new Error(`Insufficient balance. You have ${totalBalance.toFixed(8)} ${chainUnits[activeChain]} but need ${amount} ${chainUnits[activeChain]}`);
+                        // The wallet may hold the amount in total but not on one address: work out the most one
+                        // address can send with the builder's own rule, and offer that.
+                        let best = null;
+                        if (totalBalance >= amount) {
+                            await txBuilder.updateFeeRate();
+                            { const moved = sendChainMoved(); if (moved) throw new Error(moved); }
+                            const entries = [];
+                            let unreadable = 0;   // addresses whose coins could not be listed just now
+                            for (const b of balances) {
+                                let maxIons = 0;
+                                try {
+                                    const listing = await connectionManager.getUTXOs(b.address);
+                                    { const moved = sendChainMoved(); if (moved) throw new Error(moved); }
+                                    maxIons = txBuilder.maxSendable(listing.utxos || listing);
+                                } catch (e) { if (sendChainMoved()) throw e; unreadable++; /* nothing is offered from an address that could not be read */ }
+                                entries.push({ address: b.address, balanceIons: b.balanceIons, maxIons });
+                            }
+                            best = lightSendBestAddress(entries);
+                            if (!best && unreadable > 0) {
+                                throw new Error('Some of your addresses could not be read just now, so the page cannot tell which of them can make this payment. Wait a minute and try again.');
+                            }
+                        }
+                        throw new Error(lightSendInsufficientMessage(totalBalance, amount, chainUnits[activeChain], best));
                     }
 
-                    const result = await txBuilder.send(fromAddress, toAddress, amount);
+                    const result = await txBuilder.send(fromAddress, toAddress, amount, sendChainMoved);
                     showSendSuccess(result.txid);
                 } else {
                     throw new Error('Connect to node first');
                 }
             } catch(e) {
-                alertDiv.innerHTML = `<div class="alert alert-error">Error: ${e.message}</div>`;
+                setAlertText(alertDiv, 'error', 'Error: ' + e.message);
+            } finally {
+                paymentLock = null;   // released on every exit; a Full Node estimate keeps the switch locked through pendingSend
             }
 
             resetSendButton();
@@ -4415,7 +4559,7 @@
                     // Focus the password input
                     setTimeout(() => document.getElementById('sendUnlockPassword')?.focus(), 50);
                 } else {
-                    alertDiv.innerHTML = `<div class="alert alert-error">Error: ${e.message}</div>`;
+                    setAlertText(alertDiv, 'error', 'Error: ' + e.message);
                     pendingSend = null;
                     resetSendButton();
                 }
@@ -4438,7 +4582,7 @@
                 const txid = await rpcCall('sendtoaddress', {address: pendingSend.address, amount: pendingSend.amount});
                 showSendSuccess(typeof txid === 'object' ? txid.txid : txid);
             } catch(e) {
-                alertDiv.innerHTML = `<div class="alert alert-error">Error: ${e.message}</div>`;
+                setAlertText(alertDiv, 'error', 'Error: ' + e.message);
             }
             pendingSend = null;
             resetSendButton();
@@ -4452,14 +4596,22 @@
 
         function showSendSuccess(txid) {
             const alertDiv = document.getElementById('sendAlert');
-            alertDiv.innerHTML = `
-                <div class="alert alert-success">
-                    Transaction sent successfully!<br>
-                    <span style="font-family: 'JetBrains Mono', monospace; font-size: 0.75rem;">
-                        TXID: ${txid}
-                    </span>
-                </div>
-            `;
+            // The id comes from the node: written as text only. A real id is exactly 64 lower-case hex
+            // characters; anything else is shown as plain text and called what it is.
+            const idOk = /^[0-9a-f]{64}$/.test(String(txid));
+            alertDiv.textContent = '';
+            const box = document.createElement('div');
+            box.className = 'alert alert-success';
+            const head = document.createElement('span');
+            head.textContent = 'Transaction sent successfully!';
+            const idLine = document.createElement('span');
+            idLine.style.fontFamily = "'JetBrains Mono', monospace";
+            idLine.style.fontSize = '0.75rem';
+            idLine.textContent = idOk ? 'TXID: ' + txid : 'The node returned an unexpected transaction id: ' + txid;
+            box.appendChild(head);
+            box.appendChild(document.createElement('br'));
+            box.appendChild(idLine);
+            alertDiv.appendChild(box);
             document.getElementById('sendAddress').value = '';
             document.getElementById('sendAmount').value = '';
             refreshBalance();
@@ -4700,14 +4852,48 @@
             bridgeUpdateWithdrawBtn();
         }
 
+        // The 0x address the wrapped coins are sent to. Its 20 bytes go into the deposit's OP_RETURN, so
+        // a mistyped character would send the coins to an address nobody holds. Returns '' when the
+        // address is acceptable, otherwise the reason. Exactly 0x + 40 hexadecimal characters; not the
+        // all-zero address; and when it mixes upper and lower case it must carry a correct EIP-55
+        // checksum (all-lower-case and all-upper-case carry none and are accepted). The checksum is
+        // checked with ethers, which the page already loads; if ethers is missing, a mixed-case address
+        // is refused (fails closed) because its checksum cannot be checked.
+        function bridgeValidateBaseAddress(addr) {
+            if (!/^0x[0-9a-fA-F]{40}$/.test(addr)) {
+                return 'Address must be 0x + 40 hex characters (0-9, a-f).';
+            }
+            if (/^0x0{40}$/.test(addr)) {
+                return 'The all-zero address is not allowed.';
+            }
+            const hex = addr.slice(2);
+            if (/[a-f]/.test(hex) && /[A-F]/.test(hex)) {
+                if (typeof ethers === 'undefined') {
+                    return "Can't check this address's checksum - reload the page and try again.";
+                }
+                try {
+                    ethers.utils.getAddress(addr);
+                } catch (e) {
+                    return 'Address checksum is wrong - copy it again from MetaMask.';
+                }
+            }
+            return '';
+        }
+
         function bridgeValidateDeposit() {
             const addr = document.getElementById('bridgeDepositBaseAddr').value.trim();
             const amount = document.getElementById('bridgeDepositAmount').value.trim();
             const btn = document.getElementById('bridgeDepositBtn');
             const limits = BRIDGE_LIMITS[bridgeDepositChain];
 
-            if (!addr || !addr.startsWith('0x') || addr.length !== 42) {
+            if (!addr) {
                 btn.textContent = 'Enter your MetaMask address';
+                btn.disabled = true;
+                return;
+            }
+            const addrProblem = bridgeValidateBaseAddress(addr);
+            if (addrProblem) {
+                btn.textContent = addrProblem;
                 btn.disabled = true;
                 return;
             }
@@ -4722,7 +4908,8 @@
                 return;
             }
             btn.textContent = `Bridge ${amount} ${limits.coin} to ${limits.wrapped}`;
-            btn.disabled = false;
+            // never re-enabled while a payment is running (a second click would start a second deposit)
+            btn.disabled = paymentLock !== null;
         }
 
         function bridgeUpdateWithdrawBtn() {
@@ -4864,6 +5051,35 @@
             return result;
         }
 
+        // Whole ions from a coin amount the node reports. listunspent writes "amount" in COINS as a JSON number with
+        // eight decimals (src/rpc/server.cpp:3334 through FormatAmount, :3127-3140). The conversion is done on the
+        // decimal text, so there is no floating-point error, and anything that is not an exact amount returns null:
+        // the caller refuses, it never guesses. A number at or above 2^26 coins (67,108,864) cannot hold every ion
+        // as a double, so it is refused too.
+        function bridgeAmountToIons(amount) {
+            let text;
+            if (typeof amount === 'string') {
+                text = amount;
+            } else if (typeof amount === 'number' && Number.isFinite(amount) && amount > 0 && amount < 67108864) {
+                text = amount.toFixed(8);
+                if (Number(text) !== amount) return null;   // more than eight decimals: not an amount the node writes
+            } else {
+                return null;
+            }
+            const m = /^(\d{1,9})(?:\.(\d{1,8}))?$/.exec(text);
+            if (!m) return null;
+            const ions = parseInt(m[1], 10) * 100000000 + parseInt((m[2] || '').padEnd(8, '0'), 10);
+            return Number.isSafeInteger(ions) && ions > 0 ? ions : null;
+        }
+
+        // Change below the node's smallest money output is not made into an output: it goes to the fee. The node
+        // refuses any money output under TransactionBuilder.MIN_OUTPUT_VALUE (50,000 ions) after signing
+        // (src/consensus/tx_validation.cpp:294-298); the node's own wallet does the same with small change. This is the
+        // one rule for the fee shown, the outputs written and the output count.
+        function bridgeHasChangeOutput(changeSats) {
+            return changeSats >= window.TransactionBuilder.MIN_OUTPUT_VALUE;
+        }
+
         function bridgeBuildRawTx(inputs, bridgeAddr, depositSats, changeAddr, changeSats, opReturnData) {
             const OP_RETURN_VALUE = 50000;
             let parts = [];
@@ -4875,7 +5091,8 @@
                 parts.push(bridgeCompactSize(0)); // empty scriptSig
                 parts.push(bridgeUint32LE(0xFFFFFFFF));
             }
-            parts.push(bridgeCompactSize(3)); // 3 outputs
+            const withChange = bridgeHasChangeOutput(changeSats);
+            parts.push(bridgeCompactSize(withChange ? 3 : 2)); // bridge payment, OP_RETURN, and change when there is any to keep
             // Output 1: bridge payment
             parts.push(bridgeUint64LE(depositSats));
             const bridgeScript = bridgeBuildP2PKHScript(bridgeGetPubKeyHash(bridgeAddr));
@@ -4884,24 +5101,86 @@
             const opReturnScript = bridgeBuildOpReturnScript(opReturnData);
             parts.push(bridgeUint64LE(OP_RETURN_VALUE));
             parts.push(bridgeCompactSize(opReturnScript.length)); parts.push(opReturnScript);
-            // Output 3: change
-            parts.push(bridgeUint64LE(changeSats));
-            const changeScript = bridgeBuildP2PKHScript(bridgeGetPubKeyHash(changeAddr));
-            parts.push(bridgeCompactSize(changeScript.length)); parts.push(changeScript);
+            // Output 3: change (only when it is at least the minimum output)
+            if (withChange) {
+                parts.push(bridgeUint64LE(changeSats));
+                const changeScript = bridgeBuildP2PKHScript(bridgeGetPubKeyHash(changeAddr));
+                parts.push(bridgeCompactSize(changeScript.length)); parts.push(changeScript);
+            }
             parts.push(bridgeUint32LE(0)); // locktime
             return bridgeConcatBytes(...parts);
         }
 
+        // What a node-signed transaction spends, against the coins that were selected and confirmed (`selected`:
+        // [{ txid, vout }]). Returns '' when the signed inputs are exactly those coins (none added, none missing, none
+        // swapped, none twice), otherwise a plain reason. Without this the node could add inputs and let the surplus
+        // go to the fee. (The reader is TransactionBuilder.decodeInputs; bridge.html carries the same reader.)
+        function bridgeSignedInputsProblem(signedHex, selected) {
+            let ins;
+            try { ins = window.TransactionBuilder.decodeInputs(signedHex); } catch (e) { return 'the signed transaction could not be read'; }
+            if (ins.length !== selected.length) return 'it spends ' + ins.length + ' coins, not the ' + selected.length + ' that were confirmed';
+            const want = new Set(selected.map(u => String(u.txid).toLowerCase() + ':' + u.vout));
+            const seen = new Set();
+            for (const i of ins) {
+                const key = i.txid + ':' + i.vout;
+                if (!want.has(key) || seen.has(key)) return 'it spends a coin that was not one of the coins that were confirmed';
+                seen.add(key);
+            }
+            return '';
+        }
+
+        // What a node-signed transaction pays, against what the customer confirmed. `expected` is the list of outputs the
+        // page built ({ value, scriptHex }: the bridge payment, the bridge marker, then change when there is any);
+        // `changeAllowed` the output scripts of the selected inputs' own addresses. Returns '' when it is exactly that,
+        // otherwise a plain reason. A node that signs is trusted to sign, not to choose the outputs.
+        function bridgeSignedOutputsProblem(signedHex, expected, changeAllowed) {
+            let outs;
+            try { outs = window.TransactionBuilder.decodeOutputs(signedHex); } catch (e) { return 'the signed transaction could not be read'; }
+            if (outs.length !== expected.length) return 'it has ' + outs.length + ' outputs, not the ' + expected.length + ' that were confirmed';
+            for (let i = 0; i < expected.length; i++) {
+                if (outs[i].value !== expected[i].value || outs[i].scriptHex !== expected[i].scriptHex) {
+                    return 'output ' + (i + 1) + ' is not what was confirmed';
+                }
+            }
+            if (outs.length === 3 && !changeAllowed.includes(outs[2].scriptHex)) {
+                return 'the change does not go back to one of your own addresses';
+            }
+            return '';
+        }
+
+        // Entry point of the Deposit button. It takes the payment lock (so the network cannot be switched, and
+        // a second payment cannot start, while this one is between its start and its final message) and
+        // releases it on EVERY exit: success, each refusal, a cancel and a thrown error.
         async function bridgeExecuteDeposit() {
+            if (paymentLock !== null) {
+                const busy = document.createElement('p');
+                busy.style.color = 'var(--error)';
+                busy.style.fontSize = '0.8rem';
+                busy.style.margin = '3px 0';
+                busy.textContent = 'A payment is already in progress. Wait for it to finish before starting another.';
+                document.getElementById('bridgeDepositStatus').appendChild(busy);
+                return;
+            }
+            paymentLock = 'deposit';
+            try {
+                await bridgeRunDeposit();
+            } finally {
+                paymentLock = null;
+                bridgeValidateDeposit();
+            }
+        }
+
+        async function bridgeRunDeposit() {
             const baseAddr = document.getElementById('bridgeDepositBaseAddr').value.trim();
             const amountStr = document.getElementById('bridgeDepositAmount').value.trim();
             const chain = bridgeDepositChain;
+            const startGen = chainSwitchGen;   // the switch counter when this deposit began
             const statusDiv = document.getElementById('bridgeDepositStatus');
             const btn = document.getElementById('bridgeDepositBtn');
             const isLightMode = connectionManager && connectionManager.getMode() === 'light';
 
             statusDiv.style.display = 'block';
-            statusDiv.innerHTML = '';
+            statusDiv.textContent = '';
             btn.disabled = true;
 
             const limits = BRIDGE_LIMITS[chain];
@@ -4909,12 +5188,173 @@
             const depositSats = Math.round(parseFloat(amountStr) * 1e8);
             const OP_RETURN_VALUE = 50000;
             const FEE_RATE = 6;
-            const MAX_INPUTS = 50;
+            // A deposit uses at most 50 coins, and never more than one transaction can carry: the builder's
+            // input cap (the node's transaction size limit) is the one source of that second limit.
+            const MAX_INPUTS = Math.min(50, (txBuilder && txBuilder.maxInputs) || 50);
 
+            // Lines are written as TEXT: some of them carry text that came from the node (error
+            // messages, a transaction id), which must never be parsed as HTML.
             function log(msg, type) {
                 const color = type === 'error' ? 'var(--error)' : type === 'success' ? 'var(--success)' : 'var(--text-muted)';
-                statusDiv.innerHTML += `<p style="color: ${color}; font-size: 0.8rem; margin: 3px 0;">${msg}</p>`;
+                const line = document.createElement('p');
+                line.style.color = color;
+                line.style.fontSize = '0.8rem';
+                line.style.margin = '3px 0';
+                line.textContent = String(msg);
+                statusDiv.appendChild(line);
                 statusDiv.scrollTop = statusDiv.scrollHeight;
+            }
+
+            // The deposit is built, signed and broadcast on the chain it started on. The network switch is locked
+            // while it runs; this is the second guard: after every await, and before signing and broadcast, stop
+            // when the active chain or the switch counter is not what it was at the start.
+            function chainMoved() { return activeChain !== chain || chainSwitchGen !== startGen; }
+            function stopIfChainMoved() {
+                if (!chainMoved()) return false;
+                log('The wallet switched network while this deposit was being prepared. Nothing was sent. Start the deposit again.', 'error');
+                return true;
+            }
+
+            // A real transaction id is exactly 64 lower-case hex characters; anything else the node
+            // returns is shown as plain text and called what it is.
+            function sentText(txid) {
+                return /^[0-9a-f]{64}$/.test(String(txid))
+                    ? 'Sent! TxID: ' + txid
+                    : 'Sent, but the node returned an unexpected transaction id: ' + txid;
+            }
+
+            // The coins are listed and the transaction is broadcast on the wallet's ACTIVE chain, but the
+            // bridge address comes from the deposit toggle. If they differ the coins would be paid to the
+            // other chain's bridge address and never credited: refuse before anything is listed or built.
+            if (chain !== activeChain) {
+                const names = { dil: 'DIL', dilv: 'DilV' };
+                log(`This deposit is for ${names[chain]}, but your wallet is showing ${names[activeChain]}. ` +
+                    `Switch the wallet to ${names[chain]} with the DIL / DilV switch (Chain, in the menu), or choose the ` +
+                    `${names[activeChain]} deposit above. Nothing was sent.`, 'error');
+                btn.disabled = false;
+                return;
+            }
+
+            // The destination address goes into the OP_RETURN as 20 bytes: check it again here, whatever the
+            // button said, before anything is listed or built.
+            const addrProblem = bridgeValidateBaseAddress(baseAddr);
+            if (addrProblem) {
+                log(addrProblem + ' Nothing was sent.', 'error');
+                btn.disabled = false;
+                return;
+            }
+
+            // The deposit uses at most MAX_INPUTS coins. When those fall short but the wallet's
+            // whole spendable balance covers the deposit, the funds are not missing, they are
+            // spread over too many small deposits: tell the user to consolidate. "Insufficient
+            // funds" is only for a balance that really is short.
+            function bridgeShortfallMessage(spendableSats, neededSats, immatureCount, truncated, maxDepositSats) {
+                if (spendableSats >= neededSats) {
+                    const spread = `Your balance covers this deposit, but it is spread over too many small deposits ` +
+                        `(a bridge deposit can use at most ${MAX_INPUTS}). `;
+                    // The figure is the exact most that goes through (same pick as a real deposit), when there is one.
+                    const offer = maxDepositSats > 0 ? `Deposit up to ${(maxDepositSats / 1e8).toFixed(8)} ${limits.coin}` : `Try a smaller deposit amount`;
+                    if (isLightMode) {
+                        // Light mode has no Optimize button (it only exists in Full Node mode).
+                        return spread + `${offer}, or switch to Full Node mode in Settings, ` +
+                            `where the Optimize Now button combines your small deposits.`;
+                    }
+                    return spread + `Click the Optimize Now button to combine them, then try again` +
+                        (maxDepositSats > 0 ? `, or deposit up to ${(maxDepositSats / 1e8).toFixed(8)} ${limits.coin} now.` : `.`);
+                }
+                const maturing = immatureCount > 0
+                    ? ` ${immatureCount} coin${immatureCount === 1 ? ' is a block reward' : 's are block rewards'} still maturing and cannot be spent yet.`
+                    : '';
+                if (truncated === true) {
+                    // The node lists at most 1,000 coins per address: the shortfall is on the
+                    // listed subset, so name that first.
+                    return `Insufficient funds. One of your addresses holds more than 1,000 coins, and the browser wallet can see only the first 1,000 of them. ` +
+                        `A bridge deposit uses at most ${MAX_INPUTS} coins. ` +
+                        `The coins it can see give ${(spendableSats / 1e8).toFixed(4)} ${limits.coin}, and this deposit needs ${(neededSats / 1e8).toFixed(4)}. ` +
+                        `Try a smaller deposit amount.${maturing}`;
+                }
+                return `Insufficient funds. Have ${(spendableSats / 1e8).toFixed(4)} ${limits.coin}, need ${(neededSats / 1e8).toFixed(4)}.${maturing}`;
+            }
+
+            // One coin selection: largest first, at most MAX_INPUTS, stopping once the estimate is covered.
+            function bridgeGreedyPick(coins, deposit) {
+                const dep = deposit === undefined ? depositSats : deposit;
+                const needed = dep + MAX_INPUTS * 5400 * FEE_RATE + OP_RETURN_VALUE + 1000;
+                const selected = [];
+                let totalSats = 0;
+                for (const u of coins) {
+                    if (selected.length >= MAX_INPUTS) break;
+                    selected.push(u);
+                    totalSats += u.amount_sats;
+                    if (totalSats >= needed) break;
+                }
+                const feeSats = (selected.length * 5400 + 200) * FEE_RATE;
+                return { selected, totalSats, feeSats, actualNeeded: dep + feeSats + OP_RETURN_VALUE };
+            }
+
+            // The largest deposit one address can make right now: the greatest amount for which its own
+            // greedy pick (the very pick a real deposit makes) covers the amount, the network fee and the
+            // bridge marker. A bigger deposit needs more coins and more fee, so it is found by bisection.
+            // 0 when that is below the smallest payment the network accepts (50,000 ions).
+            function bridgeMaxDepositSats(coins) {
+                let lo = 0;
+                let hi = coins.reduce((sum, u) => sum + u.amount_sats, 0);
+                const fundable = (d) => { const p = bridgeGreedyPick(coins, d); return p.totalSats >= p.actualNeeded; };
+                while (lo < hi) {
+                    const mid = Math.floor((lo + hi + 1) / 2);
+                    if (fundable(mid)) lo = mid; else hi = mid - 1;
+                }
+                return lo >= 50000 ? lo : 0;
+            }
+
+            // A transaction is signed with ONE key, so a deposit may only spend coins that belong to
+            // ONE address (the node refuses an input whose coin belongs to another key). Consider each
+            // address's own mature coins; an address qualifies when they cover the deposit and fee by
+            // themselves. Among qualifying addresses: fewest inputs, then larger spendable total, then
+            // the lower address string. Also returns the address that can deposit the most (best).
+            function selectBridgeSingleAddress(utxos) {
+                const byAddr = new Map();
+                for (const u of utxos) {
+                    if (!byAddr.has(u.address)) byAddr.set(u.address, []);
+                    byAddr.get(u.address).push(u);
+                }
+                const qualifying = [];
+                let best = null;
+                for (const [address, coins] of byAddr) {
+                    coins.sort((a, b) => b.amount_sats - a.amount_sats);
+                    const pick = bridgeGreedyPick(coins);
+                    const entry = Object.assign({ address, spendableSats: coins.reduce((s, u) => s + u.amount_sats, 0),
+                        maxDepositSats: bridgeMaxDepositSats(coins) }, pick);
+                    if (pick.totalSats >= pick.actualNeeded) qualifying.push(entry);
+                    if (!best || entry.maxDepositSats > best.maxDepositSats ||
+                        (entry.maxDepositSats === best.maxDepositSats && address < best.address)) best = entry;
+                }
+                qualifying.sort((a, b) => (a.selected.length - b.selected.length) ||
+                    (b.spendableSats - a.spendableSats) ||
+                    (a.address < b.address ? -1 : a.address > b.address ? 1 : 0));
+                return { chosen: qualifying[0] || null, best, addressCount: byAddr.size };
+            }
+
+            // The wallet's coins would cover the deposit, but no single address holds enough.
+            function bridgeSplitFundsMessage(best, immatureCount, truncated) {
+                const a = best.address;
+                const shortAddr = a.substring(0, 12) + '...' + a.substring(a.length - 6);
+                const cut = truncated === true
+                    ? ` This address holds more than 1,000 coins, and the browser wallet can see only the first 1,000 of them.`
+                    : '';
+                const maturing = immatureCount > 0
+                    ? ` ${immatureCount} coin${immatureCount === 1 ? ' is a block reward' : 's are block rewards'} still maturing and cannot be spent yet.`
+                    : '';
+                // The most this address can deposit is computed with the very pick a real deposit makes, so
+                // depositing that amount, or less, goes through. Moving coins between addresses first is NOT
+                // offered: the light send chooses its own source address and /utxos lists confirmed coins only.
+                const head = `No single address in your wallet holds enough for a deposit of ${amountStr} ${limits.coin} plus the network fee and the ` +
+                    `${(OP_RETURN_VALUE / 1e8).toFixed(4)} ${limits.coin} bridge marker. A bridge deposit is paid from one address and uses at most ${MAX_INPUTS} coins.`;
+                const offer = best.maxDepositSats > 0
+                    ? ` The most you can deposit right now is ${(best.maxDepositSats / 1e8).toFixed(8)} ${limits.coin}, from address ${shortAddr}. ` +
+                      `Deposit up to ${(best.maxDepositSats / 1e8).toFixed(8)} ${limits.coin}.`
+                    : ` No single address can make a bridge deposit right now.`;
+                return `${head}${offer}${cut}${maturing}`;
             }
 
             // Build OP_RETURN data (DBRG tag + Base address) — same for both modes
@@ -4933,60 +5373,105 @@
                         return;
                     }
 
+                    // Ask the API which network it serves, now and again just before broadcast. The coin is chosen by the
+                    // path (/api/v1 or /dilv/api/v1) on one proxy, so a wrong route would pay one coin to the other coin's
+                    // bridge address. /info (src/rpc/rest_api.cpp HandleInfo) answers "chain" (main or test only: DIL and
+                    // DilV both say "main") and "network" (the node's own name: mainnet, dilv, testnet, regtest). Both must
+                    // match; a server that does not give "network" cannot be told apart, so it refuses.
+                    const expectedApiNetwork = chain === 'dilv' ? 'dilv' : 'mainnet';
+                    async function lightNetworkProblem() {
+                        let info;
+                        try { info = await connectionManager.getBlockchainInfo(); } catch (e) { info = null; }
+                        const apiChain = info && typeof info.chain === 'string' ? info.chain : '';
+                        const apiNetwork = info && typeof info.network === 'string' ? info.network : '';
+                        if (apiChain === 'main' && apiNetwork === expectedApiNetwork) return '';
+                        return `The network server reports "${apiNetwork || 'unknown'}" (chain "${apiChain || 'unknown'}"), but this deposit is for ${limits.coin} ` +
+                            `(it needs "${expectedApiNetwork}"). Try again later. Nothing was sent.`;
+                    }
+                    const startProblem = await lightNetworkProblem();
+                    if (stopIfChainMoved()) { btn.disabled = false; return; }
+                    if (startProblem) { log(startProblem, 'error'); btn.disabled = false; return; }
+
                     // Step 1: Get addresses and UTXOs from API
                     log('Fetching UTXOs from network...');
                     const addresses = await localWallet.getAddresses();
+                    if (stopIfChainMoved()) { btn.disabled = false; return; }
                     let allUtxos = [];
+                    let listingTruncated = false;   // the node cuts a listing at 1,000 coins
+                    let unreadableCount = 0;        // addresses whose coins could not be listed just now
+                    const truncatedByAddr = {};     // ...and which address that was
+                    let badAmountCount = 0;         // coins whose amount is not a positive whole number of ions
                     for (const addr of addresses) {
                         try {
                             const utxoResponse = await connectionManager.getUTXOs(addr.address);
+                            if (utxoResponse && utxoResponse.truncated === true) { listingTruncated = true; truncatedByAddr[addr.address] = true; }
                             const utxos = utxoResponse.utxos || utxoResponse;
                             if (Array.isArray(utxos)) {
                                 for (const u of utxos) {
                                     u.address = addr.address;
                                     u.addressPath = addr.path;
                                     u.amount_sats = u.value || u.amount || 0;
+                                    // The amount is whatever the node said: a coin that is not a positive whole number
+                                    // of ions stops the deposit (it would feed the change, and so the fee).
+                                    if (!Number.isSafeInteger(u.amount_sats) || u.amount_sats <= 0) badAmountCount++;
                                     allUtxos.push(u);
                                 }
                             }
-                        } catch (e) { /* skip failed addresses */ }
+                        } catch (e) { unreadableCount++; /* an address that could not be read adds no coins */ }
+                        if (chainMoved()) break;   // a later listing would come from the other chain
                     }
+                    if (stopIfChainMoved()) { btn.disabled = false; return; }
+                    if (badAmountCount > 0) {
+                        log('The node returned a coin amount this page cannot read exactly, so the deposit was stopped. Nothing was sent.', 'error');
+                        btn.disabled = false;
+                        return;
+                    }
+                    if (stopIfChainMoved()) { btn.disabled = false; return; }
 
                     allUtxos = allUtxos.filter(u => u.address !== bridgeAddr);
+                    // Block rewards still maturing cannot be spent: leave them out of
+                    // selection and of the spendable total. A missing "mature" field
+                    // (older node) counts as mature.
+                    const immatureCount = allUtxos.filter(u => u.mature === false).length;
+                    const immatureByAddr = {};
+                    allUtxos.forEach(u => { if (u.mature === false) immatureByAddr[u.address] = (immatureByAddr[u.address] || 0) + 1; });
+                    allUtxos = allUtxos.filter(u => u.mature !== false);
                     allUtxos.sort((a, b) => b.amount_sats - a.amount_sats);
                     log('Found ' + allUtxos.length + ' UTXOs across ' + addresses.length + ' addresses.');
 
-                    if (allUtxos.length === 0) {
-                        log('No UTXOs available.', 'error');
+                    // Coins the page could not read might have paid for this: when nothing can proceed, say that, not "no coins".
+                    const unreadableText = 'Some of your addresses could not be read just now, so the page cannot tell whether they can pay for this deposit. Wait a minute and try again. Nothing was sent.';
+                    if (unreadableCount > 0 && (allUtxos.length === 0 || !selectBridgeSingleAddress(allUtxos).chosen)) {
+                        log(unreadableText, 'error');
+                        btn.disabled = false;
+                        return;
+                    }
+                    if (allUtxos.length === 0 && !listingTruncated) {
+                        log(immatureCount > 0
+                            ? 'No spendable coins: ' + immatureCount + ' coin' + (immatureCount === 1 ? ' is a block reward' : 's are block rewards') + ' still maturing and cannot be spent yet.'
+                            : 'No UTXOs available.', 'error');
                         btn.disabled = false;
                         return;
                     }
 
                     // Step 2: Select UTXOs
-                    const estFeeSats = MAX_INPUTS * 5400 * FEE_RATE;
-                    const needed = depositSats + estFeeSats + OP_RETURN_VALUE + 1000;
-                    let selected = [];
-                    let totalSats = 0;
-                    for (const u of allUtxos) {
-                        if (selected.length >= MAX_INPUTS) break;
-                        selected.push(u);
-                        totalSats += u.amount_sats;
-                        if (totalSats >= needed) break;
-                    }
-
-                    const estSignedSize = selected.length * 5400 + 200;
-                    const feeSats = estSignedSize * FEE_RATE;
-                    const actualNeeded = depositSats + feeSats + OP_RETURN_VALUE;
-
-                    if (totalSats < actualNeeded) {
-                        log(`Insufficient funds. Have ${(totalSats / 1e8).toFixed(4)} ${limits.coin}, need ${(actualNeeded / 1e8).toFixed(4)}`, 'error');
+                    const pick = selectBridgeSingleAddress(allUtxos);
+                    if (!pick.chosen) {
+                        const mixed = bridgeGreedyPick(allUtxos);
+                        if (pick.addressCount > 1 && mixed.totalSats >= mixed.actualNeeded) {
+                            // The coins add up, but they are spread over several addresses.
+                            log(bridgeSplitFundsMessage(pick.best, immatureByAddr[pick.best.address] || 0, truncatedByAddr[pick.best.address] === true), 'error');
+                        } else {
+                            log(bridgeShortfallMessage(allUtxos.reduce((s, u) => s + u.amount_sats, 0), mixed.actualNeeded, immatureCount, listingTruncated, pick.best ? pick.best.maxDepositSats : 0), 'error');
+                        }
                         btn.disabled = false;
                         return;
                     }
+                    const { selected, totalSats, feeSats } = pick.chosen;
+                    const depositAddr = pick.chosen.address;   // spends, signs and receives the change
 
                     const changeSats = totalSats - depositSats - OP_RETURN_VALUE - feeSats;
-                    const changeAddr = selected[0].address;
-                    log(`Selected ${selected.length} UTXOs. Fee: ${(feeSats / 1e8).toFixed(4)} ${limits.coin}`);
+                    const changeAddr = depositAddr;
 
                     // Step 3: Build transaction with OP_RETURN
                     log('Building transaction...');
@@ -5002,31 +5487,55 @@
                     opReturnScript.set(opReturnData, 2);
                     tx.outputs.splice(1, 0, { value: OP_RETURN_VALUE, scriptPubKey: Array.from(opReturnScript) });
 
+                    // The fee actually paid: whatever the inputs hold that the outputs do not carry. Change
+                    // below the node's minimum output is not made into an output (the builder leaves it to the
+                    // fee), so this can be larger than the estimate feeSats.
+                    const paidFeeSats = totalSats - tx.outputs.reduce((sum, o) => sum + o.value, 0);
+                    // The amounts and the fee rate came from the API node: refuse a fee far above what a payment needs
+                    // before the customer is asked to confirm, let alone before anything is signed.
+                    try {
+                        txBuilder.assertFeeIsSane(totalSats, tx);
+                    } catch (e) {
+                        log(e.message, 'error');
+                        btn.disabled = false;
+                        return;
+                    }
+                    log(`Selected ${selected.length} UTXOs. Fee: ${(paidFeeSats / 1e8).toFixed(8)} ${limits.coin}`);
+
                     // Step 4: Confirm
                     const confirmed = confirm(
                         `Bridge ${amountStr} ${limits.coin}?\n\n` +
-                        `Fee: ${(feeSats / 1e8).toFixed(4)} ${limits.coin}\n` +
+                        `Fee: ${(paidFeeSats / 1e8).toFixed(8)} ${limits.coin}\n` +
                         `To: ${baseAddr}\n` +
                         `Inputs: ${selected.length}`
                     );
                     if (!confirmed) { log('Cancelled.', 'error'); btn.disabled = false; return; }
+                    if (stopIfChainMoved()) { btn.disabled = false; return; }
 
                     // Step 5: Sign locally with browser wallet keys
                     log('Signing locally (' + selected.length + ' inputs)...');
-                    const signingAddr = selected[0].address;
+                    const signingAddr = depositAddr;
                     const addrRecord = (await localWallet.getAddresses()).find(a => a.address === signingAddr);
+                    if (stopIfChainMoved()) { btn.disabled = false; return; }
                     if (!addrRecord) throw new Error('Signing address not found in wallet');
 
                     const privateKey = await localWallet.getPrivateKey(signingAddr);
+                    if (stopIfChainMoved()) { btn.disabled = false; return; }
                     const keyData = await DilithiumCrypto.deriveChildKey(localWallet.decryptedSeed, addrRecord.path);
+                    if (stopIfChainMoved()) { btn.disabled = false; return; }
                     const signedTx = await txBuilder.signTransaction(tx, privateKey, keyData.publicKey);
+                    if (stopIfChainMoved()) { btn.disabled = false; return; }
                     const rawHex = txBuilder.serializeTransaction(signedTx);
                     log('Signed. Size: ' + (rawHex.length / 2 / 1024).toFixed(1) + ' KB');
 
-                    // Step 6: Broadcast via API
+                    // Step 6: Broadcast via API (after asking which network it serves once more)
+                    if (stopIfChainMoved()) { btn.disabled = false; return; }
+                    const sendProblem = await lightNetworkProblem();
+                    if (stopIfChainMoved()) { btn.disabled = false; return; }
+                    if (sendProblem) { log(sendProblem, 'error'); btn.disabled = false; return; }
                     log('Broadcasting...');
                     const result = await connectionManager.broadcast(rawHex);
-                    log('Sent! TxID: ' + result.txid, 'success');
+                    log(sentText(result.txid), 'success');
                     log(`${limits.wrapped} will arrive in your MetaMask after confirmations.`, 'success');
 
                 } catch (e) {
@@ -5037,7 +5546,44 @@
                 // FULL NODE MODE: Use node RPC for UTXOs, signing, broadcasting
                 // ============================================================
                 try {
+                    // A payment below the node's smallest money output is refused by the node after signing: refuse it here,
+                    // before anything is asked of the node.
+                    const minOutput = window.TransactionBuilder && window.TransactionBuilder.MIN_OUTPUT_VALUE;
+                    if (!(minOutput > 0)) {
+                        log('The wallet page did not load completely (the transaction rules are missing). Reload the page and try again. Nothing was sent.', 'error');
+                        btn.disabled = false;
+                        return;
+                    }
+                    if (!(depositSats >= minOutput)) {
+                        log('Amount is below the network minimum of ' + (minOutput / 1e8).toFixed(4) + ' per payment. Nothing was sent.', 'error');
+                        btn.disabled = false;
+                        return;
+                    }
                     log('Connecting to node...');
+                    // Ask the NODE which network it is on. The page may be open from a file or from another
+                    // host, with a host and port typed in Settings that point at the other chain's node, so the
+                    // toggle and the wallet's chain say nothing about the node that will list, sign and
+                    // broadcast. getblockchaininfo "chain" is the node's own network name: "mainnet" for DIL,
+                    // "dilv" for DilV (src/rpc/server.cpp RPC_GetBlockchainInfo, GetNetworkName in
+                    // src/core/chainparams.h). Anything else, or no answer, refuses.
+                    let nodeInfo;
+                    try {
+                        nodeInfo = await rpcCall('getblockchaininfo');
+                    } catch (e) {
+                        log('Could not ask the node which network it is on. Is it running? Nothing was sent.', 'error');
+                        btn.disabled = false;
+                        return;
+                    }
+                    if (stopIfChainMoved()) { btn.disabled = false; return; }
+                    const expectedNodeChain = chain === 'dilv' ? 'dilv' : 'mainnet';
+                    const reportedNodeChain = nodeInfo && typeof nodeInfo.chain === 'string' ? nodeInfo.chain : '';
+                    if (reportedNodeChain !== expectedNodeChain) {
+                        const coinName = chain === 'dilv' ? 'DilV' : 'DIL';
+                        log(`The node you are connected to reports its network as "${reportedNodeChain || 'unknown'}", but this deposit is for ${coinName} ` +
+                            `(it needs a "${expectedNodeChain}" node). Connect to your ${coinName} node in Settings and try again. Nothing was sent.`, 'error');
+                        btn.disabled = false;
+                        return;
+                    }
                     let utxos;
                     try {
                         utxos = await rpcCall('listunspent');
@@ -5046,11 +5592,18 @@
                         btn.disabled = false;
                         return;
                     }
+                    if (stopIfChainMoved()) { btn.disabled = false; return; }
                     log('Connected. Found ' + utxos.length + ' UTXOs.');
 
+                    // Every amount is converted exactly; one that is not an amount the node writes stops the deposit.
                     for (const u of utxos) {
-                        const amt = u.amount;
-                        u.amount_sats = (typeof amt === 'number' && amt < 10000) ? Math.round(amt * 1e8) : parseInt(amt);
+                        const ions = bridgeAmountToIons(u.amount);
+                        if (ions === null) {
+                            log('The node returned a coin amount this page cannot read exactly (' + JSON.stringify(u.amount === undefined ? null : u.amount).slice(0, 40) + '), so the deposit was stopped. Nothing was sent.', 'error');
+                            btn.disabled = false;
+                            return;
+                        }
+                        u.amount_sats = ions;
                     }
                     utxos = utxos.filter(u => u.address !== bridgeAddr);
                     utxos.sort((a, b) => b.amount_sats - a.amount_sats);
@@ -5071,14 +5624,17 @@
                     const actualNeeded = depositSats + feeSats + OP_RETURN_VALUE;
 
                     if (totalSats < actualNeeded) {
-                        log(`Insufficient funds. Have ${(totalSats / 1e8).toFixed(4)} ${limits.coin}, need ${(actualNeeded / 1e8).toFixed(4)}`, 'error');
+                        log(bridgeShortfallMessage(utxos.reduce((s, u) => s + u.amount_sats, 0), actualNeeded, 0, undefined, bridgeMaxDepositSats(utxos)), 'error');
                         btn.disabled = false;
                         return;
                     }
 
                     const changeSats = totalSats - depositSats - OP_RETURN_VALUE - feeSats;
                     const changeAddr = selected[0].address;
-                    log(`Selected ${selected.length} UTXOs. Fee: ${(feeSats / 1e8).toFixed(4)} ${limits.coin}`);
+                    // The fee actually paid: whatever the inputs hold that the outputs do not carry. Change below the
+                    // minimum output is left to the fee, so this can be larger than the estimate feeSats.
+                    const paidFeeSats = bridgeHasChangeOutput(changeSats) ? feeSats : feeSats + changeSats;
+                    log(`Selected ${selected.length} UTXOs. Fee: ${(paidFeeSats / 1e8).toFixed(8)} ${limits.coin}`);
 
                     log('Building transaction...');
                     const inputs = selected.map(u => ({ txid: u.txid, vout: u.vout }));
@@ -5087,14 +5643,16 @@
 
                     const confirmed = confirm(
                         `Bridge ${amountStr} ${limits.coin}?\n\n` +
-                        `Fee: ${(feeSats / 1e8).toFixed(4)} ${limits.coin}\n` +
+                        `Fee: ${(paidFeeSats / 1e8).toFixed(8)} ${limits.coin}\n` +
                         `To: ${baseAddr}\n` +
                         `Inputs: ${selected.length}`
                     );
                     if (!confirmed) { log('Cancelled.', 'error'); btn.disabled = false; return; }
+                    if (stopIfChainMoved()) { btn.disabled = false; return; }
 
                     log('Signing (' + selected.length + ' inputs)...');
                     const signResult = await rpcCall('signrawtransaction', { hex: rawHex }, 120000);
+                    if (stopIfChainMoved()) { btn.disabled = false; return; }
                     if (!signResult.complete) {
                         log('Signing failed: ' + JSON.stringify(signResult), 'error');
                         btn.disabled = false;
@@ -5102,9 +5660,29 @@
                     }
                     log('Signed. Size: ' + (signResult.hex.length / 2 / 1024).toFixed(1) + ' KB');
 
+                    // What the node signed must pay exactly what was confirmed: the bridge address and amount, the bridge
+                    // marker, and change (when there is any) back to one of the coins' own addresses. Checked on the signed
+                    // bytes, before anything is broadcast.
+                    const hashScript = (addr) => bridgeBytesToHex(bridgeBuildP2PKHScript(bridgeGetPubKeyHash(addr)));
+                    const expectedOutputs = [
+                        { value: depositSats, scriptHex: hashScript(bridgeAddr) },
+                        { value: OP_RETURN_VALUE, scriptHex: bridgeBytesToHex(bridgeBuildOpReturnScript(opReturnData)) }
+                    ];
+                    if (bridgeHasChangeOutput(changeSats)) expectedOutputs.push({ value: changeSats, scriptHex: hashScript(changeAddr) });
+                    const changeAllowed = [];
+                    for (const u of selected) { try { changeAllowed.push(hashScript(u.address)); } catch (e) { /* an address this page cannot read cannot receive change */ } }
+                    // The same for what it spends: exactly the coins that were selected and confirmed, so that nothing the
+                    // node adds can be taken from the customer as fee.
+                    const outputsProblem = bridgeSignedInputsProblem(signResult.hex, inputs) || bridgeSignedOutputsProblem(signResult.hex, expectedOutputs, changeAllowed);
+                    if (outputsProblem) {
+                        log('The signed transaction does not match what you confirmed: ' + outputsProblem + '. It was not sent. Nothing was sent.', 'error');
+                        btn.disabled = false;
+                        return;
+                    }
+
                     log('Broadcasting...');
                     const txid = await rpcCall('sendrawtransaction', { hex: signResult.hex }, 120000);
-                    log('Sent! TxID: ' + txid, 'success');
+                    log(sentText(txid), 'success');
                     log(`${limits.wrapped} will arrive in your MetaMask after confirmations.`, 'success');
 
                 } catch (e) {
@@ -5128,7 +5706,16 @@
             const contractAddr = bridgeWithdrawChain === 'dil' ? BRIDGE_CONFIG.wdilContract : BRIDGE_CONFIG.wdilvContract;
             const resultDiv = document.getElementById('bridgeWithdrawResult');
             resultDiv.style.display = 'block';
-            resultDiv.innerHTML = '<p style="color: var(--text-muted); font-size: 0.85rem;">Processing burn...</p>';
+            // Everything written below is text. The amount and address are typed by the user; the balance, the
+            // transaction hash, the receipt and any error come from the wallet or the network. None is parsed as HTML.
+            const addP = (parent, text, css) => {
+                const p = document.createElement('p');
+                p.style.cssText = css;
+                p.textContent = String(text);
+                parent.appendChild(p);
+            };
+            resultDiv.textContent = '';
+            addP(resultDiv, 'Processing burn...', 'color: var(--text-muted); font-size: 0.85rem;');
 
             try {
                 const contract = new ethers.Contract(contractAddr, BRIDGE_CONFIG.burnAbi, bridgeSigner);
@@ -5137,30 +5724,37 @@
 
                 const balance = await contract.balanceOf(bridgeConnectedAddress);
                 if (balance.lt(amountWei)) {
-                    resultDiv.innerHTML = `<p style="color: var(--error); font-size: 0.85rem;">Insufficient balance. You have ${ethers.utils.formatUnits(balance, decimals)}</p>`;
+                    resultDiv.textContent = '';
+                    addP(resultDiv, 'Insufficient balance. You have ' + ethers.utils.formatUnits(balance, decimals), 'color: var(--error); font-size: 0.85rem;');
                     return;
                 }
 
                 const tx = await contract.burn(amountWei, nativeAddr);
-                resultDiv.innerHTML = `<p style="color: var(--text-muted); font-size: 0.85rem;">TX submitted: ${tx.hash.slice(0, 16)}... Waiting for confirmation...</p>`;
+                resultDiv.textContent = '';
+                addP(resultDiv, 'TX submitted: ' + String(tx.hash).slice(0, 16) + '... Waiting for confirmation...', 'color: var(--text-muted); font-size: 0.85rem;');
 
                 const receipt = await tx.wait();
                 const symbol = bridgeWithdrawChain === 'dil' ? 'wDIL' : 'wDILV';
                 const coin = bridgeWithdrawChain === 'dil' ? 'DIL' : 'DilV';
 
-                resultDiv.innerHTML = `
-                    <div style="background: rgba(34,197,94,0.08); border: 1px solid rgba(34,197,94,0.3); border-radius: 8px; padding: 12px; font-size: 0.85rem;">
-                        <p style="color: var(--success); font-weight: 600; margin-bottom: 8px;">Burn confirmed!</p>
-                        <p style="color: var(--text-secondary);">Amount: ${amount} ${symbol}</p>
-                        <p style="color: var(--text-secondary);">To: ${nativeAddr}</p>
-                        <p style="color: var(--text-secondary);">Base TX: ${receipt.transactionHash.slice(0, 20)}...</p>
-                        <p style="color: var(--text-muted); margin-top: 8px; font-size: 0.8rem;">
-                            The bridge will send ${coin} to your address after ~12 Base block confirmations (~30s).
-                        </p>
-                    </div>
-                `;
+                resultDiv.textContent = '';
+                const box = document.createElement('div');
+                box.style.cssText = 'background: rgba(34,197,94,0.08); border: 1px solid rgba(34,197,94,0.3); border-radius: 8px; padding: 12px; font-size: 0.85rem;';
+                addP(box, 'Burn confirmed!', 'color: var(--success); font-weight: 600; margin-bottom: 8px;');
+                addP(box, 'Amount: ' + amount + ' ' + symbol, 'color: var(--text-secondary);');
+                addP(box, 'To: ' + nativeAddr, 'color: var(--text-secondary);');
+                addP(box, 'Base TX: ' + String(receipt.transactionHash).slice(0, 20) + '...', 'color: var(--text-secondary);');
+                addP(box, 'The bridge will send ' + coin + ' to your address after ~12 Base block confirmations (~30s).',
+                    'color: var(--text-muted); margin-top: 8px; font-size: 0.8rem;');
+                resultDiv.appendChild(box);
             } catch (e) {
-                resultDiv.innerHTML = `<p style="color: var(--error); font-size: 0.85rem;">Burn failed: ${e.reason || e.message}</p>`;
+                // e.reason / e.message can come from the network: written as text.
+                resultDiv.textContent = '';
+                const burnErr = document.createElement('p');
+                burnErr.style.color = 'var(--error)';
+                burnErr.style.fontSize = '0.85rem';
+                burnErr.textContent = 'Burn failed: ' + (e.reason || e.message);
+                resultDiv.appendChild(burnErr);
             }
         }
 
@@ -5170,7 +5764,9 @@
             // Both tabs work in both modes — light mode signs locally via WASM
             switchBridgeTab('deposit');
 
-            bridgeSelectDepositChain('dil');
+            // The deposit is made on the wallet's active chain (coins are listed and broadcast
+            // there), so the toggle starts on it.
+            bridgeSelectDepositChain(activeChain);
             bridgeSelectWithdrawChain('dil');
             // Show warning if on HTTPS (deposits need local node RPC)
             const warn = document.getElementById('bridgeHttpsWarning');
@@ -5319,6 +5915,15 @@
 
         // Handle mode change (unified wallet - mode only affects connection, not keys)
         async function handleModeChange() {
+            // A payment already in flight must finish on the connection it started on.
+            // Put the select back to the mode in effect and change nothing else.
+            if (paymentInProgress()) {
+                const inEffect = (connectionManager && connectionManager.getMode && connectionManager.getMode())
+                    || localStorage.getItem('dilithionWalletMode') || 'full';
+                document.getElementById('connectionMode').value = inEffect;
+                showNotification('Finish or cancel the current payment before switching mode', 'error');
+                return;
+            }
             const mode = document.getElementById('connectionMode').value;
             const fullModeDesc = document.getElementById('fullModeDesc');
             const lightModeDesc = document.getElementById('lightModeDesc');
@@ -5459,9 +6064,13 @@
 
                 // Display mnemonic words
                 const display = document.getElementById('lightWalletMnemonicDisplay');
-                display.innerHTML = result.mnemonic.map((word, i) =>
-                    `<span style="display: inline-block; background: var(--bg-card); padding: 4px 8px; margin: 4px; border-radius: 4px;">${i + 1}. ${word}</span>`
-                ).join('');
+                display.textContent = '';
+                result.mnemonic.forEach((word, i) => {
+                    const chip = document.createElement('span');
+                    chip.style.cssText = 'display: inline-block; background: var(--bg-card); padding: 4px 8px; margin: 4px; border-radius: 4px;';
+                    chip.textContent = (i + 1) + '. ' + word;   // text, never parsed as HTML
+                    display.appendChild(chip);
+                });
 
                 showNotification('Wallet created successfully!', 'success');
 
@@ -6061,7 +6670,11 @@
                 wordsArray.forEach((word, i) => {
                     const div = document.createElement('div');
                     div.style.cssText = 'background: var(--bg-darker); padding: 8px 10px; border-radius: 6px; border: 1px solid var(--border); font-family: "JetBrains Mono", monospace; font-size: 0.8rem;';
-                    div.innerHTML = '<span style="color: var(--text-muted); margin-right: 6px;">' + (i + 1) + '.</span>' + word;
+                    const num = document.createElement('span');
+                    num.style.cssText = 'color: var(--text-muted); margin-right: 6px;';
+                    num.textContent = (i + 1) + '.';
+                    div.appendChild(num);
+                    div.appendChild(document.createTextNode(String(word)));   // never parsed as HTML
                     container.appendChild(div);
                 });
 

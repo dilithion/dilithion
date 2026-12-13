@@ -20,6 +20,7 @@
 
 // chiavdf C wrapper API
 #include <c_bindings/c_wrapper.h>
+#include "chiavdf_cancel.h"
 
 namespace {
 
@@ -148,6 +149,37 @@ VDFResult compute(
     result.proof.assign(proof_result.data, proof_result.data + proof_result.length);
 
     // Free chiavdf allocated memory
+    delete_byte_array(proof_result);
+
+    return result;
+}
+
+static_assert(PHASE_SQUARING == kProvePhaseSquaring && PHASE_PROOF == kProvePhaseProof,
+    "vdf phase markers must match the prover's");
+
+VDFResult compute_cancellable(const std::array<uint8_t, 32>& challenge, uint64_t iterations,
+    const VDFConfig& config, const std::atomic<bool>* cancel, std::atomic<int>* phase)
+{
+    VDFResult result;
+    result.iterations = iterations;
+
+    auto start = std::chrono::high_resolution_clock::now();
+
+    ByteArray proof_result =
+        prove_wrapper_cancellable(challenge.data(), challenge.size(), DEFAULT_INITIAL_FORM,
+            CHIAVDF_FORM_SIZE, config.discriminant_bits, iterations, cancel, phase);
+
+    auto end = std::chrono::high_resolution_clock::now();
+    result.duration_us = std::chrono::duration_cast<std::chrono::microseconds>(end - start).count();
+
+    if (proof_result.data == nullptr || proof_result.length == 0) {
+        // Failed or cancelled: empty proof, zero output
+        result.output.fill(0);
+        return result;
+    }
+
+    SHA3_256(proof_result.data, CHIAVDF_FORM_SIZE, result.output.data());
+    result.proof.assign(proof_result.data, proof_result.data + proof_result.length);
     delete_byte_array(proof_result);
 
     return result;

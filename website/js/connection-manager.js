@@ -351,7 +351,10 @@ class ConnectionManager {
         if (this.mode === CONNECTION_MODE.FULL) {
             return await this.rpcCall('getblockchaininfo');
         } else {
-            return await this.restCall('/api/v1/info');
+            // No cache of any kind: the bridge deposit asks this twice, and the second answer (just before broadcast)
+            // must come from the server, not from a stored copy of the first. This class keeps no copy of its own;
+            // `cache: 'no-store'` stops the browser's HTTP cache from serving one either.
+            return await this.restCall('/api/v1/info', 'GET', null, { cache: 'no-store' });
         }
     }
 
@@ -458,9 +461,10 @@ class ConnectionManager {
      * @param {string} path - API path (e.g., '/api/v1/info')
      * @param {string} method - HTTP method
      * @param {Object} body - Request body (for POST)
+     * @param {Object} fetchOptions - Extra fetch options (for example { cache: 'no-store' })
      * @returns {Promise<Object>} Response data
      */
-    async restCall(path, method = 'GET', body = null) {
+    async restCall(path, method = 'GET', body = null, fetchOptions = null) {
         if (!this.lightConfig.currentNode) {
             throw new Error('No seed node selected');
         }
@@ -478,6 +482,7 @@ class ConnectionManager {
                 'Accept': 'application/json'
             }
         };
+        if (fetchOptions) Object.assign(options, fetchOptions);
 
         if (body) {
             options.headers['Content-Type'] = 'application/json';

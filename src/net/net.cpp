@@ -18,6 +18,7 @@
 #include <util/strencodings.h>
 #include <util/time.h>
 #include <util/logging.h>  // Bitcoin Core-style logging
+#include <wallet/crypter.h>  // GetStrongRandBytes (OS entropy for the VERSION nonce)
 #include <core/chainparams.h>
 #include <node/mempool.h>
 #include <node/utxo_set.h>
@@ -28,9 +29,12 @@
 // REMOVED: #include <net/node_state.h> - CNodeStateManager replaced by CPeerManager
 // REMOVED: #include <net/message_queue.h> - CMessageProcessorQueue was unused
 #include <random>
+#include <stdexcept>
 #include <thread>   // BUG #91: For std::this_thread::sleep_for
 #include <chrono>   // BUG #91: For std::chrono::milliseconds
 #include <cstring>
+#include <cstdio>    // std::snprintf (reject ccode formatting)
+#include <algorithm>
 #include <iostream>
 #include <sstream>
 
@@ -62,6 +66,9 @@ static const uint64_t MAX_SCRIPT_SIZE = 20000;          // Max script size (rais
 static std::map<int, std::vector<int64_t>> g_peer_getdata_timestamps;
 static std::mutex cs_getdata_rate;
 static const size_t MAX_GETDATA_PER_SECOND = 50;
+// Score for a malformed getblocktxn request (count or index outside the uint16 domain, or a
+// non-ascending index list): unreachable from the honest sender, so deliberate (NETH-1 R2f).
+static const int GETBLOCKTXN_MALFORMED_SCORE = 100;
 
 // P3-N2 FIX: Rate limiting for HEADERS messages (DoS protection)
 // BUG #178 FIX: Increased from 3 to 10 per second
@@ -155,23 +162,488 @@ void SendRejectMessage(int peer_id, const std::string& command, const std::strin
     if (!g_node_context.connman) return;
 
     // BIP 61 reject format: var_str(command) + uint8(code) + var_str(reason)
-    std::vector<uint8_t> payload;
-
-    // Write command string (varint length + bytes)
-    uint8_t cmd_len = static_cast<uint8_t>(std::min(command.size(), size_t(12)));
-    payload.push_back(cmd_len);
-    payload.insert(payload.end(), command.begin(), command.begin() + cmd_len);
-
-    // Reject code byte (BIP 61)
-    payload.push_back(code);
-
-    // Write reason string (varint length + bytes)
-    uint8_t reason_len = static_cast<uint8_t>(std::min(reason.size(), size_t(200)));
-    payload.push_back(reason_len);
-    payload.insert(payload.end(), reason.begin(), reason.begin() + reason_len);
+    std::vector<uint8_t> payload = NetProtocol::SerializeRejectPayload(command, code, reason);
 
     CNetMessage reject_msg("reject", payload);
     g_node_context.connman->PushMessage(peer_id, reject_msg);
+}
+
+// ---------------------------------------------------------------------------
+// A5 RECEIVE SIDE — incoming `reject` notice.
+//
+// SendRejectMessage() (above) has always sent a reason string telling an
+// outdated miner exactly what to do, and net.cpp's size-limit table has always
+// accepted "reject" on the wire — but NOTHING ever parsed an incoming reject,
+// so ProcessMessage fell through to "unknown message type" and dropped it.
+// The operator of the outdated node saw its peers vanish and no explanation.
+// Everything below exists to surface that text.
+//
+// THREAT MODEL. The reject payload is UNTRUSTED REMOTE INPUT: any peer, at any
+// time, can send a `reject` carrying arbitrary bytes. Therefore:
+//   * every parsed field is DISPLAY-ONLY — nothing here feeds peer scoring,
+//     banning, connection choice, chain selection or any other control flow;
+//   * a malformed payload is dropped silently and is NOT scored as
+//     misbehaviour (an honest peer racing its own disconnect can truncate the
+//     write, so a ban here would be a ban on an honest-emittable signal);
+//   * every byte passes through SanitizeRejectText() before reaching a
+//     terminal, so a peer cannot emit ANSI/CSI escapes, CR, backspace or other
+//     control bytes into an operator's console;
+//   * output is throttled (below) so a peer cannot make it a scrolling wall;
+//   * the peer-supplied text may itself contain a URL, so we ALWAYS print our
+//     own canonical download URL next to it and label the peer text untrusted.
+// ---------------------------------------------------------------------------
+
+// Hard DISPLAY bounds. SendRejectMessage caps the reason it WRITES at 200
+// bytes; these bound what we are willing to RENDER from anybody.
+static constexpr size_t REJECT_REASON_DISPLAY_MAX  = 200;
+static constexpr size_t REJECT_COMMAND_DISPLAY_MAX = 12;   // COMMAND_SIZE - 1
+
+// Display cap for a peer's self-reported user agent. NET-002 already bounds the
+// wire field at 256 bytes; this bounds what reaches a console line.
+static constexpr size_t PEER_AGENT_DISPLAY_MAX = 64;
+
+// Throttle window, shared by the remote notice and the two local upgrade
+// blocks. 10 minutes matches the outdated-peer ban duration, so a node stuck
+// in a reconnect loop against four seeds prints roughly one banner per ban
+// cycle rather than one per reconnect.
+static constexpr int64_t REJECT_NOTICE_WINDOW_SECONDS = 600;
+
+// Console budget for PEER-SUPPLIED notices inside one window. Distinct-reason
+// dedup alone is NOT enough: peer-supplied reasons are unbounded in number, so
+// dedup-only would still allow an unbounded scrolling wall.
+// REJECT_NOTICE_REMOTE_BUDGET now lives in net.h so the regression suite can
+// assert the EXACT budget rather than an upper bound with slack in it.
+
+// Budget for the reject WARN *log*, independent of and much larger than the
+// console budget. The log must not be gated by the console budget -- but
+// "not gated" is not the same as "unbounded". ProcessMessage rate-limits
+// addr, inv and the dna messages, and nothing else, so `reject` WARN records
+// need their own budget.
+//
+// Independent domains mean console exhaustion cannot silence the log and log
+// exhaustion cannot silence the console, while both are bounded.
+// (moved to net/net.h so the suite can assert it)
+
+// Console budget reserved for REJECT_OBSOLETE, in its OWN domain. The obsolete
+// code is the one that carries an action the operator must take, so a flood of
+// unrelated reasons must not be able to crowd it out -- and its key must
+// not collide with other traffic, which is why every key below includes the
+// code and the rejected command, not just the reason text.
+// (moved to net/net.h so the suite can assert it)
+
+namespace {
+std::mutex cs_reject_notice;
+// FIVE independent maps across four notice domains, deliberately (the log
+// domain carries a primary map and an obsolete reserve). Peer-supplied text can never consume
+// the budget the locally-generated upgrade banners draw on, so a peer spamming
+// junk rejects cannot hide our own genesis-mismatch / outdated-protocol block;
+// and within the peer-supplied side, ordinary rejects, obsolete rejects and the
+// log each have their own budget so none can starve another.
+std::map<std::string, int64_t> g_reject_notice_remote;   // guarded by cs_reject_notice
+std::map<std::string, int64_t> g_reject_notice_local;    // guarded by cs_reject_notice
+std::map<std::string, int64_t> g_reject_notice_obsolete; // guarded by cs_reject_notice
+std::map<std::string, int64_t> g_reject_log_seen;        // guarded by cs_reject_notice
+bool g_reject_notice_budget_hit = false;                 // guarded by cs_reject_notice
+int64_t g_reject_notice_budget_hit_at = 0;               // guarded by cs_reject_notice
+// Reserved LOG slots for REJECT_OBSOLETE. A headless miner tails the log and
+// never sees the console, so the one message telling that operator to upgrade
+// gets its own reserve.
+//
+// NOT A TRUST BOUNDARY: `ccode` is peer-supplied, so this reserve is a
+// FAIRNESS measure against unrelated traffic, nothing more. The guarantee that
+// matters is the always-surfaced line in ProcessRejectMessage, emitted from the
+// LOCAL domain whose keys are fixed — see the block there.
+std::map<std::string, int64_t> g_reject_log_obsolete;    // guarded by cs_reject_notice
+
+// Caller must hold cs_reject_notice.
+void PruneRejectNoticeMap(std::map<std::string, int64_t>& m, int64_t now) {
+    for (auto it = m.begin(); it != m.end(); ) {
+        if (now - it->second >= REJECT_NOTICE_WINDOW_SECONDS) it = m.erase(it);
+        else ++it;
+    }
+}
+} // namespace
+
+/**
+ * Claim a console slot for one notice.
+ *
+ * @param key               dedup key (the sanitized reason, or a fixed local key)
+ * @param remote            true = peer-supplied domain (budgeted), false = local
+ * @param budget_first_hit  set true exactly once per window when the remote
+ *                          budget is first exhausted, so the caller can print a
+ *                          single "suppressed" line instead of going silent.
+ * @return true iff this notice should be printed now.
+ */
+// Why a slot was refused. The caller must be able to tell "you already showed
+// this exact notice" from "the global budget is full", because the second depends
+// on peer traffic and the first does not: REJECT_OBSOLETE is shown past a full
+// budget, but must still collapse when it repeats.
+enum class RejectNoticeSlot { Granted, AlreadyShown, BudgetFull };
+
+/**
+ * The dedup identity of a peer-supplied reject notice.
+ *
+ * It is (code, rejected-command, reason) -- NOT the reason text alone. Keying
+ * on the reason alone would let notices with different codes collide, so the
+ * code and rejected command are part of the key.
+ */
+static std::string RejectNoticeKey(uint8_t ccode, const std::string& safe_command,
+                                   const std::string& safe_reason) {
+    char code_buf[8];
+    std::snprintf(code_buf, sizeof(code_buf), "%02x", static_cast<unsigned>(ccode));
+    return std::string(code_buf) + "|" + safe_command + "|" + safe_reason;
+}
+
+static RejectNoticeSlot ClaimRejectNoticeSlotEx(const std::string& key, bool remote,
+                                                bool* budget_first_hit) {
+    if (budget_first_hit) *budget_first_hit = false;
+    const int64_t now = GetTime();
+    std::lock_guard<std::mutex> lock(cs_reject_notice);
+    auto& m = remote ? g_reject_notice_remote : g_reject_notice_local;
+    PruneRejectNoticeMap(m, now);
+    // Re-arm the one-shot "suppressed" line ONCE PER WINDOW, which is what its
+    // contract says. The map is pruned per entry on a rolling window, so
+    // "the map is empty" is not the re-arm condition.
+    if (remote && g_reject_notice_budget_hit &&
+        now - g_reject_notice_budget_hit_at >= REJECT_NOTICE_WINDOW_SECONDS) {
+        g_reject_notice_budget_hit = false;
+    }
+    if (remote && m.empty()) g_reject_notice_budget_hit = false;
+
+    if (m.find(key) != m.end()) return RejectNoticeSlot::AlreadyShown;
+    if (remote && m.size() >= REJECT_NOTICE_REMOTE_BUDGET) {
+        if (!g_reject_notice_budget_hit) {
+            g_reject_notice_budget_hit = true;
+            g_reject_notice_budget_hit_at = now;
+            if (budget_first_hit) *budget_first_hit = true;
+        }
+        return RejectNoticeSlot::BudgetFull;
+    }
+    // The map can never exceed the budget in the remote domain, and the local
+    // domain has a small fixed set of keys, so neither map can grow unboundedly.
+    m.emplace(key, now);
+    return RejectNoticeSlot::Granted;
+}
+
+/**
+ * Claim a slot in one of the auxiliary bounded domains (the obsolete console
+ * reserve, or the WARN log). Same window and prune as the others, its own map
+ * and its own budget, so exhausting one cannot silence another.
+ *
+ * Returns the SAME three-way result as ClaimRejectNoticeSlotEx, and for the
+ * same reason. A bare bool here conflated "already emitted this window" with
+ * "budget full", so callers must be able to tell a plain repeat from an
+ * exhausted budget.
+ */
+static RejectNoticeSlot ClaimBoundedRejectSlotEx(std::map<std::string, int64_t>& m,
+                                                 size_t budget, const std::string& key) {
+    const int64_t now = GetTime();
+    std::lock_guard<std::mutex> lock(cs_reject_notice);
+    PruneRejectNoticeMap(m, now);
+    if (m.find(key) != m.end()) return RejectNoticeSlot::AlreadyShown;
+    if (m.size() >= budget) return RejectNoticeSlot::BudgetFull;
+    m.emplace(key, now);
+    return RejectNoticeSlot::Granted;
+}
+
+/**
+ * The log claim, taken as ONE atomic decision under a SINGLE lock.
+ *
+ * Splitting it into "has the primary already seen this?" followed by "claim the
+ * reserve" left a check-then-act window across two lock acquisitions: at a
+ * window-boundary prune, thread A could observe the key absent, be preempted
+ * while thread B pruned, inserted and logged it, and then claim the reserve and
+ * log the same key a second time — a rare instance of the exact duplicate the
+ * guard exists to prevent. One lock, one decision.
+ */
+static bool ClaimRejectLogSlot(const std::string& key, bool is_obsolete) {
+    const int64_t now = GetTime();
+    std::lock_guard<std::mutex> lock(cs_reject_notice);
+
+    PruneRejectNoticeMap(g_reject_log_seen, now);
+    PruneRejectNoticeMap(g_reject_log_obsolete, now);
+
+    // ALREADY LOGGED IN *EITHER* MAP MEANS ALREADY LOGGED. Checking only the
+    // primary left a hole: a key logged from the RESERVE while the primary was
+    // full stayed invisible to the primary, so once older primary entries
+    // pruned away, a repeat of that key found room there and was logged a
+    // second time inside the same window. Two maps, one question — "have we
+    // said this yet?" — and asking it of one map is the same
+    // one-place-not-the-other shape as every other defect in this fold.
+    if (g_reject_log_seen.find(key) != g_reject_log_seen.end()) return false;
+    if (g_reject_log_obsolete.find(key) != g_reject_log_obsolete.end()) return false;
+
+    if (g_reject_log_seen.size() < REJECT_LOG_BUDGET) {
+        g_reject_log_seen.emplace(key, now);
+        return true;
+    }
+    // Primary budget full. Obsolete notices may draw on the reserve — and only
+    // ones the primary genuinely REFUSED, which the checks above ensure.
+    if (!is_obsolete) return false;
+    if (g_reject_log_obsolete.size() >= REJECT_OBSOLETE_CONSOLE_BUDGET) return false;
+    g_reject_log_obsolete.emplace(key, now);
+    return true;
+}
+
+// The boolean shim ClaimBoundedRejectSlot() was REMOVED, not kept "just in
+// case". It collapsed AlreadyShown and BudgetFull into one false, which is the
+// conflation that produced two separate defects in this file; leaving it
+// available is leaving the next editor the exact footgun. Callers take the
+// three-way ClaimBoundedRejectSlotEx().
+
+/** Boolean shim for the call sites that only care whether they may print. */
+static bool ClaimRejectNoticeSlot(const std::string& key, bool remote,
+                                  bool* budget_first_hit) {
+    return ClaimRejectNoticeSlotEx(key, remote, budget_first_hit) == RejectNoticeSlot::Granted;
+}
+
+void ResetRejectNoticeThrottleForTest() {
+    std::lock_guard<std::mutex> lock(cs_reject_notice);
+    // ALL FOUR domains. A reset that clears some of them leaves a suite
+    // inheriting state from the previous case, which is how a throttle test
+    // starts passing for reasons that have nothing to do with the throttle.
+    g_reject_notice_remote.clear();
+    g_reject_notice_local.clear();
+    g_reject_notice_obsolete.clear();
+    g_reject_log_seen.clear();
+    g_reject_log_obsolete.clear();
+    g_reject_notice_budget_hit = false;
+    g_reject_notice_budget_hit_at = 0;
+}
+
+std::string SanitizeRejectText(const std::string& in, size_t max_len, bool* truncated) {
+    if (truncated) *truncated = in.size() > max_len;
+    const size_t n = std::min(in.size(), max_len);
+    std::string out;
+    out.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+        const unsigned char c = static_cast<unsigned char>(in[i]);
+        // Printable 7-bit ASCII ONLY; every other byte becomes '?'.
+        //  - 0x00-0x1F  C0 controls: 0x1B ESC (the ANSI/CSI introducer),
+        //               0x0D CR (line overwrite), 0x08 BS, 0x0A LF, NUL, ...
+        //  - 0x7F       DEL
+        //  - 0x80-0xFF  high-bit bytes. Not passed through either: 0x9B is a
+        //               single-byte C1 CSI on terminals that decode C1, and
+        //               partial UTF-8 can be reinterpreted downstream.
+        // Substituting (rather than deleting) keeps the scrub VISIBLE to the
+        // operator instead of silently reflowing hostile text into clean text.
+        out.push_back((c >= 0x20 && c <= 0x7E) ? static_cast<char>(c) : '?');
+    }
+    return out;
+}
+
+/**
+ * Scrub a peer's self-reported user agent before it reaches a console line or
+ * a log file.
+ *
+ * F7 (2026-08 review). `msg.user_agent` is up to 256 bytes of ARBITRARY
+ * peer-supplied data -- ESC, CSI, CR, and high-bit bytes included. Two VERSION
+ * banners printed it raw, and the same change that hardened the reject path
+ * against terminal injection ALSO un-gated those two banners from `g_verbose`
+ * to default-on, so hardening one path newly exposed two others.
+ *
+ * Routed through the same SanitizeRejectText the reject path uses: printable
+ * 7-bit ASCII survives, everything else becomes '?'. Non-static so the
+ * regression suite can assert the exact function the banners call.
+ * (Declared in net/net.h. This comment previously said net.h was out of scope
+ * and that callers outside this TU should `extern`-declare it -- the follow-up
+ * it described was DONE in this same change, and following the stale advice
+ * would reintroduce a duplicate declaration that hides signature drift, which
+ * is how a regression test stops testing the function it names.)
+ */
+std::string SanitizePeerAgentForDisplay(const std::string& agent) {
+    return SanitizeRejectText(agent, PEER_AGENT_DISPLAY_MAX, nullptr);
+}
+
+/**
+ * Handle an INCOMING `reject` message.
+ *
+ * Wire format — written by SendRejectMessage() above, BIP 61:
+ *     var_str(command) || uint8(ccode) || var_str(reason)
+ * SendRejectMessage writes each length as a single raw byte, which is exactly
+ * the CompactSize encoding for values < 253, so ReadString() decodes both.
+ *
+ * Always returns true: a reject is informational. We never penalise the sender
+ * for it, and we never let it change what this node does.
+ */
+bool CNetMessageProcessor::ProcessRejectMessage(int peer_id, CDataStream& stream) {
+    std::string rejected_command;
+    uint8_t ccode = 0;
+    std::string reason;
+    try {
+        // Generous READ limits — ProcessMessage's size table already caps the
+        // whole reject payload at 1 KB. DISPLAY limits are applied separately
+        // below, so a long-but-well-formed reason is bounded rather than
+        // thrown away.
+        rejected_command = stream.ReadString(1024);
+        ccode            = stream.ReadUint8();
+        reason           = stream.ReadString(1024);
+    } catch (const std::exception&) {
+        // Truncated / malformed / non-canonical length. Dropped, and
+        // deliberately NOT scored as misbehaviour: a peer disconnecting us can
+        // legitimately race its own write, and banning on an honest-emittable
+        // signal is a misport of the reject idea, not a hardening of it.
+        // Throttled on the same window as the notices. Unthrottled this would be one
+        // log record per message. One line per window is enough to tell an operator it is
+        // happening, which is all this record was ever for.
+        if (ClaimRejectNoticeSlot("local:malformed-reject", /*remote=*/false, nullptr)) {
+            LogPrintf(NET, DEBUG,
+                      "Ignoring malformed reject message from peer %d "
+                      "(further malformed rejects suppressed for up to %d seconds)",
+                      peer_id, static_cast<int>(REJECT_NOTICE_WINDOW_SECONDS));
+        }
+        return true;
+    }
+
+    bool reason_truncated = false;
+    const std::string safe_reason =
+        SanitizeRejectText(reason, REJECT_REASON_DISPLAY_MAX, &reason_truncated);
+    const std::string safe_command =
+        SanitizeRejectText(rejected_command, REJECT_COMMAND_DISPLAY_MAX, nullptr);
+
+    // Format the ccode without touching std::cout's shared format state.
+    char code_buf[8];
+    std::snprintf(code_buf, sizeof(code_buf), "0x%02x", static_cast<unsigned>(ccode));
+
+    // The dedup identity for every domain below. NOT the reason alone -- see
+    // RejectNoticeKey for why the code is part of the key.
+    const std::string notice_key = RejectNoticeKey(ccode, safe_command, safe_reason);
+
+    // THE LOG HAS ITS OWN BUDGET, INDEPENDENT OF THE CONSOLE'S.
+    //
+    // Ordering is load-bearing. The console budget is a single GLOBAL map, so
+    // the WARN log must not sit BEHIND that gate: "every peer rejected me and
+    // nothing said why" is exactly the failure this handler exists to make
+    // visible.
+    //
+    // But not-gated-by-the-console is not the same as unbounded: `reject` has
+    // no per-peer limiter (ProcessMessage rate-limits addr, inv and the dna
+    // messages only), hence a separate, larger budget: the console cannot
+    // silence the log, the log cannot silence the console, and both are bounded.
+    // ONE claim, not two ORed together: ClaimBoundedRejectSlot returns false for
+    // "already shown" as well as for "budget full", so an OR of two claims would
+    // log a repeated obsolete notice a second time.
+    if (ClaimRejectLogSlot(notice_key, ccode == REJECT_OBSOLETE)) {
+        LogPrintf(NET, WARN, "Peer %d rejected our '%s' message (code %s): %s",
+                  peer_id, safe_command.c_str(), code_buf, safe_reason.c_str());
+    }
+
+    // Throttle the CONSOLE banner. Four seeds disconnecting us at once send
+    // four byte-identical rejects, and they collapse to one banner.
+    //
+    // REJECT_OBSOLETE draws on its OWN reserved console domain rather than
+    // bypassing the shared one, so ordinary reasons cannot crowd it
+    // out.
+    //
+    // WHAT THAT RESERVE IS AND IS NOT. `ccode` is peer-supplied, so the
+    // reserve is NOT a trust boundary; there is no trust signal available at
+    // this layer to build one from (CPeer does not record whether a
+    // connection is inbound).
+    //
+    // So the reserve is a fairness measure, and the ACTIONABLE signal is made
+    // unconditional instead — see the always-surfaced upgrade line below. What
+    // an operator must learn is "a peer says this node is obsolete, here is OUR
+    // canonical URL", and neither half of that is peer-controlled. Losing one
+    // specific peer's reason TEXT is survivable; losing the fact is
+    // not.
+    bool budget_first_hit = false;
+    const RejectNoticeSlot slot =
+        ClaimRejectNoticeSlotEx(notice_key, /*remote=*/true, &budget_first_hit);
+
+    // Already shown this window: collapse, whatever the code.
+    if (slot == RejectNoticeSlot::AlreadyShown) return true;
+
+    if (slot == RejectNoticeSlot::BudgetFull) {
+        // The one-shot "further notices suppressed" line fires on the FIRST
+        // budget hit whatever the code, including REJECT_OBSOLETE, so the
+        // operator is always told when notices are being dropped.
+        if (budget_first_hit) {
+            LogPrintf(NET, WARN,
+                      "Peer reject messages are being flooded - further console notices "
+                      "suppressed for up to %d seconds (rejects are still logged "
+                      "until the separate log budget is also exhausted)",
+                      static_cast<int>(REJECT_NOTICE_WINDOW_SECONDS));
+            std::cout << "[P2P] (peer reject messages flooding - further notices suppressed)"
+                      << std::endl;
+        }
+        if (ccode != REJECT_OBSOLETE) return true;
+        // An obsolete-software notice arriving with the shared budget full.
+        // Shown from the RESERVED obsolete domain, bounded by
+        // REJECT_OBSOLETE_CONSOLE_BUDGET and keyed on (code, command, reason).
+        const RejectNoticeSlot reserve =
+            ClaimBoundedRejectSlotEx(g_reject_notice_obsolete,
+                                     REJECT_OBSOLETE_CONSOLE_BUDGET, notice_key);
+
+        // A plain REPEAT is not an exhausted budget. Collapsing it here —
+        // rather than falling through to the "budget exhausted, details
+        // suppressed" fallback below — keeps that fallback from stating
+        // something false and from using up the once-per-window local slot.
+        if (reserve == RejectNoticeSlot::AlreadyShown) return true;
+
+        if (reserve == RejectNoticeSlot::BudgetFull) {
+            // THE RESERVE IS FULL. ccode is peer-supplied. The peer's reason
+            // TEXT is lost here, and that is survivable. The FACT is not, so
+            // it is emitted from the LOCAL domain, which has fixed keys no
+            // peer can enter.
+            //
+            // Everything in this line is ours: the conclusion is attributed to
+            // "a peer", and the URL is the one this binary was compiled with.
+            // Nothing peer-supplied is printed.
+            if (ClaimRejectNoticeSlot("local:obsolete-claimed-past-budget",
+                                      /*remote=*/false, nullptr)) {
+                // The URL belongs in the LOG as much as the console: a
+                // headless miner reads the log and never sees a console.
+                LogPrintf(NET, WARN,
+                          "At least one peer reports this node is running obsolete "
+                          "software; notice budget exhausted, further detail suppressed. "
+                          "Check your version against "
+                          "https://github.com/dilithion/dilithion/releases");
+                std::cout << "[P2P] " << std::endl;
+                std::cout << "[P2P] AT LEAST ONE PEER REPORTS THIS NODE IS OBSOLETE."
+                          << std::endl;
+                std::cout << "[P2P] Peer reject notices are being flooded, so the details"
+                          << std::endl;
+                std::cout << "[P2P] are suppressed and cannot be trusted to be from a peer"
+                          << std::endl;
+                std::cout << "[P2P] you chose. Check your version against:" << std::endl;
+                std::cout << "[P2P]   https://github.com/dilithion/dilithion/releases"
+                          << std::endl;
+            }
+            return true;
+        }
+        LogPrintf(NET, WARN,
+                  "Peer %d sent an obsolete-software reject while the notice budget was "
+                  "exhausted; showing it from the reserved obsolete budget", peer_id);
+    }
+
+    // NOT verbose-gated, and not quiet-gated: losing every peer with no
+    // explanation is precisely the case a default-configured miner must see.
+    std::cout << "\n[P2P] ================================================" << std::endl;
+    std::cout << "[P2P] A PEER REJECTED THIS NODE" << std::endl;
+    std::cout << "[P2P] ================================================" << std::endl;
+    std::cout << "[P2P] Peer " << peer_id << " rejected our '" << safe_command
+              << "' message (code " << code_buf << ")." << std::endl;
+    std::cout << "[P2P] Reason given by that peer:" << std::endl;
+    std::cout << "[P2P]   " << safe_reason
+              << (reason_truncated ? " [truncated]" : "") << std::endl;
+    if (ccode == REJECT_OBSOLETE) {
+        // Attributed to the peer, not asserted as a local fact. `ccode` is
+        // peer-supplied, so stating "THIS NODE IS RUNNING OUTDATED SOFTWARE"
+        // in this node's own voice would assert an unverified claim. The advice that follows is still worth printing -- it is
+        // what to do IF the claim is true -- but the claim stays the peer's.
+        std::cout << "[P2P] " << std::endl;
+        std::cout << "[P2P] THAT PEER SAYS THIS NODE IS RUNNING OUTDATED SOFTWARE." << std::endl;
+        std::cout << "[P2P] This node has not verified that claim, and any peer can" << std::endl;
+        std::cout << "[P2P] make it. But if it is true, this node will keep losing" << std::endl;
+        std::cout << "[P2P] peers and stop following the chain until it is upgraded," << std::endl;
+        std::cout << "[P2P] so it is worth checking against a source you trust." << std::endl;
+    }
+    std::cout << "[P2P] " << std::endl;
+    std::cout << "[P2P] The reason line above came from a REMOTE PEER and is" << std::endl;
+    std::cout << "[P2P] untrusted. Only download releases from:" << std::endl;
+    std::cout << "[P2P]   https://github.com/dilithion/dilithion/releases" << std::endl;
+    std::cout << "[P2P] ================================================\n" << std::endl;
+    return true;
 }
 
 /**
@@ -252,6 +724,14 @@ void PeriodicRateLimitCleanup() {
                 ++it;
             }
         }
+    }
+
+    // Expire the tx-relay request marks (60 s), the recent-announce stamps (15 s) and the
+    // recent-reject entries (900 s). Takes only the relay manager's own mutex (a leaf), so it
+    // is safe on this thread with no net lock held. A stale request mark also stops blocking
+    // on read (AlreadyHave), so the sweep is the memory bound, not the correctness one.
+    if (auto* relay = g_tx_relay_manager.load()) {
+        relay->CleanupExpired();
     }
 
     // Clean up the per-peer dedup / re-send state.
@@ -391,7 +871,7 @@ CNetMessageProcessor::CNetMessageProcessor(CPeerManager& peer_mgr)
     on_addr = [](int, const std::vector<NetProtocol::CAddress>&) {};
     on_inv = [](int, const std::vector<NetProtocol::CInv>&) {};
     on_getdata = [](int, const std::vector<NetProtocol::CInv>&) {};
-    on_block = [](int, const CBlock&) {};
+    on_block = [](int, const CBlock&, const FrameStamp&) {};
     on_tx = [](int, const CTransaction&) {};
     on_getheaders = [](int, const NetProtocol::CGetHeadersMessage&) {};
     on_headers = [](int, const std::vector<CBlockHeader>&) {};
@@ -400,7 +880,7 @@ CNetMessageProcessor::CNetMessageProcessor(CPeerManager& peer_mgr)
     on_sendcmpct = [](int, bool, uint64_t) {};
     on_cmpctblock = [](int, const CBlockHeaderAndShortTxIDs&) {};
     on_getblocktxn = [](int, const BlockTransactionsRequest&) {};
-    on_blocktxn = [](int, const BlockTransactions&) {};
+    on_blocktxn = [](int, const BlockTransactions&, const FrameStamp&) {};
     // Digital DNA handlers (no-op until wired by node)
     on_dna_latency_ping = [](int, uint64_t) {};
     on_dna_latency_pong = [](int, uint64_t, uint64_t) {};
@@ -409,70 +889,139 @@ CNetMessageProcessor::CNetMessageProcessor(CPeerManager& peer_mgr)
     on_dna_bw_result = [](int, uint64_t, double, double) {};
 }
 
-bool CNetMessageProcessor::ProcessMessage(int peer_id, const CNetMessage& message) {
+namespace NetProtocol {
+
+// NET-003 / NETH-1 (P2P-5): per-command payload-size table. constexpr so a row
+// above the global cap fails the build (A-1.4). Consulted at header parse in
+// CConnman::ExtractMessages BEFORE the payload is buffered, and again in
+// ProcessMessage (defense in depth).
+namespace {
+struct MessageSizeLimit {
+    const char* command;
+    uint32_t min_size;
+    uint32_t max_size;
+};
+
+// NETH-1 honest envelope: a list message is CompactSize(count) + count * item.
+// The count prefix is budgeted at its widest encoding (MAX_COMPACTSIZE_BYTES)
+// so a full list is never one byte over its row.
+constexpr uint32_t ListRow(uint32_t max_count, uint32_t item_size) {
+    return max_count * item_size + NetProtocol::MAX_COMPACTSIZE_BYTES;
+}
+constexpr uint32_t ADDR_ITEM_SIZE = 4 + 8 + 16 + 2;   // time + services + ip + port (SerializeAddrMessage)
+constexpr uint32_t INV_ITEM_SIZE  = 4 + 32;           // type + hash (SerializeInvMessage)
+constexpr uint32_t HEADER_ITEM_SIZE = 144 + 1;        // VDF header + tx count 0 (CreateHeadersMessage)
+// getheaders: CompactSize(locator count) + locator hashes + stop hash.
+// Parser bound: locator count <= NetProtocol::MAX_LOCATOR_HASHES (ProcessGetHeadersMessage).
+constexpr uint32_t LOCATOR_MAX_HASHES = NetProtocol::MAX_LOCATOR_HASHES;
+constexpr uint32_t HASH_SIZE = 32;
+// getblocktxn: block hash + CompactSize(count) + count * CompactSize(uint16 index).
+// A uint16 index encodes in <= 3 bytes. The sender (block_processing.cpp,
+// CreateGetBlockTxnMessage) is bounded by the uint16 index domain, 65536 distinct
+// indexes. The parser (ProcessGetBlockTxnMessage) enforces the SAME bound (count
+// <= 65536, each index <= 0xFFFF), and the cmpctblock parser caps
+// shorttxids + prefilledtxn at the same domain, so a getblocktxn built from a
+// cmpctblock's missing indexes always fits. Sender, parser and this row share
+// the one constant. Core: blockencodings.h (BlockTransactionsRequest /
+// DifferenceFormatter and PrefilledTransaction deserialization throw
+// "indexes overflowed 16 bits"), which the getblocktxn parser matches. The
+// cmpctblock count is NOT identical: Core rejects BlockTxCount() > 65535
+// (blockencodings.h:121-128); Dilithion's domain is 65,536 (see
+// ProcessCmpctBlockMessage). Indexes must also be strictly increasing (R2e).
+// BIP152_INDEX_DOMAIN / GETBLOCKTXN_MAX_INDEXES: protocol.h (NetProtocol).
+constexpr uint32_t GETBLOCKTXN_INDEX_MAX_BYTES = 3;
+
+constexpr MessageSizeLimit kMessageSizeLimits[] = {
+    {"ping",         8, 8},  // Exactly 8 bytes (uint64_t nonce)
+    {"pong",         8, 8},  // Exactly 8 bytes (uint64_t nonce)
+    {"verack",       0, 0},  // Empty message
+    {"version",      85, 400},  // honest max 376 = 80 fixed + (3 + 256 user agent, ReadString default bound) + 4 height + 1 relay + 32 genesis
+    {"getaddr",      0, 0},  // Empty message
+    {"addr",         1, ListRow(NetProtocol::MAX_INV_SIZE, ADDR_ITEM_SIZE)},  // parser bound count <= 50000 (ProcessAddrMessage) * 30 + 9
+    {"inv",          1, ListRow(NetProtocol::MAX_INV_SIZE, INV_ITEM_SIZE)},  // 50k items * 36 + 9
+    {"getdata",      1, ListRow(NetProtocol::MAX_INV_SIZE, INV_ITEM_SIZE)},  // 50k items * 36 + 9
+    {"block",        80, NetProtocol::MAX_PROTOCOL_MESSAGE_LENGTH},  // honest max 144 + 5 + MAX_BLOCK_SIZE (parser bound MAX_BLOCK_VTX_BYTES); min 80 = non-VDF header; row = the global cap
+    {"tx",           60, 1 * 1024 * 1024},  // Min 60 bytes, max 1MB transactions
+    {"getheaders",   33, ListRow(LOCATOR_MAX_HASHES, HASH_SIZE) + HASH_SIZE},  // min 1 + 32 (empty locator + stop hash); max MAX_LOCATOR_HASHES (33) hashes * 32 + 9 + stop 32 (honest max 1 + 33 * 32 + 32 = 1089)
+    {"headers",      1, ListRow(NetProtocol::MAX_HEADERS_SIZE, HEADER_ITEM_SIZE)},  // 2000 headers * 145 (144 VDF + 1 tx count) + 9
+    {"mempool",      0, 0},  // Empty message
+    {"reject",       1, 1024},  // honest max 1 + 12 + 1 + 1 + 200 = 215 (SerializeRejectPayload); smallest honest 3; the 1 KB row is the parser read bound (ProcessRejectMessage ReadString(1024))
+    {"sendheaders",  0, 0},  // BIP 130: Empty message (signal only)
+    {"sendcmpct",    9, 9},  // BIP 152: bool (1) + uint64_t (8) = 9 bytes
+    {"cmpctblock",   80, NetProtocol::MAX_PROTOCOL_MESSAGE_LENGTH},  // cap = MAX_BLOCK_SIZE + 144 + CMPCTBLOCK_FRAMING_MAX (protocol.h) covers the worst serializer output within the parser bounds; smallest honest 90
+    {"getblocktxn",  33, HASH_SIZE + ListRow(GETBLOCKTXN_MAX_INDEXES, GETBLOCKTXN_INDEX_MAX_BYTES)},  // BIP 152: hash 32 + CompactSize + indexes; min 33 = zero indexes; honest max 32 + 5 + 65536 * 3
+    {"blocktxn",     33, NetProtocol::MAX_PROTOCOL_MESSAGE_LENGTH},  // honest max 32 + 5 + MAX_BLOCK_SIZE (txs are a subset of the block vtx); min 33 = zero txs
+    {"dnalping",     8, 8},  // uint64_t nonce only
+    {"dnalpong",     8, 8},  // uint64_t nonce only
+    {"dnatsync",     25, 25},  // ts_us(8) + wall_ms(8) + nonce(8) + is_response(1)
+    {"dnabwtest",    20, 1048596},  // nonce(8) + size(4) + send_wall_ms(8) + payload(0..1MB)
+    {"dnabwres",     24, 24},  // nonce(8) + upload(8) + download(8)
+    {"dnaireq",      20, 20},  // mik_identity(20)
+    {"dnaires",      21, 8192},  // mik(20) + found(1) [+ data_len(2) + data(max 4096)] [+ SMP1 trailer: magic(4)+ts(8)+nonce(8)+sig_len(2)+sig(3309)=3331]
+    {"dnavchall",    92, 8192},  // honest size is exactly 92 (VerificationChallenge::serialize, WIRE_SIZE); max is forward-compat headroom, the parser has no upper bound
+    {"dnavresp",     70, 8192},  // honest 70 + 200 proof = 270 (VerificationResponse::serialize; vdf::verify requires a 200-byte proof); min 70 = parser floor
+    {"dnavatts",     112, 8192},  // honest 112 + 2 + 3309 sig + 2 + 1952 pubkey = 5377 (DNAAttestation::serialize; verify_signature requires those sizes); min 112 = parser floor
+};
+
+constexpr bool AllRowsWithinProtocolCap() {
+    for (const auto& row : kMessageSizeLimits) {
+        if (row.max_size > MAX_PROTOCOL_MESSAGE_LENGTH || row.min_size > row.max_size) return false;
+    }
+    return true;
+}
+static_assert(AllRowsWithinProtocolCap(),
+              "every per-command size row must satisfy min <= max <= MAX_PROTOCOL_MESSAGE_LENGTH");
+} // namespace
+
+bool IsPayloadSizeAllowedForCommand(const std::string& command, uint32_t payload_size) {
+    for (const auto& row : kMessageSizeLimits) {
+        if (command == row.command) {
+            return payload_size >= row.min_size && payload_size <= row.max_size;
+        }
+    }
+    return true;  // unknown command: global cap only, ignored after buffering (Core)
+}
+
+bool MinPayloadSizeForCommand(const std::string& command, uint32_t& min_size) {
+    for (const auto& row : kMessageSizeLimits) {
+        if (command == row.command) { min_size = row.min_size; return true; }
+    }
+    return false;
+}
+
+} // namespace NetProtocol
+
+bool CNetMessageProcessor::ProcessMessage(int peer_id, const CNetMessage& message, const CPeerDownloadClock::Stamp* stamp_in) {
+    static const FrameStamp kNoStamp;   // matched == false
+    const FrameStamp& stamp = stamp_in ? *stamp_in : kNoStamp;
     if (!message.IsValid()) {
         return false;
+    }
+
+    // PML F-1 (Bitcoin Core net_processing.cpp:3723-3724): a message for a peer that is
+    // not in the map is dropped here, before any handler can re-populate per-id state
+    // after the reaper ran. Ignored, not misbehaviour: return true.
+    if (!peer_manager.GetPeer(peer_id)) {
+        if (g_verbose.load(std::memory_order_relaxed))
+            std::cout << "[P2P] Dropping message from unknown/reaped peer " << peer_id << std::endl;
+        return true;
     }
 
     std::string command = message.header.GetCommand();
     uint32_t payload_size = message.header.payload_size;
 
-    // NET-003 FIX: Validate payload size before deserialization
-    // Prevents memory waste and cache pollution from oversized payloads
-    struct MessageSizeLimit {
-        uint32_t min_size;
-        uint32_t max_size;
-    };
-
-    static const std::map<std::string, MessageSizeLimit> size_limits = {
-        {"ping",       {8, 8}},                      // Exactly 8 bytes (uint64_t nonce)
-        {"pong",       {8, 8}},                      // Exactly 8 bytes (uint64_t nonce)
-        {"verack",     {0, 0}},                      // Empty message
-        {"version",    {85, 400}},                   // Min 85 bytes, max ~400 bytes with user agent
-        {"getaddr",    {0, 0}},                      // Empty message
-        {"addr",       {1, 30000 * 30}},             // Max 30k addresses * 30 bytes each
-        {"inv",        {1, 50000 * 36}},             // Max 50k inventory items * 36 bytes each
-        {"getdata",    {1, 50000 * 36}},             // Max 50k items * 36 bytes each
-        {"block",      {80, 8 * 1024 * 1024}},       // Min 80 bytes header, max 8MB blocks
-        {"tx",         {60, 1 * 1024 * 1024}},       // Min 60 bytes, max 1MB transactions
-        {"getheaders", {33, 8236}},                  // Min 33 bytes (empty locator + stop hash), max ~8KB
-        {"headers",    {1, 2000 * 145 + 9}},          // Max 2000 headers * 145 bytes (144 VDF + 1 tx count) + 9 varint
-        {"getblocks",  {36, 8236}},                  // Similar to getheaders
-        {"mempool",    {0, 0}},                      // Empty message
-        {"reject",     {1, 1024}},                   // Variable, max 1KB for reject messages
-        {"sendheaders", {0, 0}},                     // BIP 130: Empty message (signal only)
-        {"sendcmpct", {9, 9}},                       // BIP 152: bool (1) + uint64_t (8) = 9 bytes
-        {"cmpctblock", {80, 8 * 1024 * 1024}},       // BIP 152: Header + short IDs (min ~header size)
-        {"getblocktxn", {33, 50000 * 4 + 33}},       // BIP 152: block hash + varint + indices
-        {"blocktxn",   {33, 8 * 1024 * 1024}},       // BIP 152: block hash + transactions
-        // Digital DNA protocol
-        {"dnalping",   {8, 8}},                        // uint64_t nonce only
-        {"dnalpong",   {8, 8}},                        // uint64_t nonce only
-        {"dnatsync",   {25, 25}},                      // ts_us(8) + wall_ms(8) + nonce(8) + is_response(1)
-        {"dnabwtest",  {20, 1048596}},                 // nonce(8) + size(4) + send_wall_ms(8) + payload(0..1MB)
-        {"dnabwres",   {24, 24}},                      // nonce(8) + upload(8) + download(8)
-        {"dnaireq",    {20, 20}},                      // mik_identity(20)
-        {"dnaires",    {21, 8192}},                    // mik(20) + found(1) [+ data_len(2) + data(max 4096)] [+ SMP1 trailer: magic(4)+ts(8)+nonce(8)+sig_len(2)+sig(3309)=3331]
-        // Phase 2: DNA Verification & Attestation
-        {"dnavchall",  {92, 8192}},                    // Minimum challenge size 92 bytes
-        {"dnavresp",   {70, 8192}},                    // Minimum response size 70 bytes
-        {"dnavatts",   {112, 8192}},                   // Attestation bounds
-    };
-
-    auto it = size_limits.find(command);
-    if (it != size_limits.end()) {
-        if (payload_size < it->second.min_size || payload_size > it->second.max_size) {
-            ErrorMessage error = CErrorFormatter::NetworkError("process message", 
-                "Invalid payload size for '" + std::string(command) + "'");
-            std::cerr << CErrorFormatter::FormatForUser(error) << std::endl;
-            if (g_verbose.load(std::memory_order_relaxed))
-                std::cout << "[P2P] ERROR: Invalid payload size for '" << command
-                          << "' from peer " << peer_id << " (got " << payload_size
-                          << " bytes, expected " << it->second.min_size << "-" << it->second.max_size << ")"
-                          << std::endl;
-            peer_manager.Misbehaving(peer_id, 20, MisbehaviorType::INVALID_MESSAGE_SIZE);
-            return false;
-        }
+    // NET-003 / NETH-1: per-command payload-size check (the same table the
+    // header-parse site consults before buffering).
+    if (!NetProtocol::IsPayloadSizeAllowedForCommand(command, payload_size)) {
+        ErrorMessage error = CErrorFormatter::NetworkError("process message",
+            "Invalid payload size for '" + std::string(command) + "'");
+        std::cerr << CErrorFormatter::FormatForUser(error) << std::endl;
+        if (g_verbose.load(std::memory_order_relaxed))
+            std::cout << "[P2P] ERROR: Invalid payload size for '" << command
+                      << "' from peer " << peer_id << " (got " << payload_size << " bytes)"
+                      << std::endl;
+        peer_manager.Misbehaving(peer_id, 20, MisbehaviorType::INVALID_MESSAGE_SIZE);
+        return false;
     }
 
     CDataStream stream(message.payload);
@@ -502,7 +1051,7 @@ bool CNetMessageProcessor::ProcessMessage(int peer_id, const CNetMessage& messag
     } else if (command == "getdata") {
         return ProcessGetDataMessage(peer_id, stream);
     } else if (command == "block") {
-        return ProcessBlockMessage(peer_id, stream);
+        return ProcessBlockMessage(peer_id, stream, stamp);
     } else if (command == "tx") {
         return ProcessTxMessage(peer_id, stream);
     } else if (command == "getheaders") {
@@ -518,9 +1067,15 @@ bool CNetMessageProcessor::ProcessMessage(int peer_id, const CNetMessage& messag
     } else if (command == "getblocktxn") {
         return ProcessGetBlockTxnMessage(peer_id, stream);  // BIP 152
     } else if (command == "blocktxn") {
-        return ProcessBlockTxnMessage(peer_id, stream);  // BIP 152
+        return ProcessBlockTxnMessage(peer_id, stream, stamp);  // BIP 152
     } else if (command == "mempool") {
         return ProcessMempoolMessage(peer_id);
+    } else if (command == "reject") {
+        // BIP 61. Previously MISSING: "reject" had a size limit in the table
+        // above but no dispatch arm, so every reject fell through to the
+        // "unknown message type" return and the upgrade instruction a seed
+        // sent us was silently discarded.
+        return ProcessRejectMessage(peer_id, stream);
     // Digital DNA protocol messages
     } else if (command == "dnalping") {
         return ProcessDNALatencyPingMessage(peer_id, stream);
@@ -590,7 +1145,7 @@ bool CNetMessageProcessor::ProcessVersionMessage(int peer_id, CDataStream& strea
                 // Use IP-based rate limiting to detect and ban probing attacks
                 // Get actual connection IP from CNode (not self-reported addr_from which may be 0.0.0.0)
                 std::string peer_ip = "0.0.0.0";  // Fallback
-                CNode* node = peer_manager.GetNode(peer_id);
+                CNodeRef node = peer_manager.GetNode(peer_id);
                 if (node) {
                     peer_ip = node->addr.ToStringIP();
                 }
@@ -612,11 +1167,18 @@ bool CNetMessageProcessor::ProcessVersionMessage(int peer_id, CDataStream& strea
                 } else {
                     // First/second failure from this IP - show helpful message
                     LogPrintf(NET, WARN, "Peer %d is on a DIFFERENT BLOCKCHAIN (genesis mismatch)", peer_id);
-                    if (g_verbose.load(std::memory_order_relaxed)) {
+                    // NOT verbose-gated. A default-configured operator whose node is on
+                    // the wrong chain must see the FIX, not just the one-line WARN above.
+                    // Throttled on a fixed LOCAL key -- deliberately NOT the peer-supplied
+                    // domain, so a peer flooding reject messages can never crowd this out.
+                    // The WARN above still fires on EVERY occurrence and is the complete
+                    // record; this banner prints at most once per throttle window so a node
+                    // meeting many mismatched peers does not scroll.
+                    if (ClaimRejectNoticeSlot("local:genesis-mismatch", /*remote=*/false, nullptr)) {
                         std::cout << "\n[P2P] ================================================" << std::endl;
                         std::cout << "[P2P] CONNECTION REJECTED - DIFFERENT BLOCKCHAIN" << std::endl;
                         std::cout << "[P2P] ================================================" << std::endl;
-                        std::cout << "[P2P] Peer " << peer_id << " (" << msg.user_agent << ") from " << peer_ip << std::endl;
+                        std::cout << "[P2P] Peer " << peer_id << " (" << SanitizePeerAgentForDisplay(msg.user_agent) << ") from " << peer_ip << std::endl;
                         std::cout << "[P2P] Their genesis: " << their_genesis_hex << "..." << std::endl;
                         std::cout << "[P2P] Our genesis:   " << our_genesis.GetHex().substr(0, 16) << "..." << std::endl;
                         std::cout << "[P2P] " << std::endl;
@@ -639,9 +1201,9 @@ bool CNetMessageProcessor::ProcessVersionMessage(int peer_id, CDataStream& strea
             // Old client (pre-v1.4.2) - no genesis hash in VERSION message
             // Allow connection but log warning - they might be on wrong chain
             LogPrintf(NET, WARN, "Peer %d (%s) is running old protocol (no genesis hash)",
-                      peer_id, msg.user_agent.c_str());
+                      peer_id, SanitizePeerAgentForDisplay(msg.user_agent).c_str());
             if (g_verbose.load(std::memory_order_relaxed)) {
-                std::cout << "[P2P] WARNING: Peer " << peer_id << " (" << msg.user_agent
+                std::cout << "[P2P] WARNING: Peer " << peer_id << " (" << SanitizePeerAgentForDisplay(msg.user_agent)
                           << ") is running old protocol without genesis validation." << std::endl;
                 std::cout << "[P2P] Please update to latest version: https://github.com/dilithion/dilithion/releases" << std::endl;
             }
@@ -674,11 +1236,13 @@ bool CNetMessageProcessor::ProcessVersionMessage(int peer_id, CDataStream& strea
                 "Peer has incompatible protocol version");
             error.severity = ErrorSeverity::WARNING;
             LogPrintf(ALL, WARN, "%s", CErrorFormatter::FormatForLog(error).c_str());
-            if (g_verbose.load(std::memory_order_relaxed)) {
+            // NOT verbose-gated, same reasoning as the genesis-mismatch banner above,
+            // throttled on its own fixed LOCAL key.
+            if (ClaimRejectNoticeSlot("local:outdated-protocol", /*remote=*/false, nullptr)) {
                 std::cout << "\n[P2P] ================================================" << std::endl;
                 std::cout << "[P2P] CONNECTION REJECTED - OUTDATED SOFTWARE" << std::endl;
                 std::cout << "[P2P] ================================================" << std::endl;
-                std::cout << "[P2P] Peer " << peer_id << " (" << msg.user_agent << ") protocol v"
+                std::cout << "[P2P] Peer " << peer_id << " (" << SanitizePeerAgentForDisplay(msg.user_agent) << ") protocol v"
                           << msg.version << " (minimum required: " << minProtoVersion << ")" << std::endl;
                 std::cout << "[P2P] " << std::endl;
                 std::cout << "[P2P] This peer is running outdated software with incompatible" << std::endl;
@@ -714,34 +1278,20 @@ bool CNetMessageProcessor::ProcessVersionMessage(int peer_id, CDataStream& strea
             // Don't reject, but log for monitoring
         }
 
-        // Update peer info - create peer if not exists (BUG #124 FIX)
-        // Inbound connections don't go through AddPeer(), so we must create the peer here
+        // Update peer info. PML F-2: the handler never creates a peer. Every CNode is
+        // registered (CPeerManager::RegisterNode, address included) before it enters
+        // m_nodes on all three paths (ConnectNode, AcceptConnection, SocketHandler
+        // inbound), so a missing entry here means the reaper already ran (BUG #124/#125
+        // fallback removed; Bitcoin Core never creates a Peer in a handler).
         auto peer = peer_manager.GetPeer(peer_id);
-        if (!peer) {
-            // BUG #124: Inbound connections weren't registered in CPeerManager
-            // This caused "no suitable peers" error because GetValidPeersForDownload() returned empty
-            // Use AddPeerWithId to ensure the peer ID matches the connection manager's ID
-            peer = peer_manager.AddPeerWithId(peer_id);
-            if (peer) {
-                // BUG #125 FIX: Copy actual connection IP from CNode to CPeer
-                // AddPeerWithId creates peer without address, causing "no suitable peers"
-                // because IBD code can't identify which peer has blocks
-                CNode* node = peer_manager.GetNode(peer_id);
-                if (node) {
-                    peer->addr = node->addr;  // Copy actual TCP connection IP
-                }
-                if (g_verbose.load(std::memory_order_relaxed))
-                    std::cout << "[PeerManager] Created peer " << peer_id << " for inbound connection" << std::endl;
-            }
-        }
 
         if (peer) {
             LogPrintf(NET, INFO, "Received VERSION from peer %d (version=%d, agent=%s, height=%d, services=0x%016llx)",
-                      peer_id, msg.version, msg.user_agent.c_str(), msg.start_height, msg.services);
+                      peer_id, msg.version, SanitizePeerAgentForDisplay(msg.user_agent).c_str(), msg.start_height, msg.services);
 
             // BUG #125 FIX: Ensure peer has valid address (may be null for existing peers)
             if (peer->addr.IsNull()) {
-                CNode* node = peer_manager.GetNode(peer_id);
+                CNodeRef node = peer_manager.GetNode(peer_id);
                 if (node) {
                     peer->addr = node->addr;
                 }
@@ -754,7 +1304,9 @@ bool CNetMessageProcessor::ProcessVersionMessage(int peer_id, CDataStream& strea
             peer->relay = msg.relay;
         } else {
             if (g_verbose.load(std::memory_order_relaxed))
-                std::cout << "[P2P] WARNING: Could not create peer " << peer_id << " (connection limit reached?)" << std::endl;
+                std::cout << "[P2P] WARNING: No peer entry for " << peer_id << " (already reaped)" << std::endl;
+            // PML: Core parity - no handler runs for a peer that is not in the map.
+            return true;
         }
 
         // Call handler BEFORE updating state - handler checks state to decide if
@@ -766,7 +1318,7 @@ bool CNetMessageProcessor::ProcessVersionMessage(int peer_id, CDataStream& strea
         // we bumped state before the handler could check it
         if (peer) {
             // SSOT FIX #1: Update CNode::state (single source of truth) first
-            CNode* node = peer_manager.GetNode(peer_id);
+            CNodeRef node = peer_manager.GetNode(peer_id);
             if (node && node->state.load() < CNode::STATE_VERSION_SENT) {
                 node->state.store(CNode::STATE_VERSION_SENT);
                 node->fVersionSent.store(true);
@@ -815,7 +1367,7 @@ bool CNetMessageProcessor::ProcessVerackMessage(int peer_id) {
 
         // FIX Issue 2: Also update CNode::state to keep in sync with CPeer::state
         // CNode is owned by CConnman but tracked in CPeerManager::nodes map
-        CNode* node = peer_manager.GetNode(peer_id);
+        CNodeRef node = peer_manager.GetNode(peer_id);
         if (node) {
             node->state.store(CNode::STATE_HANDSHAKE_COMPLETE);
             node->fSuccessfullyConnected.store(true);
@@ -845,7 +1397,12 @@ bool CNetMessageProcessor::ProcessVerackMessage(int peer_id) {
         // Mark address as good in AddrMan NOW that handshake is verified.
         // This is the correct place (not at ConnectNode time) because we've
         // confirmed the peer is a real Dilithion node via VERSION+VERACK exchange.
-        if (node) {
+        //
+        // OUTBOUND only (same test as the node-level handler in
+        // dilithion-node.cpp): an inbound peer's addr is its ephemeral source
+        // port, and the remote side chose it, so promoting it would let an
+        // inbound peer place its own endpoint in the tried table.
+        if (node && !node->fInbound) {
             peer_manager.MarkAddressGood(node->addr);
         }
 
@@ -944,6 +1501,15 @@ bool CNetMessageProcessor::ProcessAddrMessage(int peer_id, CDataStream& stream) 
         const int64_t RATE_LIMIT_WINDOW = 10;  // 10 seconds
 
         int64_t now = GetTime();
+        // A-13: decide under cs_addr_rate_limit, penalize AFTER releasing it (same
+        // invariant as ProcessGetDataMessage's F-009 fix). Misbehaving() takes
+        // cs_peers (via GetPeer / on ban), and A-13 wires CleanupPeerState — which
+        // takes cs_addr_rate_limit — into the disconnect path that can run WHILE
+        // cs_peers is already held (CPeerManager::EvictPeersIfNeeded's orphan
+        // fallback holds cs_peers for its whole body). Calling Misbehaving here
+        // while still holding cs_addr_rate_limit would invert that order into a
+        // reachable {cs_addr_rate_limit, cs_peers} AB-BA deadlock.
+        bool addr_rate_breached = false;
         {
             std::lock_guard<std::mutex> lock(cs_addr_rate_limit);
             auto& timestamps = peer_addr_timestamps[peer_id];
@@ -959,13 +1525,15 @@ bool CNetMessageProcessor::ProcessAddrMessage(int peer_id, CDataStream& stream) 
                 if (g_verbose.load(std::memory_order_relaxed))
                     std::cout << "[P2P] ERROR: Peer " << peer_id << " exceeded ADDR rate limit ("
                               << timestamps.size() << " messages in last " << RATE_LIMIT_WINDOW << " seconds)" << std::endl;
-                // NET-011 FIX: Penalize peer for rate limit violation
-                peer_manager.Misbehaving(peer_id, 10, MisbehaviorType::ADDR_RATE_EXCEEDED);
-                return false;
+                addr_rate_breached = true;  // NET-011: penalize after releasing cs_addr_rate_limit
+            } else {
+                // Record this ADDR message
+                timestamps.push_back(now);
             }
-
-            // Record this ADDR message
-            timestamps.push_back(now);
+        }
+        if (addr_rate_breached) {
+            peer_manager.Misbehaving(peer_id, 10, MisbehaviorType::ADDR_RATE_EXCEEDED);
+            return false;
         }
 
         uint64_t count = stream.ReadCompactSize();
@@ -1019,6 +1587,11 @@ bool CNetMessageProcessor::ProcessInvMessage(int peer_id, CDataStream& stream) {
         const int64_t RATE_LIMIT_WINDOW = 1;  // 1 second
 
         int64_t now = GetTime();
+        // A-13: decide under cs_inv_rate_limit, penalize AFTER releasing it — same
+        // {rate-limit-mutex, cs_peers} AB-BA hazard and fix as ProcessAddrMessage
+        // above (A-13's CleanupPeerState now takes cs_inv_rate_limit from a path
+        // that can run while cs_peers is already held).
+        bool inv_rate_breached = false;
         {
             std::lock_guard<std::mutex> lock(cs_inv_rate_limit);
             auto& timestamps = peer_inv_timestamps[peer_id];
@@ -1034,13 +1607,15 @@ bool CNetMessageProcessor::ProcessInvMessage(int peer_id, CDataStream& stream) {
                 if (g_verbose.load(std::memory_order_relaxed))
                     std::cout << "[P2P] ERROR: Peer " << peer_id << " exceeded INV rate limit ("
                               << timestamps.size() << " messages in last second)" << std::endl;
-                // NET-011 FIX: Penalize peer for rate limit violation
-                peer_manager.Misbehaving(peer_id, 10, MisbehaviorType::INV_RATE_EXCEEDED);
-                return false;
+                inv_rate_breached = true;  // NET-011: penalize after releasing cs_inv_rate_limit
+            } else {
+                // Record this INV message
+                timestamps.push_back(now);
             }
-
-            // Record this INV message
-            timestamps.push_back(now);
+        }
+        if (inv_rate_breached) {
+            peer_manager.Misbehaving(peer_id, 10, MisbehaviorType::INV_RATE_EXCEEDED);
+            return false;
         }
 
         uint64_t count = stream.ReadCompactSize();
@@ -1083,13 +1658,17 @@ bool CNetMessageProcessor::ProcessInvMessage(int peer_id, CDataStream& stream) {
                 // Check if we need this transaction
                 if (tx_relay && mempool) {
                     if (!tx_relay->AlreadyHave(inv_item.hash, *mempool)) {
-                        vToFetch.push_back(inv_item);
-                        tx_relay->MarkRequested(inv_item.hash, peer_id);
+                        // Request only what the relay manager accepted to track: a peer
+                        // already holding MAX_PEER_TX_ANNOUNCEMENTS marks gets no further
+                        // getdata items (Core net_processing.cpp:1686-1689).
+                        if (tx_relay->MarkRequested(inv_item.hash, peer_id)) {
+                            vToFetch.push_back(inv_item);
 
-                        if (g_verbose.load(std::memory_order_relaxed))
-                            std::cout << "[P2P] Requesting transaction "
-                                      << inv_item.hash.GetHex().substr(0, 16)
-                                      << "... from peer " << peer_id << std::endl;
+                            if (g_verbose.load(std::memory_order_relaxed))
+                                std::cout << "[P2P] Requesting transaction "
+                                          << inv_item.hash.GetHex().substr(0, 16)
+                                          << "... from peer " << peer_id << std::endl;
+                        }
                     }
                 }
             }
@@ -1100,22 +1679,37 @@ bool CNetMessageProcessor::ProcessInvMessage(int peer_id, CDataStream& stream) {
                 // Direct GETDATA for blocks bypasses CBlockFetcher, breaking the
                 // chunk-based sliding window download system.
                 // vToFetch.push_back(inv_item);  // LEGACY - DO NOT USE
+
+                // D5 E3: the announcement is evidence whatever we do with it. `known` (is the block in our header tree)
+                // is read under the headers manager's lock, which is released before the tracker's Txn is opened.
+                extern NodeContext g_node_context;
+                if (g_node_context.headers_manager) {
+                    const bool known = g_node_context.headers_manager->HaveHeader(inv_item.hash);
+                    g_node_context.RecordAnnouncement(peer_id, inv_item.hash, known);
+                }
             }
             // MSG_FILTERED_BLOCK(3) and MSG_CMPCT_BLOCK(4) are valid but not processed here
         }
 
         // Request transactions/blocks we don't have
         if (!vToFetch.empty()) {
-            // Create GETDATA message
-            CNetMessage getdata_msg = CreateGetDataMessage(vToFetch);
-
             // BUG #106 FIX: Actually send the GETDATA request to the peer!
             // Phase 5: Use CConnman instead of deprecated CConnectionManager
             extern NodeContext g_node_context;
             if (g_node_context.connman) {
-                g_node_context.connman->PushMessage(peer_id, getdata_msg);
+                // At most MAX_GETDATA_SZ items per message, in announcement order
+                // (Core net_processing.cpp:6359-6362).
+                size_t queued_items = 0;   // items in chunks whose push was queued; read only by the verbose line below
+                for (size_t offset = 0; offset < vToFetch.size(); offset += CTxRelayManager::MAX_GETDATA_SZ) {
+                    const size_t end = std::min(vToFetch.size(), offset + CTxRelayManager::MAX_GETDATA_SZ);
+                    const std::vector<NetProtocol::CInv> chunk(vToFetch.begin() + offset, vToFetch.begin() + end);
+                    CNetMessage getdata_msg = CreateGetDataMessage(chunk);
+                    if (g_node_context.connman->PushMessage(peer_id, getdata_msg)) {
+                        queued_items += chunk.size();
+                    }
+                }
                 if (g_verbose.load(std::memory_order_relaxed))
-                    std::cout << "[P2P] Sent GETDATA for " << vToFetch.size()
+                    std::cout << "[P2P] Queued GETDATA for " << queued_items << " of " << vToFetch.size()
                               << " item(s) to peer " << peer_id << std::endl;
             } else {
                 if (g_verbose.load(std::memory_order_relaxed))
@@ -1142,52 +1736,117 @@ bool CNetMessageProcessor::ProcessInvMessage(int peer_id, CDataStream& stream) {
     }
 }
 
-bool CNetMessageProcessor::ProcessGetDataMessage(int peer_id, CDataStream& stream) {
+#ifdef DILITHION_CONNMAN_FDSET_TEST_ACCESS
+// NETH-1 R2k TEST-ONLY (same guard as PeerServingStateExistsForTest; test_dilithion's net object
+// only, never in a node binary): throw std::bad_alloc at one named site of the getdata serving
+// path so each exception boundary can be driven.
+static std::atomic<int> g_getdata_fault_site{0};
+static std::function<void()> g_getdata_site_callback;   // single-threaded test use only
+static int g_getdata_site_callback_site = 0;
+void SetTestGetDataFaultSite(int site) { g_getdata_fault_site.store(site, std::memory_order_relaxed); }
+void SetTestGetDataSiteCallback(int site, std::function<void()> fn)
+{
+    g_getdata_site_callback_site = site;
+    g_getdata_site_callback = std::move(fn);
+}
+static inline void MaybeInjectGetDataFault(int site)
+{
+    if (g_getdata_fault_site.load(std::memory_order_relaxed) == site) throw std::bad_alloc();
+    if (g_getdata_site_callback_site == site && g_getdata_site_callback) {
+        std::function<void()> cb;
+        cb.swap(g_getdata_site_callback);   // fires once
+        g_getdata_site_callback_site = 0;
+        cb();
+    }
+}
+#else
+static inline void MaybeInjectGetDataFault(int) {}
+#endif
+
+// Charge one request to the peer's getdata rate limiter (shared by getdata and by getblocktxn
+// served within depth, NETH-1 R2f). Returns true when the peer is OVER the limit (the request
+// is not counted). The caller penalizes AFTER this returns: the rate-limit mutexes sit last in
+// the lock order (net.h), so Misbehaving is never called under cs_getdata_rate.
+static bool ChargeGetDataRate(int peer_id) {
+    MaybeInjectGetDataFault(kGetDataFaultRateCharge);
+    std::lock_guard<std::mutex> lock(cs_getdata_rate);
+    int64_t now = GetTime();
+    auto& timestamps = g_peer_getdata_timestamps[peer_id];
+
+    // Remove timestamps older than 1 second
+    timestamps.erase(
+        std::remove_if(timestamps.begin(), timestamps.end(),
+            [now](int64_t ts) { return now - ts > 1; }),
+        timestamps.end());
+
+    if (timestamps.size() >= MAX_GETDATA_PER_SECOND) {
+        if (g_verbose.load(std::memory_order_relaxed))
+            std::cout << "[P2P] RATE LIMIT: Too many GETDATA from peer " << peer_id
+                      << " (" << timestamps.size() << "/" << MAX_GETDATA_PER_SECOND << " per second)" << std::endl;
+        return true;
+    }
+    timestamps.push_back(now);
+    return false;
+}
+
+bool CNetMessageProcessor::ProcessGetDataMessage(int peer_id, CDataStream& stream, bool from_getblocktxn) {
+    // NETH-1 R2k: live-node admission, before ANY serving state is created or any disk is read. A
+    // peer that is disconnect-marked or already detached is refused here, unscored: nothing is
+    // created for it, so already-dequeued requests cannot rebuild the limiter / dedup state the
+    // teardown is erasing (that would lose the cross-request bound).
+    if (!PeerAdmittedForServing(peer_id, g_node_context.connman.get())) {
+        if (g_verbose.load(std::memory_order_relaxed))
+            std::cout << "[P2P] GETDATA from peer " << peer_id << " not admitted (peer not live)" << std::endl;
+        return false;
+    }
+    // NETH-1 R2j: every exit of this path (rate refusal, parse failure, serve failure, exception,
+    // success, the strike disconnect) releases served state if the peer was reaped meanwhile.
+    // (R2k: the guard comes AFTER admission; a refused peer created nothing to release.)
+    ServedStateReleaseScope release_scope(peer_id, g_node_context.connman.get());
+    // P2-1 FIX: Rate limiting for GETDATA messages
+    // Prevents CPU exhaustion DoS via unlimited GETDATA requests
+    // NETH-1 R2k: the charge allocates (per-peer timestamp vector); an exception here is a local
+    // fault, never evidence about the peer: logged, unscored, request dropped.
+    bool getdata_rate_breached = false;
     try {
-        // P2-1 FIX: Rate limiting for GETDATA messages
-        // Prevents CPU exhaustion DoS via unlimited GETDATA requests
-        bool getdata_rate_breached = false;
-        {
-            std::lock_guard<std::mutex> lock(cs_getdata_rate);
-            int64_t now = GetTime();
-            auto& timestamps = g_peer_getdata_timestamps[peer_id];
-
-            // Remove timestamps older than 1 second
-            timestamps.erase(
-                std::remove_if(timestamps.begin(), timestamps.end(),
-                    [now](int64_t ts) { return now - ts > 1; }),
-                timestamps.end());
-
-            if (timestamps.size() >= MAX_GETDATA_PER_SECOND) {
-                if (g_verbose.load(std::memory_order_relaxed))
-                    std::cout << "[P2P] RATE LIMIT: Too many GETDATA from peer " << peer_id
-                              << " (" << timestamps.size() << "/" << MAX_GETDATA_PER_SECOND << " per second)" << std::endl;
-                getdata_rate_breached = true;  // penalize AFTER releasing cs_getdata_rate (see below)
-            } else {
-                timestamps.push_back(now);
-            }
-        }
-        // dilv-dedup-livelock-fix (F-009 BLOCKER-1). INVARIANT, and it is ORDER-BASED so that it
-        // cannot expire: the rate-limit mutexes sit LAST in the global lock order (see net.h), so
-        // never call Misbehaving — or anything else that acquires cs_peers — while holding one.
-        // Decide under the lock, penalize after releasing it (the Part B dedup branch does the same).
-        //
-        // ⚠️ RESTATED BY P2P-14/15 (port-review MEDIUM-3). This used to justify the invariant with a
-        // SCENARIO: "the eviction/disconnect path takes cs_peers and then, via OnPeerDisconnected →
-        // CleanupPeerRateLimitState, the rate-limit mutexes". **That scenario no longer occurs** —
-        // DisconnectNodes now dispatches after releasing cs_vNodes, and EvictPeersIfNeeded releases
-        // cs_peers before dispatching. The invariant is UNCHANGED and still required; only its
-        // stated reason was tied to a construction that has since been removed.
-        //
-        // This matters more than a stale comment usually would: a reader who checks the cited AB-BA,
-        // finds it gone, and concludes the invariant is obsolete would have a documented licence to
-        // move Misbehaving back inside cs_getdata_rate — re-creating a real inversion. An order-based
-        // statement does not rot when a call path changes; a scenario-based one does.
-        if (getdata_rate_breached) {
+        getdata_rate_breached = ChargeGetDataRate(peer_id);
+    } catch (const std::exception& e) {
+        if (g_verbose.load(std::memory_order_relaxed))
+            std::cout << "[P2P] ERROR: GETDATA rate charge failed for peer " << peer_id
+                      << ": " << e.what() << std::endl;
+        return false;
+    }
+    // dilv-dedup-livelock-fix (F-009 BLOCKER-1). INVARIANT, and it is ORDER-BASED so that it
+    // cannot expire: the rate-limit mutexes sit LAST in the global lock order (see net.h), so
+    // never call Misbehaving — or anything else that acquires cs_peers — while holding one.
+    // Decide under the lock, penalize after releasing it (the Part B dedup branch does the same).
+    //
+    // ⚠️ RESTATED BY P2P-14/15 (port-review MEDIUM-3). This used to justify the invariant with a
+    // SCENARIO: "the eviction/disconnect path takes cs_peers and then, via OnPeerDisconnected →
+    // CleanupPeerRateLimitState, the rate-limit mutexes". **That scenario no longer occurs** —
+    // DisconnectNodes now dispatches after releasing cs_vNodes, and EvictPeersIfNeeded releases
+    // cs_peers before dispatching. The invariant is UNCHANGED and still required; only its
+    // stated reason was tied to a construction that has since been removed.
+    //
+    // This matters more than a stale comment usually would: a reader who checks the cited AB-BA,
+    // finds it gone, and concludes the invariant is obsolete would have a documented licence to
+    // move Misbehaving back inside cs_getdata_rate — re-creating a real inversion. An order-based
+    // statement does not rot when a call path changes; a scenario-based one does.
+    if (getdata_rate_breached) {
+        // NETH-1 R2j: a request that came from OUR OWN getblocktxn fallback (ServeBlockViaGetData:
+        // the deep, null-tip and repeat arms) is refused UNSCORED on every arm. The peer asked for a
+        // blocktxn, not for a getdata; Core does not rate-limit getblocktxn at all, and the fallback
+        // is charged here exactly once. A peer's own getdata keeps its score of 2.
+        if (!from_getblocktxn)
             peer_manager.Misbehaving(peer_id, 2, MisbehaviorType::GETDATA_RATE_EXCEEDED);  // Reduced from 10 - IBD sync is legitimate
-            return false;
-        }
+        return false;
+    }
 
+    // NETH-1 R2j: PARSE and SERVE are separate phases. Only a failure to PARSE the peer's bytes is
+    // evidence about the peer and is scored; an exception while SERVING (database, serialization,
+    // allocation) is a local fault and is never scored (below).
+    std::vector<NetProtocol::CInv> getdata;
+    try {
         // BUG #87 DEBUG: Log GETDATA processing
         if (g_verbose.load(std::memory_order_relaxed))
             std::cout << "[P2P] Processing GETDATA from peer " << peer_id << std::endl;
@@ -1201,7 +1860,7 @@ bool CNetMessageProcessor::ProcessGetDataMessage(int peer_id, CDataStream& strea
             return false;
         }
 
-        std::vector<NetProtocol::CInv> getdata;
+        MaybeInjectGetDataFault(kGetDataFaultParseReserve);
         getdata.reserve(count);
 
         // Read each inv item
@@ -1220,51 +1879,53 @@ bool CNetMessageProcessor::ProcessGetDataMessage(int peer_id, CDataStream& strea
             }
             getdata.push_back(inv);
         }
+    } catch (const std::out_of_range& e) {
+        // NET-004 FIX: Specific error handling for truncated messages
+        if (g_verbose.load(std::memory_order_relaxed))
+            std::cout << "[P2P] ERROR: GETDATA message truncated from peer " << peer_id << std::endl;
+        peer_manager.Misbehaving(peer_id, 20, MisbehaviorType::TRUNCATED_MESSAGE);
+        return false;
+    } catch (const std::bad_alloc& e) {
+        // NETH-1 R2k: our own allocation failed (reserve / push_back); that says nothing about the
+        // peer's bytes. Logged, unscored. Truncation and genuine parse failures keep their scores.
+        if (g_verbose.load(std::memory_order_relaxed))
+            std::cout << "[P2P] ERROR: GETDATA parse allocation failed for peer " << peer_id << std::endl;
+        return false;
+    } catch (const std::exception& e) {
+        // NET-004 FIX: Detailed error logging with misbehavior penalty
+        if (g_verbose.load(std::memory_order_relaxed))
+            std::cout << "[P2P] ERROR: GETDATA message parsing failed from peer " << peer_id
+                      << ": " << e.what() << std::endl;
+        peer_manager.Misbehaving(peer_id, 10, MisbehaviorType::PARSE_FAILURE);
+        return false;
+    }
 
-        // Phase 5.3: Handle transaction data requests
-        // P0-5 FIX: Load atomic pointer for mempool
-        auto* mempool_ptr = g_mempool.load();
-        for (const NetProtocol::CInv& inv : getdata) {
-            if (inv.type == NetProtocol::MSG_TX_INV) {
-                // Try to get transaction from mempool
-                if (mempool_ptr) {
-                    // Create dummy transaction for mempool lookup
-                    CTransactionRef tx_ref = MakeTransactionRef();
-                    CTxMemPoolEntry entry(tx_ref, 0, 0, 0);
-
-                    if (mempool_ptr->GetTx(inv.hash, entry)) {
-                        CTransactionRef tx = entry.GetSharedTx();
-
-                        // Create TX message
-                        CNetMessage tx_msg = CreateTxMessage(*tx);
-
-                        // BUG #106 FIX: Actually send the transaction to the requesting peer!
-                        // Phase 5: Use CConnman instead of deprecated CConnectionManager
-                        extern NodeContext g_node_context;
-                        if (g_node_context.connman) {
-                            g_node_context.connman->PushMessage(peer_id, tx_msg);
-                            if (g_verbose.load(std::memory_order_relaxed))
-                                std::cout << "[P2P] Sent transaction "
-                                          << inv.hash.GetHex().substr(0, 16)
-                                          << "... to peer " << peer_id << std::endl;
-                        } else {
-                            if (g_verbose.load(std::memory_order_relaxed))
-                                std::cout << "[P2P] Cannot send transaction - connman not initialized" << std::endl;
-                        }
-                    } else {
-                        if (g_verbose.load(std::memory_order_relaxed))
-                            std::cout << "[P2P] Transaction "
-                                      << inv.hash.GetHex().substr(0, 16)
-                                      << "... not found in mempool for peer " << peer_id << std::endl;
-                        // Could send "notfound" message here
-                    }
-                }
+    // SERVE phase. An exception here is a local fault: logged, never scored.
+    try {
+        // NETH-1 R2j: one read and one send per DISTINCT item per request. Bitcoin Core bounds the
+        // per-request work by stopping at the send-buffer pause (ProcessGetData, net_processing.cpp);
+        // this node has no such pause yet (NETH-2 ports it), so a request repeating one hash 50,000
+        // times would otherwise cost 50,000 reads and sends. Collapse repeats of the same (type, hash)
+        // here, before the dedup budget below and before serving, for the getdata path and the
+        // getblocktxn fallback alike. First occurrence wins; order is preserved.
+        {
+            MaybeInjectGetDataFault(kGetDataFaultCollapse);
+            std::set<std::pair<uint32_t, uint256>> seen;
+            std::vector<NetProtocol::CInv> distinct;
+            distinct.reserve(getdata.size());
+            for (const auto& inv : getdata) {
+                if (seen.insert(std::make_pair(static_cast<uint32_t>(inv.type), inv.hash)).second)
+                    distinct.push_back(inv);
             }
-            else if (inv.type == NetProtocol::MSG_BLOCK_INV) {
-                // Existing block handling (keep as-is)
-                // Block serving logic would go here
-            }
+            getdata.swap(distinct);
         }
+
+        // NETH-1 R2k: items the handler reports as not served (see ReportGetDataUnserved) are
+        // collected for this request only and are not recorded below.
+        TakeGetDataUnserved();
+        // NETH-2: transaction items are served with the rest, in request order, by the backlog
+        // below (ServeGetDataItem), so the send-buffer pause applies to them too (Core
+        // net_processing.cpp:2635-2665 serves tx items from the same getdata queue).
 
         // Per-connection GETDATA deduplication: check for re-requested blocks
         // A legitimate node never re-requests blocks already received on the same connection.
@@ -1459,7 +2120,7 @@ bool CNetMessageProcessor::ProcessGetDataMessage(int peer_id, CDataStream& strea
                     std::cout << "[P2P] Invoking GETDATA handler for " << items_to_serve.size()
                               << " items from peer " << peer_id << " (" << resend_count
                               << " rate-limited re-sends, " << cooldown_skipped << " cooldown-skipped)" << std::endl;
-                on_getdata(peer_id, items_to_serve);
+                if (!ServeGetData(peer_id, std::move(items_to_serve))) return false;
             } else {
                 if (g_verbose.load(std::memory_order_relaxed))
                     std::cout << "[P2P] Skipping GETDATA for peer " << peer_id
@@ -1470,48 +2131,133 @@ bool CNetMessageProcessor::ProcessGetDataMessage(int peer_id, CDataStream& strea
             // No duplicates - serve normally
             if (g_verbose.load(std::memory_order_relaxed))
                 std::cout << "[P2P] Invoking GETDATA handler for " << getdata.size() << " items from peer " << peer_id << std::endl;
-            on_getdata(peer_id, getdata);
+            if (!ServeGetData(peer_id, std::move(getdata))) return false;
         }
 
-        // Record served blocks for future dedup detection
-        {
-            std::lock_guard<std::mutex> lock(cs_served_blocks);
-            auto& served = g_peer_served_blocks[peer_id];
-            for (const auto& inv : getdata) {
-                if (inv.type == NetProtocol::MSG_BLOCK_INV) {
-                    served.insert(inv.hash);
-                }
-            }
-            // Cap tracking set size per peer to prevent memory growth
-            if (served.size() > MAX_SERVED_BLOCKS_TRACK) {
-                // Evict entries from beginning of set to stay within limit
-                auto it = served.begin();
-                size_t to_remove = served.size() - MAX_SERVED_BLOCKS_TRACK;
-                for (size_t i = 0; i < to_remove; ++i) {
-                    it = served.erase(it);
-                }
-            }
-        }
+        // NETH-1 R2i/R2j: the served record (RecordGetDataServed, run per item by ServeGetData) can
+        // land after teardown erased this peer's state. release_scope (top of the function)
+        // runs ReleaseServedStateIfPeerGone on this and every other exit.
+        // (ReleaseServedStateIfPeerGone runs from release_scope on every exit, this one included.)
 
         return true;
 
-    } catch (const std::out_of_range& e) {
-        // NET-004 FIX: Specific error handling for truncated messages
-        if (g_verbose.load(std::memory_order_relaxed))
-            std::cout << "[P2P] ERROR: GETDATA message truncated from peer " << peer_id << std::endl;
-        peer_manager.Misbehaving(peer_id, 20, MisbehaviorType::TRUNCATED_MESSAGE);
-        return false;
     } catch (const std::exception& e) {
-        // NET-004 FIX: Detailed error logging with misbehavior penalty
+        // NETH-1 R2j: a serving exception (the handler's database read or serialization, an
+        // allocation) says nothing about the requester: logged, not scored. Returning false does
+        // not disconnect an unscored peer (CConnman::ProcessQueuedMessage disconnects only when
+        // the misbehavior score is over the ban threshold).
         if (g_verbose.load(std::memory_order_relaxed))
-            std::cout << "[P2P] ERROR: GETDATA message parsing failed from peer " << peer_id
+            std::cout << "[P2P] ERROR: GETDATA serving failed for peer " << peer_id
                       << ": " << e.what() << std::endl;
-        peer_manager.Misbehaving(peer_id, 10, MisbehaviorType::PARSE_FAILURE);
         return false;
     }
 }
 
-bool CNetMessageProcessor::ProcessBlockMessage(int peer_id, CDataStream& stream) {
+// NETH-2: record one served block for future dedup detection.
+// NETH-1 R2k: record only what was actually served. A block the handler could not read or could
+// not enqueue is not "served"; recording it would put an honest peer's retry in the per-hash
+// cooldown for a block it never received (the R2h rule, as for blocktxn).
+void CNetMessageProcessor::RecordGetDataServed(int peer_id, const uint256& hash) {
+    std::lock_guard<std::mutex> lock(cs_served_blocks);
+    auto& served = g_peer_served_blocks[peer_id];
+    served.insert(hash);
+    // Cap tracking set size per peer to prevent memory growth
+    if (served.size() > MAX_SERVED_BLOCKS_TRACK) {
+        // Evict entries from beginning of set to stay within limit
+        auto it = served.begin();
+        size_t to_remove = served.size() - MAX_SERVED_BLOCKS_TRACK;
+        for (size_t i = 0; i < to_remove; ++i) {
+            it = served.erase(it);
+        }
+    }
+}
+
+// NETH-2: serve ONE getdata item (the former per-item body of the transaction loop in
+// ProcessGetDataMessage, and one HandleGetData call per block). Never throws: an item whose
+// serving throws is a local fault, logged and not recorded as served, and the function returns
+// false, which makes the CALLER abandon the rest of that request (backlog cleared, unscored; the
+// pre-NETH-2 policy, R2j). Abandoned items are not recorded as served, so an honest retry of them
+// is admissible; disconnect releases whatever backlog remains.
+bool CNetMessageProcessor::ServeGetDataItem(int peer_id, const NetProtocol::CInv& inv) {
+    try {
+        if (inv.type == NetProtocol::MSG_TX_INV) {
+            // P0-5 FIX: Load atomic pointer for mempool
+            auto* mempool_ptr = g_mempool.load();
+            if (!mempool_ptr) return true;
+            // Create dummy transaction for mempool lookup
+            CTransactionRef tx_ref = MakeTransactionRef();
+            CTxMemPoolEntry entry(tx_ref, 0, 0, 0);
+            if (mempool_ptr->GetTx(inv.hash, entry)) {
+                CTransactionRef tx = entry.GetSharedTx();
+                CNetMessage tx_msg = CreateTxMessage(*tx);
+                // BUG #106 FIX: Actually send the transaction to the requesting peer!
+                // Phase 5: Use CConnman instead of deprecated CConnectionManager
+                extern NodeContext g_node_context;
+                if (g_node_context.connman) {
+                    g_node_context.connman->PushMessage(peer_id, tx_msg);
+                    if (g_verbose.load(std::memory_order_relaxed))
+                        std::cout << "[P2P] Sent transaction " << inv.hash.GetHex().substr(0, 16)
+                                  << "... to peer " << peer_id << std::endl;
+                } else if (g_verbose.load(std::memory_order_relaxed)) {
+                    std::cout << "[P2P] Cannot send transaction - connman not initialized" << std::endl;
+                }
+            } else if (g_verbose.load(std::memory_order_relaxed)) {
+                std::cout << "[P2P] Transaction " << inv.hash.GetHex().substr(0, 16)
+                          << "... not found in mempool for peer " << peer_id << std::endl;
+                // Could send "notfound" message here
+            }
+            return true;
+        }
+        TakeGetDataUnserved();
+        std::vector<NetProtocol::CInv> one(1, inv);
+        on_getdata(peer_id, one);
+        const std::set<uint256> unserved = TakeGetDataUnserved();
+        if (inv.type == NetProtocol::MSG_BLOCK_INV && !unserved.count(inv.hash)) {
+            RecordGetDataServed(peer_id, inv.hash);
+        }
+        return true;
+    } catch (const std::exception& e) {
+        // NETH-1 R2j: a serving exception (the handler's database read or serialization, an
+        // allocation) says nothing about the requester: logged, not scored.
+        if (g_verbose.load(std::memory_order_relaxed))
+            std::cout << "[P2P] ERROR: GETDATA serving failed for peer " << peer_id << ": " << e.what() << std::endl;
+        return false;
+    }
+}
+
+// NETH-2: serve a peer's getdata backlog from the front until it is empty or the peer's send
+// buffer is full (Core ProcessGetData, net_processing.cpp:2642, 2665: the pause is checked before
+// every item). Items not served stay on the peer's backlog, in order, for the message handler to
+// resume once the peer has read (ProcessPendingGetData).
+// @return false if serving failed (the rest of the request is abandoned, unscored, as before).
+bool CNetMessageProcessor::ServeGetData(int peer_id, std::vector<NetProtocol::CInv>&& items) {
+    CConnman* connman = g_node_context.connman.get();
+    if (connman == nullptr) {
+        // Unit rigs with no connection manager have no send buffer to protect: serve every item.
+        for (const auto& inv : items) {
+            if (!ServeGetDataItem(peer_id, inv)) return false;
+        }
+        return true;
+    }
+    if (!connman->QueueGetData(peer_id, std::move(items))) return true;   // peer gone: nothing to serve to
+    return connman->ServeGetDataBacklog(peer_id, [this, peer_id](const NetProtocol::CInv& inv) {
+        return ServeGetDataItem(peer_id, inv);
+    });
+}
+
+void CNetMessageProcessor::ProcessPendingGetData(int peer_id) {
+    CConnman* connman = g_node_context.connman.get();
+    if (connman == nullptr) return;
+    // NETH-1 R2k admission and R2j release, as for a getdata message: this is the same serving path
+    // resumed, and the peer may have been reaped since the items were queued.
+    if (!PeerAdmittedForServing(peer_id, connman)) return;
+    ServedStateReleaseScope release_scope(peer_id, connman);
+    connman->ServeGetDataBacklog(peer_id, [this, peer_id](const NetProtocol::CInv& inv) {
+        return ServeGetDataItem(peer_id, inv);
+    });
+}
+
+bool CNetMessageProcessor::ProcessBlockMessage(int peer_id, CDataStream& stream, const FrameStamp& stamp) {
     try {
         CBlock block;
         // Deserialize block header
@@ -1548,7 +2294,7 @@ bool CNetMessageProcessor::ProcessBlockMessage(int peer_id, CDataStream& stream)
             std::cout << "[BLOCK-PROCESS] Deserialized block, calling on_block handler..." << std::endl;
             std::cout.flush();
         }
-        on_block(peer_id, block);
+        on_block(peer_id, block, stamp);
         if (g_verbose.load(std::memory_order_relaxed)) {
             std::cout << "[BLOCK-PROCESS] on_block handler returned" << std::endl;
             std::cout.flush();
@@ -1569,6 +2315,136 @@ bool CNetMessageProcessor::ProcessBlockMessage(int peer_id, CDataStream& stream)
         return false;
     }
 }
+
+// ============================================================================
+// LF-7 (2026-10-07): a per-peer budget for POLICY_ONLY classification.
+// A tx carrying a v4.6.0 policy-only part (TxCarriesPolicyOnlyPart) is always
+// refused; it is validated only to decide whether its sender is scored (an
+// honest v4.5.x relayer is not; one riding a consensus failure is, red-team
+// M-1). That decision runs the classifier's waived evaluation, every script
+// included, and it is unscored when the tx is honest, so
+// policy-only classification is budgeted per peer. The budget
+// is in INPUTS (the script work), a token bucket per peer: burst
+// kPolicyOnlyBurstInputs, refilled at kPolicyOnlyInputsPerMinute. With the
+// bucket empty the tx is refused UNEVALUATED and unscored: nothing honest is
+// lost (it was refused either way), only the scoring decision, and only for a
+// peer that already sent a full bucket of policy-only inputs.
+//   Sizing: the burst covers the largest tx the handler accepts (a 1 MB tx
+//   holds about 188 ML-DSA-signed P2PKH inputs at ~5.3 KB each), so any single
+//   policy-only tx from a fresh peer is classified.
+//   BOUND (stated in INPUTS, not tokens; the token bound is
+//   separate from the CPU bound): the bucket is charged per
+//   tx.vin.size() (TryCharge, at the policy-only gate in the tx handler), and
+//   each charged input UNIT stands for one Dilithium verification in the
+//   classifier's waived pass.
+//   (1) TOKEN-UNIT BOUND. Over any window of T minutes one peer is charged at
+//   most kPolicyOnlyBurstInputs + kPolicyOnlyInputsPerMinute * T
+//   (= 200 + 100 T) input units. That bounds CHARGED UNITS only; charged units
+//   are not a count of signatures verified.
+//   (2) CPU BOUND. The signature work per charged unit is at most
+//   R = 302 / 200 = 1.51 (the worst case is a tx larger than the burst: it is
+//   debited min(inputs, 200) = 200 units while verifying up to its full input
+//   count, and the 1 MB cap bounds that at ~302; a tx at or under the burst
+//   has R = 1). Such a tx needs a FULL bucket and empties it, and the bucket
+//   refills at 100 units/min, so the oversized tx RECURS once per refill: the
+//   ratio applies to the steady-state refill too, not only to the first
+//   burst. Hence verifications <= R * (200 + 100 T) = 302 + 151 T. MEASURED
+//   once (this tree, the sequential script path, 80-input policy-only tx,
+//   ag_lf7_policy_only_budget_bounds_unscored_script_work): 13.57 ms for 80
+//   inputs = 0.17 ms per verified input. So one peer costs at most
+//   302 x 0.17 ~= 51 ms for its burst plus 151 x 0.17 ~= 26 ms per minute
+//   thereafter (about 0.04% of one core; the earlier ~34 ms / ~17 ms-per-minute
+//   figures charged one verify per unit and understated the oversized-tx case
+//   by R), and the whole table (kPolicyOnlyBudgetMaxPeers buckets + one
+//   overflow bucket) bounds the one-off aggregate burst at ~4097 x 51 ms. The
+//   per-input debit is pinned by lf7_budget_debits_per_input.
+//   A tx with MORE inputs than the burst is charged min(inputs, burst), so it
+//   needs a FULL bucket and empties it, instead of never being classifiable
+//   (which let a >200-input policy-only tx riding a consensus failure escape
+//   scoring forever). Its script work is still bounded: each verified
+//   signature needs its 3,309-byte ML-DSA signature in the tx, and
+//   CheckTransactionBasic refuses a tx above 1 MB before any script runs, so
+//   one tx verifies at most ~302 signatures (<= 1.5x burst), once per refill.
+//   PEER-TABLE CAP: at kPolicyOnlyBudgetMaxPeers the full buckets (no state
+//   worth keeping) are dropped; buckets with spent budget are NEVER reset (a
+//   reset would hand an exhausted peer a fresh burst). A new peer that still
+//   finds the table full is charged against ONE shared overflow bucket, so the
+//   aggregate stays bounded by (cap + 1) buckets however many peer ids churn.
+// ============================================================================
+namespace {
+constexpr double kPolicyOnlyBurstInputs = 200.0;
+constexpr double kPolicyOnlyInputsPerMinute = 100.0;
+constexpr size_t kPolicyOnlyBudgetMaxPeers = 4096;
+
+class PolicyOnlyBudget {
+public:
+    bool TryCharge(int peer_id, size_t inputs) {
+        const auto now = std::chrono::steady_clock::now();
+        std::lock_guard<std::mutex> lock(m_mutex);
+        auto it = m_buckets.find(peer_id);
+        if (it == m_buckets.end()) {
+            if (m_buckets.size() >= kPolicyOnlyBudgetMaxPeers) Prune(now);
+            if (m_buckets.size() >= kPolicyOnlyBudgetMaxPeers) {
+                return Charge(m_overflow, now, inputs);   // table full of spent buckets: shared
+            }
+            it = m_buckets.emplace(peer_id, Bucket{kPolicyOnlyBurstInputs, now}).first;
+        }
+        return Charge(it->second, now, inputs);
+    }
+    void Reset() {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_buckets.clear();
+        m_overflow = Bucket{kPolicyOnlyBurstInputs, std::chrono::steady_clock::now()};
+    }
+private:
+    struct Bucket { double tokens; std::chrono::steady_clock::time_point last; };
+    static bool Charge(Bucket& b, std::chrono::steady_clock::time_point now, size_t inputs) {
+        b.tokens = Refilled(b, now);
+        b.last = now;
+        const double cost = std::min(static_cast<double>(inputs), kPolicyOnlyBurstInputs);
+        if (b.tokens < cost) return false;
+        b.tokens -= cost;
+        return true;
+    }
+    static double Refilled(const Bucket& b, std::chrono::steady_clock::time_point now) {
+        const double minutes = std::chrono::duration<double>(now - b.last).count() / 60.0;
+        return std::min(kPolicyOnlyBurstInputs, b.tokens + minutes * kPolicyOnlyInputsPerMinute);
+    }
+    // A full bucket carries no state worth keeping: drop those. A bucket with
+    // spent budget is kept, whatever the table size (see the PEER-TABLE CAP note).
+    void Prune(std::chrono::steady_clock::time_point now) {
+        for (auto it = m_buckets.begin(); it != m_buckets.end();) {
+            if (Refilled(it->second, now) >= kPolicyOnlyBurstInputs) it = m_buckets.erase(it);
+            else ++it;
+        }
+    }
+    std::mutex m_mutex;
+    std::map<int, Bucket> m_buckets;
+    Bucket m_overflow{kPolicyOnlyBurstInputs, std::chrono::steady_clock::now()};
+};
+PolicyOnlyBudget g_policy_only_budget;
+}  // namespace
+
+void ResetPolicyOnlyBudgetForTest() { g_policy_only_budget.Reset(); }
+
+#ifdef DILITHION_CONNMAN_FDSET_TEST_ACCESS
+bool PeerServingStateExistsForTest(int peer_id)
+{
+    {
+        std::lock_guard<std::mutex> lock(cs_getdata_rate);
+        if (g_peer_getdata_timestamps.count(peer_id)) return true;
+    }
+    std::lock_guard<std::mutex> lock(cs_served_blocks);
+    return g_peer_served_blocks.count(peer_id) || g_peer_dedup_strikes.count(peer_id) ||
+           g_peer_resend_times.count(peer_id) || g_peer_resend_bucket.count(peer_id) ||
+           g_peer_dedup_last_strike.count(peer_id) || g_peer_resend_total_bytes.count(peer_id);
+}
+// L5 FR2: test-only (defined only in test_dilithion's net_fdsettest.o).
+bool TestOnlyChargePolicyOnlyBudget(int peer_id, size_t inputs)
+{
+    return g_policy_only_budget.TryCharge(peer_id, inputs);
+}
+#endif
 
 bool CNetMessageProcessor::ProcessTxMessage(int peer_id, CDataStream& stream) {
     try {
@@ -1677,18 +2553,104 @@ bool CNetMessageProcessor::ProcessTxMessage(int peer_id, CDataStream& stream) {
             return true;
         }
 
+        // Mempool conflict BEFORE scripts: a port of Bitcoin Core v28.0
+        // MemPoolAccept::PreChecks ordering (validation.cpp): the context-free
+        // CheckTransaction runs first, then an input already spent by a mempool
+        // tx is refused ("txn-mempool-conflict", TX_MEMPOOL_POLICY, which
+        // MaybePunishNodeForTx never punishes), and only then are coins looked
+        // up and scripts run (PolicyScriptChecks is last). This P2P path has no
+        // replacement (AddTx refuses every conflict), so a conflicting tx was
+        // refused anyway, but only after every signature was verified for
+        // nothing (the LF-7 family). A tx that FAILS the context-free checks
+        // falls through to full validation, so its class and score are exactly
+        // as before (an in-tx duplicate input, the AC-6 control, still scores).
+        // "Context-free" is judged with the v4.6.0 policy-only parts WAIVED
+        // (CheckTransactionConsensusBasic): a policy-only tx (negative version,
+        // time-type lock, OP_RETURN above MAX_MONEY) has no consensus defect, so
+        // with the strict check it skipped this pre-check and was budgeted and
+        // script-verified before AddTx refused the conflict (R3-3).
+        // As at AddTx's conflict refusal below: unscored and not MarkRejected,
+        // since it can become valid once the mempool spender leaves. A conflict
+        // that appears after this check is still refused by AddTx.
+        //
+        // The predicate is AddTx's own: IsSpent (mempool.cpp:1038) and the conflict
+        // loop in ValidateLocked (mempool.cpp:481-487) both read mapSpentOutpoints
+        // under the same cs, so for any tx reaching this point "some input IsSpent"
+        // holds exactly when AddTx would refuse it as a double-spend at that instant
+        // (R3-4; pinned by testmempoolaccept_tests/mempool_isspent_is_addtx_conflict_predicate).
+        // COST (deliberate): a non-conflicting tx runs the context-free
+        // checks here AND again inside the classifier / AddTx, a second pass over
+        // the same tx. It is one context-free pass with NO script work (no
+        // signature verification), linear in the tx size, and the tx has already
+        // been size-bounded by the message parser, so it is left unplumbed rather
+        // than threading a cached result through ValidateLocked.
+        if (tx_validator && utxo_set && mempool) {
+            std::string basicError;
+            if (tx_validator->CheckTransactionConsensusBasic(tx, basicError)) {
+                for (const auto& txin : tx.vin) {
+                    if (mempool->IsSpent(txin.prevout)) {
+                        if (g_verbose.load(std::memory_order_relaxed))
+                            std::cout << "[P2P] Tx " << txid.GetHex().substr(0, 16) << "... from peer " << peer_id
+                                      << " conflicts with the mempool (txn-mempool-conflict); scripts not run"
+                                      << std::endl;
+                        return true;
+                    }
+                }
+            }
+        }
+
+        // Panel LF-7: a tx carrying a policy-only part is always refused; its
+        // (script-verifying) classification is budgeted per peer. Over budget:
+        // refused unevaluated, unscored. See PolicyOnlyBudget above.
+        if (tx_validator && utxo_set && mempool && TxCarriesPolicyOnlyPart(tx) &&
+            !g_policy_only_budget.TryCharge(peer_id, tx.vin.size())) {
+            if (g_verbose.load(std::memory_order_relaxed))
+                std::cout << "[P2P] Policy-only tx " << txid.GetHex().substr(0, 16) << "... from peer "
+                          << peer_id << " refused unevaluated (policy-only budget exhausted)" << std::endl;
+            if (tx_relay) tx_relay->MarkRejected(txid);
+            return true;
+        }
+
         // Validate transaction
         if (tx_validator && utxo_set && mempool) {
             std::string error;
             CAmount fee = 0;
 
-            if (!tx_validator->CheckTransaction(tx, *utxo_set, chain_height, fee, error)) {
+            TxRejectClass reject_class = TxRejectClass::CONSENSUS;
+            if (!tx_validator->CheckTransaction(tx, *utxo_set, chain_height, fee, error, &reject_class)) {
                 if (g_verbose.load(std::memory_order_relaxed))
                     std::cout << "[P2P] Invalid transaction " << txid.GetHex().substr(0, 16)
                               << "... from peer " << peer_id << ": " << error << std::endl;
-                // Mark as rejected to prevent relay loops (re-requesting same invalid tx)
-                if (tx_relay) {
+                // Mark as rejected to prevent relay loops (re-requesting same invalid tx).
+                // R4-2: NOT a MISSING_INPUTS result (Core v28.0 never adds one to
+                // m_recent_rejects): an honest tx whose parent arrives a moment
+                // later would otherwise be refused for the whole TTL.
+                if (tx_relay && CTxRelayManager::ShouldMarkRejected(reject_class)) {
                     tx_relay->MarkRejected(txid);
+                }
+                // P2 (v4.6.0 activation discipline, D-DIL-2026-09-24-7): a tx that
+                // fails ONLY a v4.6.0 policy-only part (a negative version, a BIP-68
+                // time-type lock, OP_RETURN values above MAX_MONEY) is one a v4.5.x
+                // mempool admits and relays. Refuse it, never score it: scoring
+                // honest v4.5.x relayers would ban them and partition the network.
+                // Mirrors Bitcoin Core v28.0 PeerManagerImpl::MaybePunishNodeForTx
+                // (net_processing.cpp:2001-2026), which calls Misbehaving only for
+                // TX_CONSENSUS and never for TX_NOT_STANDARD or
+                // TX_RECENT_CONSENSUS_CHANGE. The validator classifies the failure
+                // (TxRejectClass); everything else keeps its score below.
+                if (reject_class == TxRejectClass::POLICY_ONLY) {
+                    return true;
+                }
+                // Panel LF-3 (2026-10-07): an input this node does not have, or a
+                // spend not yet final / mature / past its BIP-68 lock AT THIS
+                // NODE'S HEIGHT, is a statement about our view, which an honest
+                // peer one block or one parent tx ahead of us does not share.
+                // Core v28.0 MaybePunishNodeForTx never punishes
+                // TX_MISSING_INPUTS or TX_PREMATURE_SPEND. A context-free defect
+                // (duplicate inputs, a bad value range) is CONSENSUS and scores.
+                if (reject_class == TxRejectClass::MISSING_INPUTS ||
+                    reject_class == TxRejectClass::PREMATURE_SPEND) {
+                    return true;
                 }
                 // DoS hardening: Penalize peer for sending invalid transactions
                 // Distinguish between different failure types for appropriate penalties
@@ -1755,8 +2717,9 @@ bool CNetMessageProcessor::ProcessGetHeadersMessage(int peer_id, CDataStream& st
         // Read locator size
         uint64_t locator_size = stream.ReadCompactSize();
 
-        // Validate locator size (max 32 hashes in locator)
-        if (locator_size > 32) {
+        // Validate locator size (NetProtocol::MAX_LOCATOR_HASHES: the one constant shared
+        // with the builder and the getheaders size row)
+        if (locator_size > NetProtocol::MAX_LOCATOR_HASHES) {
             if (g_verbose.load(std::memory_order_relaxed))
                 std::cout << "[P2P] ERROR: GETHEADERS locator size too large: " << locator_size << std::endl;
             peer_manager.Misbehaving(peer_id, 20, MisbehaviorType::INVALID_MESSAGE_SIZE);
@@ -2004,7 +2967,12 @@ bool CNetMessageProcessor::ProcessCmpctBlockMessage(int peer_id, CDataStream& st
         cmpctblock.prefilledtxn.reserve(prefilled_count);
         for (uint64_t i = 0; i < prefilled_count; i++) {
             PrefilledTransaction ptx;
-            ptx.index = static_cast<uint16_t>(stream.ReadCompactSize());
+            // Core parity (blockencodings.h, PrefilledTransaction deserialization):
+            // an index beyond 16 bits is malformed, never truncated.
+            const uint64_t prefilled_index = stream.ReadCompactSize();
+            if (prefilled_index >= NetProtocol::BIP152_INDEX_DOMAIN)
+                throw std::runtime_error("indexes overflowed 16 bits");
+            ptx.index = static_cast<uint16_t>(prefilled_index);
 
             // Deserialize transaction
             ptx.tx.nVersion = stream.ReadInt32();
@@ -2057,6 +3025,51 @@ bool CNetMessageProcessor::ProcessCmpctBlockMessage(int peer_id, CDataStream& st
             return false;
         }
 
+        // DECLARED DIVERGENCE FROM CORE (NETH-1 R2c). Every short id and prefilled tx
+        // owns one index in the uint16 domain, so a compact block cannot describe more
+        // than BIP152_INDEX_DOMAIN transactions. The domain is 65,536 (indexes 0..65535,
+        // each cast to uint16 without wrap, blockencodings.cpp). Core's limit is ONE
+        // LOWER: blockencodings.h:121-128 throws when BlockTxCount() > 65535, so Core
+        // rejects a 65,536-tx cmpctblock where Dilithion accepts it (audit B-1; a
+        // declared, safe divergence: no interop exists and the extra position is a
+        // legal index). For getblocktxn the 65,536 count matches Core exactly (its
+        // differential decoder admits indexes 0..65535). Core's WEIGHT limit keeps every valid block
+        // under that domain; Dilithion bounds a block by BYTES (4 MiB), so a valid
+        // block of small txs (60 B: about 69,904) can exceed it. The sender therefore
+        // never builds such a cmpctblock (async_broadcaster.cpp falls back to HEADERS),
+        // and an over-domain cmpctblock (an older sender) is NOT misbehaviour: no
+        // score, no disconnect. It is handed to HandleCmpctBlock flagged
+        // index_domain_exceeded, which runs the normal header pre-gate and then takes
+        // the existing READ_STATUS_FAILED arm (full-block getdata, as Core does on a
+        // failed reconstruction), before any mempool work. Wire order here is the
+        // prefilled list, THEN shortid_count, THEN the short ids: the prefilled list
+        // has already been deserialized (bounded by the message cap, the 10000 count
+        // limit and the 16-bit index check) before the domain can be judged, so
+        // nothing can be refused earlier. The short-id bytes are not parsed, but
+        // their exact length is checked first (below), so only a structurally valid
+        // message reaches the no-penalty path.
+        if (shortid_count + prefilled_count > NetProtocol::BIP152_INDEX_DOMAIN) {
+            // NETH-1 R2d: exact remaining length == shortid_count x 6, no trailing
+            // bytes. Anything else is malformed and keeps the existing malformed
+            // handling and score (truncated: out_of_range -> 20; trailing bytes:
+            // runtime_error -> 10).
+            const uint64_t need = shortid_count * 6;
+            if (stream.remaining() < need)
+                throw std::out_of_range("CMPCTBLOCK short ids truncated");
+            if (stream.remaining() > need)
+                throw std::runtime_error("CMPCTBLOCK trailing bytes");
+            if (g_verbose.load(std::memory_order_relaxed))
+                std::cout << "[P2P] CMPCTBLOCK exceeds the 16-bit index domain from peer "
+                          << peer_id << " - falling back to the full block (no score)" << std::endl;
+            cmpctblock.prefilledtxn.clear();
+            cmpctblock.shorttxids.clear();
+            cmpctblock.index_domain_exceeded = true;
+            if (on_cmpctblock) {
+                on_cmpctblock(peer_id, cmpctblock);
+            }
+            return true;
+        }
+
         cmpctblock.shorttxids.reserve(shortid_count);
         for (uint64_t i = 0; i < shortid_count; i++) {
             // Short IDs are 6 bytes, stored as uint64_t with upper 2 bytes zeroed
@@ -2090,49 +3103,159 @@ bool CNetMessageProcessor::ProcessCmpctBlockMessage(int peer_id, CDataStream& st
         if (g_verbose.load(std::memory_order_relaxed))
             std::cout << "[P2P] ERROR: CMPCTBLOCK message parsing failed from peer " << peer_id
                       << ": " << e.what() << std::endl;
+        // Score asymmetry (NETH-1 R2h): this cmpctblock parse failure, including a prefilled
+        // index over the domain, scores 10; the getblocktxn malformed class scores 100. Both are
+        // unreachable from an honest sender (the sender never emits either), so the difference
+        // never costs an honest peer anything.
         peer_manager.Misbehaving(peer_id, 10, MisbehaviorType::PARSE_FAILURE);
         return false;
     }
 }
 
+void CNetMessageProcessor::ReportGetDataUnserved(const uint256& hash) {
+    std::lock_guard<std::mutex> lock(m_unserved_mutex);
+    m_getdata_unserved.insert(hash);
+}
+
+std::set<uint256> CNetMessageProcessor::TakeGetDataUnserved() {
+    std::lock_guard<std::mutex> lock(m_unserved_mutex);
+    std::set<uint256> out;
+    out.swap(m_getdata_unserved);
+    return out;
+}
+
+bool PeerAdmittedForServing(int peer_id, const CConnman* connman) {
+    // No connman (unit rigs): no reaper exists either, so the peer counts as live.
+    return connman == nullptr || connman->IsNodeLive(peer_id);
+}
+
+bool CNetMessageProcessor::ServeBlockViaGetData(int peer_id, const uint256& hash) {
+    // Same bytes a peer's one-item getdata would carry, through the same processing.
+    std::vector<NetProtocol::CInv> inv;
+    inv.push_back(NetProtocol::CInv(NetProtocol::MSG_BLOCK_INV, hash));
+    CDataStream stream(SerializeInvMessage(inv));
+    // NETH-1 R2j: from_getblocktxn, so an over-limit refusal is unscored on every fallback arm.
+    return ProcessGetDataMessage(peer_id, stream, /*from_getblocktxn=*/true);
+}
+
+bool CNetMessageProcessor::AdmitBlockTxnServe(int peer_id) {
+    // Same limiter as getdata (shared window). The charge is taken
+    // BEFORE the read and is never refunded: it is what bounds the peer's block-database reads,
+    // whether or not a given read succeeds. The caller checks IsBlockServedToPeer FIRST, so a
+    // repeat is never charged here (it is charged once, by the getdata path it is routed to).
+    // NETH-1 R2i: over the limit the request is REFUSED AND NOT SCORED. It is refused before any
+    // read, so it costs us nothing, and Core does not rate-limit getblocktxn at all; an honest
+    // peer that sent 50 getdata in the same window must not be penalized for a getblocktxn. The
+    // bound on block-database reads is the refusal itself (at most MAX_GETDATA_PER_SECOND admitted
+    // per sliding second). getdata's own over-limit scoring (2) is unchanged and pre-existing.
+    return !ChargeGetDataRate(peer_id);
+}
+
+bool CNetMessageProcessor::IsBlockServedToPeer(int peer_id, const uint256& hash) {
+    // The same per-peer served-block set getdata uses; written by getdata and by
+    // RecordBlockTxnServed (after a blocktxn was queued).
+    std::lock_guard<std::mutex> lock(cs_served_blocks);
+    auto it = g_peer_served_blocks.find(peer_id);
+    return it != g_peer_served_blocks.end() && it->second.count(hash) != 0;
+}
+
+void ReleaseServedStateIfPeerGone(int peer_id, const CConnman* connman) {
+    // NETH-1 R2i, peer-lifetime window. Teardown (ThreadSocketHandler -> DisconnectNodes: node
+    // detached from m_nodes under cs_vNodes FIRST, then DispatchPeerDisconnected ->
+    // CPeerManager::OnPeerDisconnected -> CleanupPeerRateLimitState) runs on a different thread
+    // from the message handler that runs the serving code, so a record can land AFTER teardown's
+    // erase and re-create `g_peer_served_blocks[peer_id]` for a reaped peer (node ids are
+    // monotonic, so nothing would ever clean it). This runs AFTER the record, outside
+    // cs_served_blocks (cs_vNodes is above the rate-limit mutexes in the lock order, so it must
+    // not be taken under it):
+    //   - record before teardown's erase -> the erase removes it;
+    //   - record after teardown's erase  -> the node was detached before that erase, so
+    //     IsNodeLive is false here and we erase again (idempotent, takes only the rate-limit
+    //     mutexes);
+    //   - peer still live -> nothing to do;
+    //   - peer marked fDisconnect but not yet reaped -> IsNodeLive is false for it (it reads
+    //     !fDisconnect), so its state IS erased here. Harmless: the reaper erases it next anyway,
+    //     and a disconnecting peer is no longer served.
+    // Nothing is kept for a dead peer and no lock is held across the call.
+    if (connman != nullptr && !connman->IsNodeLive(peer_id)) {
+        CleanupPeerRateLimitState(peer_id);
+    }
+}
+
+void CNetMessageProcessor::RecordBlockTxnServed(int peer_id, const uint256& hash, const CConnman* connman) {
+    {
+        // Same size cap and eviction as getdata.
+        std::lock_guard<std::mutex> lock(cs_served_blocks);
+        auto& served = g_peer_served_blocks[peer_id];
+        served.insert(hash);
+        if (served.size() > MAX_SERVED_BLOCKS_TRACK) {
+            auto it = served.begin();
+            size_t to_remove = served.size() - MAX_SERVED_BLOCKS_TRACK;
+            for (size_t i = 0; i < to_remove; ++i) {
+                it = served.erase(it);
+            }
+        }
+    }
+    ReleaseServedStateIfPeerGone(peer_id, connman);
+}
+
 // BIP 152: getblocktxn message
 bool CNetMessageProcessor::ProcessGetBlockTxnMessage(int peer_id, CDataStream& stream) {
+    BlockTransactionsRequest req;
+    // The try covers PARSING ONLY (NETH-1 R2f): an exception thrown by the serving handler
+    // is a local fault, never evidence against the requester, so it is not scored below.
     try {
-        BlockTransactionsRequest req;
-
         // Read block hash
         req.blockhash = stream.ReadUint256();
 
         // Read requested indices
         uint64_t index_count = stream.ReadCompactSize();
-        if (index_count > 50000) {  // Sanity limit
+
+        // One score for the whole malformed-request class (NETH-1 R2f): a count over the
+        // uint16 index domain, an index over the domain, and a repeated or descending index
+        // are all unreachable from the honest sender (CreateGetBlockTxnMessage / GetMissingTxIndices
+        // emit at most 65536 strictly ascending in-domain indexes), so each is deliberate. Core
+        // scores none of them: its message loop catches a deserialize exception and only logs
+        // (net_processing.cpp ProcessMessages), so any value here is a declared divergence;
+        // 100 matches the serving handler's own out-of-range-index score (Core SendBlockTransactions
+        // Misbehaving). A stream error keeps the ordinary parse-failure score (10), as for every message.
+        auto refuse_malformed = [&](const char* why, MisbehaviorType type) {
             if (g_verbose.load(std::memory_order_relaxed))
-                std::cout << "[P2P] ERROR: GETBLOCKTXN with too many indices from peer "
-                          << peer_id << std::endl;
-            peer_manager.Misbehaving(peer_id, 100, MisbehaviorType::INVALID_MESSAGE_SIZE);
+                std::cout << "[P2P] ERROR: GETBLOCKTXN " << why << " from peer " << peer_id << std::endl;
+            peer_manager.Misbehaving(peer_id, GETBLOCKTXN_MALFORMED_SCORE, type);
             return false;
+        };
+
+        if (index_count > NetProtocol::GETBLOCKTXN_MAX_INDEXES) {  // uint16 index domain; same constant as the sender and the size row
+            return refuse_malformed("with too many indices", MisbehaviorType::INVALID_MESSAGE_SIZE);
         }
 
+        MaybeInjectGetDataFault(kGetDataFaultBlockTxnReserve);
         req.indexes.reserve(index_count);
         for (uint64_t i = 0; i < index_count; i++) {
-            req.indexes.push_back(static_cast<uint16_t>(stream.ReadCompactSize()));
+            // Core parity (blockencodings.h, BlockTransactionsRequest / DifferenceFormatter):
+            // an index beyond 16 bits is malformed ("indexes overflowed 16 bits"), never truncated.
+            const uint64_t index = stream.ReadCompactSize();
+            if (index >= NetProtocol::BIP152_INDEX_DOMAIN)
+                return refuse_malformed("index overflowed 16 bits", MisbehaviorType::PARSE_FAILURE);
+            // NETH-1 R2e: indexes must be strictly increasing. Core's differential
+            // decoding (blockencodings.h DifferenceFormatter) makes every index
+            // greater than the previous one by construction; this wire carries
+            // absolute indexes, so the same invariant is checked here. The honest
+            // sender (GetMissingTxIndices) emits ascending indexes, so nothing honest changes.
+            if (i > 0 && index <= req.indexes.back())
+                return refuse_malformed("indexes not strictly increasing", MisbehaviorType::PARSE_FAILURE);
+            req.indexes.push_back(static_cast<uint16_t>(index));
         }
-
-        if (g_verbose.load(std::memory_order_relaxed))
-            std::cout << "[BIP152] Received GETBLOCKTXN from peer " << peer_id
-                      << " (block=" << req.blockhash.GetHex().substr(0, 16)
-                      << "..., " << req.indexes.size() << " txns requested)" << std::endl;
-
-        // Call handler to serve requested transactions
-        if (on_getblocktxn) {
-            on_getblocktxn(peer_id, req);
-        }
-
-        return true;
     } catch (const std::out_of_range& e) {
         if (g_verbose.load(std::memory_order_relaxed))
             std::cout << "[P2P] ERROR: GETBLOCKTXN message truncated from peer " << peer_id << std::endl;
         peer_manager.Misbehaving(peer_id, 20, MisbehaviorType::TRUNCATED_MESSAGE);
+        return false;
+    } catch (const std::bad_alloc&) {
+        // NETH-1 R2k: our own allocation failed (index reserve); not evidence about the peer.
+        if (g_verbose.load(std::memory_order_relaxed))
+            std::cout << "[P2P] ERROR: GETBLOCKTXN parse allocation failed for peer " << peer_id << std::endl;
         return false;
     } catch (const std::exception& e) {
         if (g_verbose.load(std::memory_order_relaxed))
@@ -2141,10 +3264,34 @@ bool CNetMessageProcessor::ProcessGetBlockTxnMessage(int peer_id, CDataStream& s
         peer_manager.Misbehaving(peer_id, 10, MisbehaviorType::PARSE_FAILURE);
         return false;
     }
+
+    if (g_verbose.load(std::memory_order_relaxed))
+        std::cout << "[BIP152] Received GETBLOCKTXN from peer " << peer_id
+                  << " (block=" << req.blockhash.GetHex().substr(0, 16)
+                  << "..., " << req.indexes.size() << " txns requested)" << std::endl;
+
+    // Call handler to serve requested transactions. A handler exception (database read,
+    // allocation) is logged and the message dropped; the requester is not scored for it.
+    // NETH-1 R2h: returning false does NOT disconnect an unscored peer: the caller
+    // (CConnman::ProcessQueuedMessage) disconnects only when the peer's misbehavior score is
+    // over the ban threshold, and no score is added here. A local fault therefore keeps an honest
+    // peer; pinned by r2h_handler_exception_keeps_the_peer.
+    if (on_getblocktxn) {
+        try {
+            on_getblocktxn(peer_id, req);
+        } catch (const std::exception& e) {
+            if (g_verbose.load(std::memory_order_relaxed))
+                std::cout << "[P2P] ERROR: GETBLOCKTXN handler failed for peer " << peer_id
+                          << ": " << e.what() << std::endl;
+            return false;
+        }
+    }
+
+    return true;
 }
 
 // BIP 152: blocktxn message
-bool CNetMessageProcessor::ProcessBlockTxnMessage(int peer_id, CDataStream& stream) {
+bool CNetMessageProcessor::ProcessBlockTxnMessage(int peer_id, CDataStream& stream, const FrameStamp& stamp) {
     try {
         BlockTransactions resp;
 
@@ -2211,7 +3358,7 @@ bool CNetMessageProcessor::ProcessBlockTxnMessage(int peer_id, CDataStream& stre
 
         // Call handler to complete block reconstruction
         if (on_blocktxn) {
-            on_blocktxn(peer_id, resp);
+            on_blocktxn(peer_id, resp, stamp);
         }
 
         return true;
@@ -2231,6 +3378,91 @@ bool CNetMessageProcessor::ProcessBlockTxnMessage(int peer_id, CDataStream& stre
 
 // Create messages
 
+#ifdef DILITHION_TEST_HOOKS
+// TEST-ONLY (DILITHION_TEST_HOOKS, compiled into test_dilithion's net object
+// only; `make check-no-test-hooks` proves the node binary has no such symbol):
+// make OS entropy unavailable, both GetStrongRandBytes (treated as failed) and
+// std::random_device (throws), so the fallback's policy can be driven.
+static std::atomic<bool> g_test_nonce_entropy_failure{false};
+// Count of calls that entered the fallback path (the OS path did not return).
+// A positive control: with the hook OFF it must not move.
+static std::atomic<uint64_t> g_test_nonce_fallback_entries{0};
+void SetTestVersionNonceEntropyFailure(bool fail)
+{
+    g_test_nonce_entropy_failure.store(fail, std::memory_order_relaxed);
+}
+uint64_t TestOnlyVersionNonceFallbackEntries()
+{
+    return g_test_nonce_fallback_entries.load(std::memory_order_relaxed);
+}
+#endif
+
+// splitmix64 finalizer step (Steele/Lea/Flood): a bijection on uint64_t, no
+// allocation, cannot throw.
+static inline uint64_t SplitMix64Mix(uint64_t x) noexcept
+{
+    x += 0x9E3779B97F4A7C15ULL;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+    return x ^ (x >> 31);
+}
+
+uint64_t GenerateVersionNonce() noexcept {
+    // Called concurrently (connect, feeler, both nodes' on_version handlers).
+    // The previous function-static std::mt19937_64 was shared by all of them
+    // with no lock: a data race on the engine state (TSan, lane M), which can
+    // hand two threads the same nonce and so weaken self-connection detection.
+    // OS entropy per call (Core's GetRand) shares nothing.
+    uint64_t nonce = 0;
+    bool os_ok = false;
+#ifdef DILITHION_TEST_HOOKS
+    if (!g_test_nonce_entropy_failure.load(std::memory_order_relaxed))
+#endif
+    {
+        os_ok = GetStrongRandBytes(reinterpret_cast<uint8_t*>(&nonce), sizeof(nonce));
+    }
+    if (os_ok) {
+        return nonce;
+    }
+#ifdef DILITHION_TEST_HOOKS
+    g_test_nonce_fallback_entries.fetch_add(1, std::memory_order_relaxed);
+#endif
+    // OS entropy unavailable. Policy: a VERSION nonce only has to differ from
+    // the nonces this node and its peers draw (self-connection detection), so
+    // degrade rather than throw out of GenerateVersionNonce into the connect
+    // path. std::random_device may itself throw when the OS source is gone:
+    // catch it and fall back to the clock, the thread id and a process-wide
+    // counter alone. The four words are folded through a chain of splitmix64
+    // finalizers: no allocation, no shared engine, nothing that can throw.
+    //
+    // What holds, exactly: with rd_bits, t and tid fixed, n -> nonce is a
+    // bijection (each mix is a bijection and n enters innermost, XORed with
+    // fixed values), so two calls on one thread within one clock tick are
+    // GUARANTEED distinct (n is unique per call). Distinctness across threads
+    // or processes is probabilistic, about 2^-64 per pair, the same contract
+    // as Core's random 64-bit nonce. The result is only as unpredictable as
+    // its inputs; self-connection detection needs distinct values, not secrecy.
+    static std::atomic<uint64_t> s_fallback_calls{0};
+    uint64_t rd_bits = 0;
+    try {
+#ifdef DILITHION_TEST_HOOKS
+        if (g_test_nonce_entropy_failure.load(std::memory_order_relaxed)) {
+            throw std::runtime_error("test: forced random_device failure");
+        }
+#endif
+        std::random_device rd;
+        rd_bits = (static_cast<uint64_t>(rd()) << 32) ^ rd();
+    } catch (...) {
+        rd_bits = 0;
+    }
+    const uint64_t t = static_cast<uint64_t>(
+        std::chrono::steady_clock::now().time_since_epoch().count());
+    const uint64_t tid = static_cast<uint64_t>(
+        std::hash<std::thread::id>{}(std::this_thread::get_id()));
+    const uint64_t n = s_fallback_calls.fetch_add(1, std::memory_order_relaxed);
+    return SplitMix64Mix(rd_bits ^ SplitMix64Mix(t ^ SplitMix64Mix(tid ^ SplitMix64Mix(n))));
+}
+
 CNetMessage CNetMessageProcessor::CreateVersionMessage(const NetProtocol::CAddress& addr_recv, const NetProtocol::CAddress& addr_from) {
     // BUG #50 FIX: Get actual blockchain height for VERSION message
     // This allows remote peers to determine if they need to sync from us
@@ -2247,11 +3479,9 @@ CNetMessage CNetMessageProcessor::CreateVersionMessage(const NetProtocol::CAddre
     // Advertise our service flags (Bitcoin Core pattern)
     msg.services = NetFeatures::GetOurServices();
 
-    // Generate random nonce to prevent self-connections (Bitcoin Core standard)
-    // Use time + random for uniqueness
-    static std::random_device rd;
-    static std::mt19937_64 gen(rd());
-    msg.nonce = gen();
+    // Generate random nonce to prevent self-connections (Bitcoin Core standard:
+    // GetRand(UINT64_MAX), fresh OS entropy per call, no shared state).
+    msg.nonce = GenerateVersionNonce();
 
     // v1.4.2+: Include our genesis hash to prevent cross-chain connections
     msg.genesis_hash = Genesis::GetGenesisHash();
@@ -2652,18 +3882,150 @@ void CNetMessageProcessor::CleanupDNANonces() {
     }
 }
 
+// FIX (residual leak): erase every entry keyed on `peer_id` in the
+// eight per-peer maps that are private members of this class. Each map is
+// erased under the SAME mutex its own read/write sites already use (see the
+// declarations at net.h ~161-183), so this adds no new lock and changes no
+// lock order versus the existing per-message code paths. Called once, from
+// CPeerManager::OnPeerDisconnected, at the one point every disconnect path
+// (CConnman::DisconnectNodes and CPeerManager::EvictPeersIfNeeded's orphan
+// fallback) already funnels through.
+void CNetMessageProcessor::CleanupPeerState(int peer_id) {
+    {
+        std::lock_guard<std::mutex> lock(cs_inv_rate_limit);
+        peer_inv_timestamps.erase(peer_id);
+    }
+    {
+        std::lock_guard<std::mutex> lock(cs_addr_rate_limit);
+        peer_addr_timestamps.erase(peer_id);
+    }
+    {
+        std::lock_guard<std::mutex> lock(cs_dna_rate_limit);
+        peer_dna_ping_timestamps.erase(peer_id);
+        peer_dna_tsync_timestamps.erase(peer_id);
+        peer_dna_bwtest_timestamps.erase(peer_id);
+        peer_dna_ident_timestamps.erase(peer_id);
+        // A-13: peer_dna_verify_timestamps / peer_dna_attest_timestamps used to be
+        // read/written with NO lock at all (ProcessDNAVerifyChallengeMessage /
+        // ProcessDNAVerifyAttestMessage, below) — erasing them here under
+        // cs_dna_rate_limit would race with those unlocked accesses on another
+        // thread. Both handlers now take cs_dna_rate_limit too (see their diffs),
+        // so this erase is safe under the same invariant as the other four maps.
+        peer_dna_verify_timestamps.erase(peer_id);
+        peer_dna_attest_timestamps.erase(peer_id);
+    }
+    {
+        // dna_pending_nonces_ is keyed by nonce, not peer_id, so a peer's entries
+        // must be found by scanning DNANonceInfo::peer_id. Nonces already expire
+        // after DNA_NONCE_TIMEOUT_SEC (60s) via CleanupDNANonces(), but that is a
+        // periodic sweep, not a disconnect-time guarantee — a peer that sends a
+        // ping/time-sync/bw-test request and disconnects before the sweep runs
+        // leaves its nonce(s) live for up to 60s per entry, same unbounded-growth
+        // shape as the timestamp maps on a fast-churning seed.
+        std::lock_guard<std::mutex> lock(cs_dna_nonces);
+        for (auto it = dna_pending_nonces_.begin(); it != dna_pending_nonces_.end();) {
+            if (it->second.peer_id == peer_id) {
+                it = dna_pending_nonces_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    {
+        // P2P-13 FIX: last_mempool_response used to be a function-local static
+        // inside ProcessMempoolMessage, never pruned on disconnect (or at all) —
+        // now a member erased at the same chokepoint as its siblings above.
+        std::lock_guard<std::mutex> lock(cs_mempool_rate_limit);
+        last_mempool_response.erase(peer_id);
+    }
+}
+
+// A-13 test-only seam: see the declaration in net.h.
+CNetMessageProcessor::PeerStateMapSizes CNetMessageProcessor::GetPeerStateMapSizesForTest() const {
+    PeerStateMapSizes sizes;
+    {
+        std::lock_guard<std::mutex> lock(cs_inv_rate_limit);
+        sizes.inv_timestamps = peer_inv_timestamps.size();
+    }
+    {
+        std::lock_guard<std::mutex> lock(cs_addr_rate_limit);
+        sizes.addr_timestamps = peer_addr_timestamps.size();
+    }
+    {
+        std::lock_guard<std::mutex> lock(cs_dna_rate_limit);
+        sizes.dna_ping_timestamps = peer_dna_ping_timestamps.size();
+        sizes.dna_tsync_timestamps = peer_dna_tsync_timestamps.size();
+        sizes.dna_bwtest_timestamps = peer_dna_bwtest_timestamps.size();
+        sizes.dna_ident_timestamps = peer_dna_ident_timestamps.size();
+        sizes.dna_verify_timestamps = peer_dna_verify_timestamps.size();
+        sizes.dna_attest_timestamps = peer_dna_attest_timestamps.size();
+    }
+    {
+        std::lock_guard<std::mutex> lock(cs_dna_nonces);
+        sizes.dna_pending_nonces = dna_pending_nonces_.size();
+    }
+    {
+        std::lock_guard<std::mutex> lock(cs_mempool_rate_limit);
+        sizes.mempool_response_timestamps = last_mempool_response.size();
+    }
+    return sizes;
+}
+
+// A-13 test-only seam: populate exactly one entry for `peer_id` in every map
+// CleanupPeerState is responsible for, so a churn test can prove each map
+// grows then shrinks without needing to construct valid wire bytes for eight
+// different P2P message types (ADDR/INV/four DNA-timestamp messages/two
+// DNA-verify messages) just to reach the private map insert.
+void CNetMessageProcessor::SeedPeerStateForTest(int peer_id) {
+    const int64_t now = GetTime();
+    {
+        std::lock_guard<std::mutex> lock(cs_inv_rate_limit);
+        peer_inv_timestamps[peer_id].push_back(now);
+    }
+    {
+        std::lock_guard<std::mutex> lock(cs_addr_rate_limit);
+        peer_addr_timestamps[peer_id].push_back(now);
+    }
+    {
+        std::lock_guard<std::mutex> lock(cs_dna_rate_limit);
+        peer_dna_ping_timestamps[peer_id] = now;
+        peer_dna_tsync_timestamps[peer_id] = now;
+        peer_dna_bwtest_timestamps[peer_id] = now;
+        peer_dna_ident_timestamps[peer_id] = now;
+        peer_dna_verify_timestamps[peer_id] = now;
+        peer_dna_attest_timestamps[peer_id] = now;
+    }
+    // Offset well clear of any nonce a real handshake could have issued in the
+    // same test process, and unique per peer_id so 500 synthetic peers never
+    // collide with each other.
+    RegisterDNANonce(1000000000ULL + static_cast<uint64_t>(peer_id), peer_id, 0);
+    {
+        std::lock_guard<std::mutex> lock(cs_mempool_rate_limit);
+        last_mempool_response[peer_id] = std::chrono::steady_clock::now();
+    }
+}
+
 bool CNetMessageProcessor::ProcessDNALatencyPingMessage(int peer_id, CDataStream& stream) {
     try {
         // Rate limit: 1 per peer per 10s
+        // A-13: decide under cs_dna_rate_limit, penalize AFTER releasing it — same
+        // {rate-limit-mutex, cs_peers} AB-BA hazard as ProcessAddrMessage/
+        // ProcessInvMessage (A-13's CleanupPeerState now takes cs_dna_rate_limit
+        // from a path that can run while cs_peers is already held).
+        bool ping_rate_breached = false;
         {
             std::lock_guard<std::mutex> lock(cs_dna_rate_limit);
             int64_t now = GetTime();
             auto& last = peer_dna_ping_timestamps[peer_id];
             if (now - last < DNA_PING_COOLDOWN_SEC) {
-                peer_manager.Misbehaving(peer_id, 5, MisbehaviorType::PING_RATE_EXCEEDED);
-                return false;
+                ping_rate_breached = true;
+            } else {
+                last = now;
             }
-            last = now;
+        }
+        if (ping_rate_breached) {
+            peer_manager.Misbehaving(peer_id, 5, MisbehaviorType::PING_RATE_EXCEEDED);
+            return false;
         }
 
         uint64_t nonce = stream.ReadUint64();
@@ -2721,15 +4083,24 @@ bool CNetMessageProcessor::ProcessDNATimeSyncMessage(int peer_id, CDataStream& s
                 return false;
             }
         } else {
-            // Request: rate limit
-            std::lock_guard<std::mutex> lock(cs_dna_rate_limit);
-            int64_t now = GetTime();
-            auto& last = peer_dna_tsync_timestamps[peer_id];
-            if (now - last < DNA_TSYNC_COOLDOWN_SEC) {
+            // Request: rate limit. A-13: decide under cs_dna_rate_limit, penalize
+            // after releasing it (same AB-BA hazard as the other rate limiters —
+            // see ProcessAddrMessage).
+            bool tsync_rate_breached = false;
+            {
+                std::lock_guard<std::mutex> lock(cs_dna_rate_limit);
+                int64_t now = GetTime();
+                auto& last = peer_dna_tsync_timestamps[peer_id];
+                if (now - last < DNA_TSYNC_COOLDOWN_SEC) {
+                    tsync_rate_breached = true;
+                } else {
+                    last = now;
+                }
+            }
+            if (tsync_rate_breached) {
                 peer_manager.Misbehaving(peer_id, 5, MisbehaviorType::PING_RATE_EXCEEDED);
                 return false;
             }
-            last = now;
         }
 
         on_dna_time_sync(peer_id, sender_ts_us, sender_wall_ms, nonce, is_response, local_send_ts_us);
@@ -2757,22 +4128,30 @@ bool CNetMessageProcessor::ProcessDNABWTestMessage(int peer_id, CDataStream& str
             return false;
         }
 
-        // Rate limit: 1 per peer per 10min, max 3 global
+        // Rate limit: 1 per peer per 10min, max 3 global. A-13: decide under
+        // cs_dna_rate_limit, penalize after releasing it (same AB-BA hazard as
+        // the other rate limiters — see ProcessAddrMessage). The global-max
+        // "silently drop" branch is not misbehavior, so it can still return
+        // straight out of the lock scope.
+        bool bwtest_rate_breached = false;
         {
             std::lock_guard<std::mutex> lock(cs_dna_rate_limit);
             int64_t now = GetTime();
             auto& last = peer_dna_bwtest_timestamps[peer_id];
             if (now - last < DNA_BWTEST_COOLDOWN_SEC) {
-                peer_manager.Misbehaving(peer_id, 10, MisbehaviorType::PING_RATE_EXCEEDED);
-                return false;
-            }
-            if (dna_bwtest_global_count_.load() >= DNA_BWTEST_GLOBAL_MAX) {
+                bwtest_rate_breached = true;
+            } else if (dna_bwtest_global_count_.load() >= DNA_BWTEST_GLOBAL_MAX) {
                 // Too many concurrent tests, silently drop
                 return true;
+            } else {
+                last = now;
+                dna_bwtest_global_count_++;
+                counter_incremented = true;
             }
-            last = now;
-            dna_bwtest_global_count_++;
-            counter_incremented = true;
+        }
+        if (bwtest_rate_breached) {
+            peer_manager.Misbehaving(peer_id, 10, MisbehaviorType::PING_RATE_EXCEEDED);
+            return false;
         }
 
         on_dna_bw_test(peer_id, payload_size, nonce, send_wall_ms);
@@ -2975,7 +4354,7 @@ bool CNetMessageProcessor::ProcessDNAIdentResMessage(int peer_id, CDataStream& s
         }
         // MALFORMED SMP1 trailer — attacker or buggy sender. Penalise.
         // The "[DNA] Malformed SMP1 trailer" log line is the rollout-gate
-        // observable referenced in .claude/contracts/dna_phase_1_5.md
+        // observable referenced in the DNA Phase 1.5 contract
         // (NYC 24h gate: zero of these expected).
         if (parse_result == digital_dna::SampleEnvelope::ParseResult::MALFORMED) {
             std::cout << "[DNA] Malformed SMP1 trailer from peer " << peer_id << std::endl;
@@ -3047,14 +4426,22 @@ bool CNetMessageProcessor::ProcessDNAVerifyChallengeMessage(int peer_id, CDataSt
     std::vector<uint8_t> payload = stream.GetData();
     if (payload.size() < 92) return false;  // Minimum challenge size
 
-    // Rate limit: 1 per peer per 30 seconds
+    // Rate limit: 1 per peer per 30 seconds.
+    // A-13: this map had NO lock at all before (unlike every sibling
+    // peer_dna_*_timestamps map, all guarded by cs_dna_rate_limit) — a data
+    // race with any concurrent reader/writer of the same map, and specifically
+    // with CleanupPeerState's disconnect-time erase, which now takes
+    // cs_dna_rate_limit for exactly this map.
     auto now = std::chrono::duration_cast<std::chrono::seconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
-    auto it = peer_dna_verify_timestamps.find(peer_id);
-    if (it != peer_dna_verify_timestamps.end() && (now - it->second) < DNA_VERIFY_COOLDOWN_SEC) {
-        return true;  // Silently drop
+    {
+        std::lock_guard<std::mutex> lock(cs_dna_rate_limit);
+        auto it = peer_dna_verify_timestamps.find(peer_id);
+        if (it != peer_dna_verify_timestamps.end() && (now - it->second) < DNA_VERIFY_COOLDOWN_SEC) {
+            return true;  // Silently drop
+        }
+        peer_dna_verify_timestamps[peer_id] = now;
     }
-    peer_dna_verify_timestamps[peer_id] = now;
 
     if (on_dna_verify_challenge) {
         on_dna_verify_challenge(peer_id, payload);
@@ -3076,14 +4463,19 @@ bool CNetMessageProcessor::ProcessDNAVerifyAttestMessage(int peer_id, CDataStrea
     std::vector<uint8_t> payload = stream.GetData();
     if (payload.size() < 112 || payload.size() > 8192) return false;  // Size bounds
 
-    // Rate limit: max 10 per peer per hour
+    // Rate limit: max 10 per peer per hour.
+    // A-13: this map had NO lock at all before — see the identical note on
+    // ProcessDNAVerifyChallengeMessage's peer_dna_verify_timestamps above.
     auto now = std::chrono::duration_cast<std::chrono::seconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
-    auto it = peer_dna_attest_timestamps.find(peer_id);
-    if (it != peer_dna_attest_timestamps.end() && (now - it->second) < 360) {
-        return true;  // Silently drop (allow ~10/hour)
+    {
+        std::lock_guard<std::mutex> lock(cs_dna_rate_limit);
+        auto it = peer_dna_attest_timestamps.find(peer_id);
+        if (it != peer_dna_attest_timestamps.end() && (now - it->second) < 360) {
+            return true;  // Silently drop (allow ~10/hour)
+        }
+        peer_dna_attest_timestamps[peer_id] = now;
     }
-    peer_dna_attest_timestamps[peer_id] = now;
 
     if (on_dna_verify_attest) {
         on_dna_verify_attest(peer_id, payload);
@@ -3118,6 +4510,32 @@ CNetMessage CNetMessageProcessor::CreateDNAVerifyAttestMessage(const std::vector
 // Serialization helpers
 
 std::vector<uint8_t> CNetMessageProcessor::SerializeVersionMessage(
+    const NetProtocol::CVersionMessage& msg)
+{
+    return NetProtocol::SerializeVersionPayload(msg);
+}
+
+std::vector<uint8_t> NetProtocol::SerializeRejectPayload(const std::string& command, uint8_t code,
+                                                         const std::string& reason)
+{
+    std::vector<uint8_t> payload;
+
+    // Write command string (length byte + bytes)
+    uint8_t cmd_len = static_cast<uint8_t>(std::min(command.size(), REJECT_COMMAND_MAX));
+    payload.push_back(cmd_len);
+    payload.insert(payload.end(), command.begin(), command.begin() + cmd_len);
+
+    // Reject code byte (BIP 61)
+    payload.push_back(code);
+
+    // Write reason string (length byte + bytes)
+    uint8_t reason_len = static_cast<uint8_t>(std::min(reason.size(), REJECT_REASON_MAX));
+    payload.push_back(reason_len);
+    payload.insert(payload.end(), reason.begin(), reason.begin() + reason_len);
+    return payload;
+}
+
+std::vector<uint8_t> NetProtocol::SerializeVersionPayload(
     const NetProtocol::CVersionMessage& msg)
 {
     CDataStream stream;
@@ -3199,12 +4617,14 @@ std::vector<uint8_t> CNetMessageProcessor::SerializeInvMessage(
  * Rate-limited to prevent DoS.
  */
 bool CNetMessageProcessor::ProcessMempoolMessage(int peer_id) {
-    // Rate limit: track last mempool response per peer
-    static std::map<int, std::chrono::steady_clock::time_point> last_mempool_response;
-    static std::mutex mempool_rate_mutex;
-
+    // Rate limit: track last mempool response per peer.
+    // P2P-13 FIX: this used to be a function-local `static` map/mutex, which
+    // meant no disconnect-time erase was even possible from CleanupPeerState
+    // (it couldn't reach into another function's statics). Now a class member
+    // (net.h), released on disconnect at the same chokepoint as every other
+    // peer_* map in this class — see CleanupPeerState below.
     {
-        std::lock_guard<std::mutex> lock(mempool_rate_mutex);
+        std::lock_guard<std::mutex> lock(cs_mempool_rate_limit);
         auto now = std::chrono::steady_clock::now();
         auto it = last_mempool_response.find(peer_id);
         if (it != last_mempool_response.end()) {
@@ -3262,7 +4682,15 @@ bool CNetMessageProcessor::ProcessMempoolMessage(int peer_id) {
  * @param txid Transaction hash to announce
  * @param exclude_peer Peer ID to exclude (e.g., originating peer), -1 for none
  */
+namespace net_test_hooks {
+std::atomic<void (*)(const uint256&, int64_t)> g_announce_observer{nullptr};   // see net.h
+std::atomic<int64_t (*)()> g_local_announce_clock{nullptr};                         // see net.h
+}
+
 void AnnounceTransactionToPeers(const uint256& txid, int64_t exclude_peer, bool force_reannounce) {
+    if (auto observer = net_test_hooks::g_announce_observer.load(std::memory_order_relaxed)) {
+        observer(txid, exclude_peer);
+    }
     // Check if networking infrastructure is initialized
     // Phase 1.2: Use NodeContext for peer manager
     // P0-5 FIX: Load atomic pointer
@@ -3320,8 +4748,11 @@ void AnnounceTransactionToPeers(const uint256& txid, int64_t exclude_peer, bool 
 
         // Send INV message to peer
         // Phase 5: Use CConnman instead of deprecated CConnectionManager
-        // PushMessage always succeeds (queues message), so we can mark as announced
-        g_node_context.connman->PushMessage(peer->id, inv_message);
+        // A push can be refused (node gone, or its send queue is at the hard cap and the peer is
+        // being disconnected), so mark as announced only when the message was queued.
+        if (!g_node_context.connman->PushMessage(peer->id, inv_message)) {
+            continue;
+        }
         // Mark as announced to prevent duplicates
         tx_relay->MarkAnnounced(peer->id, txid);
         announced_count++;
@@ -3332,4 +4763,32 @@ void AnnounceTransactionToPeers(const uint256& txid, int64_t exclude_peer, bool 
                   << "... to " << announced_count << " peer(s) "
                   << "(skipped " << skipped_count << " already announced, "
                   << "excluded peer " << exclude_peer << ")" << std::endl;
+}
+
+namespace {
+std::mutex g_local_announce_mutex;
+int64_t g_local_announce_window = 0;   // the one-second window (a GetTime() value) the count belongs to
+int g_local_announce_count = 0;        // announcements made in that window
+}
+
+bool AnnounceLocalTransaction(const uint256& txid) {
+    auto clock = net_test_hooks::g_local_announce_clock.load(std::memory_order_relaxed);
+    const int64_t now = clock ? clock() : GetTime();
+    {
+        std::lock_guard<std::mutex> lock(g_local_announce_mutex);
+        if (now != g_local_announce_window) {
+            g_local_announce_window = now;
+            g_local_announce_count = 0;
+        }
+        if (g_local_announce_count >= kMaxLocalAnnouncesPerSecond) {
+            if (g_verbose.load(std::memory_order_relaxed))
+                std::cout << "[TX-RELAY] Not announcing " << txid.GetHex().substr(0, 16)
+                          << "... now (over " << kMaxLocalAnnouncesPerSecond
+                          << " local announcements this second); the rebroadcast loop carries it" << std::endl;
+            return false;
+        }
+        ++g_local_announce_count;
+    }
+    AnnounceTransactionToPeers(txid, -1);
+    return true;
 }

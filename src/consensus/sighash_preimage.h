@@ -37,7 +37,7 @@ namespace Consensus {
  * now for forward-compatibility with the frozen 86-byte Q5 wire form (which
  * appends a suite byte); it is NOT emitted in the v0 44-byte layout, so passing
  * any value leaves today's bytes unchanged. Flipping to the 86-byte layout is a
- * SEPARATE, genesis-irreversible step (held for Will+Zach) and MUST NOT be done
+ * SEPARATE, genesis-irreversible step (held for a separate release decision) and MUST NOT be done
  * here without that gate.
  */
 std::vector<uint8_t> BuildSighashPreimage(const uint256& tx_signing_hash,

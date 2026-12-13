@@ -5,7 +5,7 @@
 **On your Windows machine**, upload the script:
 
 ```bash
-# From C:\Users\will\dilithion\website directory
+# From <repo>\website directory
 scp generate-network-stats.sh root@170.64.203.134:/root/
 ```
 
@@ -122,7 +122,7 @@ curl http://170.64.203.134/network-stats.json
 scp script.js root@170.64.203.134:/var/www/html/
 
 # Or upload entire website directory
-scp -r C:\Users\will\dilithion\website/* root@170.64.203.134:/var/www/html/
+scp -r <repo>\website/* root@170.64.203.134:/var/www/html/
 ```
 
 ## Step 7: Test Dashboard

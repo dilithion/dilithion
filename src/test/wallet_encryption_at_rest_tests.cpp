@@ -320,7 +320,13 @@ static bool BuildLegacyV6Wallet(const std::string& path,
                                 // here, so this fixture is green on correct code and
                                 // red on any variant that decrypts every arm and
                                 // keeps the last plaintext.
-                                bool forceArm2SpuriousAcceptance = false) {
+                                bool forceArm2SpuriousAcceptance = false,
+                                // Replace the mnemonic slot with a ciphertext
+                                // CONSTRUCTED so the obfuscation decrypt FAILS and the
+                                // MASTER-key decrypt spuriously ACCEPTS (AES-CBC +
+                                // PKCS#7 unpadding cleanly by chance, 0.3825%
+                                // measured). Requires the master-key variant.
+                                bool forceMasterKeySpuriousAcceptance = false) {
     // --- 1. Use a real CWallet to mint a consistent HD wallet, then read out the
     //        pieces we need (mnemonic, seed, chaincode, default address). ---
     std::string scratch = path + ".scratch";
@@ -491,6 +497,53 @@ static bool BuildLegacyV6Wallet(const std::string& path,
         CCrypter mnCrypter;
         if (!mnCrypter.SetKey(obfKey, mnIV)) return false;
         if (!mnCrypter.Encrypt(mnemonicBytes, mnCipher)) return false;
+    }
+
+    if (forceMasterKeySpuriousAcceptance) {
+        // CONSTRUCT the precondition rather than wait for it. We need a mnemonic
+        // slot on which:
+        //   (a) the OBFUSCATION decrypt FAILS      -- so criterion 1 falls through;
+        //   (b) the MASTER-key decrypt SUCCEEDS    -- yielding garbage, which only
+        //       criterion 2's Validate gate can then refuse.
+        // (a) is the overwhelmingly likely outcome for a ciphertext not produced with
+        // that key; (b) is the 0.3825% event, so this searches for it. Expected ~255
+        // tries, bounded ~780x that, and a MISS FAILS THE FIXTURE BUILD rather than
+        // quietly yielding an ordinary wallet that would make the test green while
+        // proving nothing.
+        if (!encryptMnemonicUnderMasterKey) return false;  // obfKey must BE the master key
+
+        std::vector<uint8_t> arm1Key(WALLET_CRYPTO_KEY_SIZE);
+        {
+            std::vector<uint8_t> hdSeed(master.seed, master.seed + 32);
+            DeriveEncryptionKey(hdSeed, "mnemonic", arm1Key);
+            memory_cleanse(hdSeed.data(), hdSeed.size());
+        }
+
+        const int kMaxSearch = 200000;
+        bool forced = false;
+        std::vector<uint8_t> candidateCt(mnCipher.size());
+        for (int attempt = 0; attempt < kMaxSearch && !forced; ++attempt) {
+            if (!GetStrongRandBytes(candidateCt.data(), candidateCt.size())) return false;
+
+            CCrypter obfProbe;
+            std::vector<uint8_t> obfOut;
+            const bool obfAccepts = obfProbe.SetKey(arm1Key, mnIV) &&
+                                    obfProbe.Decrypt(candidateCt, obfOut);
+            if (!obfOut.empty()) memory_cleanse(obfOut.data(), obfOut.size());
+            if (obfAccepts) continue;   // (a) must FAIL
+
+            CCrypter mkProbe;
+            std::vector<uint8_t> mkOut;
+            const bool mkAccepts = mkProbe.SetKey(obfKey, mnIV) &&
+                                   mkProbe.Decrypt(candidateCt, mkOut);
+            const bool notBip39 =
+                mkAccepts && !CMnemonic::Validate(std::string(mkOut.begin(), mkOut.end()));
+            if (!mkOut.empty()) memory_cleanse(mkOut.data(), mkOut.size());
+            if (notBip39) forced = true;   // (b)
+        }
+        memory_cleanse(arm1Key.data(), arm1Key.size());
+        if (!forced) return false;
+        mnCipher = candidateCt;
     }
 
     // --- 4. Assemble the body (everything after the [Salt]). ---
@@ -1613,6 +1666,12 @@ struct LP7FailClosedTester {
 
     static uint32_t LoadedVersion(const CWallet& w) { return w.m_loadedFileVersion; }
     static bool IsHDEncrypted(const CWallet& w) { return w.fHDMasterKeyEncrypted; }
+    // Drive the private DecryptMnemonic directly (single-threaded test: the lock
+    // the function expects its caller to hold is taken here).
+    static bool DecryptMnemonicDirect(CWallet& w, std::string& out) {
+        std::lock_guard<std::mutex> lk(w.cs_wallet);
+        return w.DecryptMnemonic(out);
+    }
 };
 
 static void Test_FailClosedScrubbedV6Window() {
@@ -2421,6 +2480,12 @@ struct LP7EncryptRollbackTester {
 
     static bool ForceSave(CWallet& w, const std::string& path) { return w.SaveUnlocked(path); }
     static bool IsHDEncrypted(const CWallet& w) { return w.fHDMasterKeyEncrypted; }
+    // Drive the private DecryptMnemonic directly (single-threaded test: the lock
+    // the function expects its caller to hold is taken here).
+    static bool DecryptMnemonicDirect(CWallet& w, std::string& out) {
+        std::lock_guard<std::mutex> lk(w.cs_wallet);
+        return w.DecryptMnemonic(out);
+    }
     static bool SeedMatches(const CWallet& w, const std::vector<uint8_t>& seed) {
         return seed.size() == 32 && std::memcmp(w.hdMasterKey.seed, seed.data(), 32) == 0;
     }
@@ -3120,6 +3185,144 @@ static void Test_LP7_MasterKeyArmWithBip39Passphrase() {
     std::remove(path.c_str());
 }
 
+// ---------------------------------------------------------------------------
+// WALLET-EXPORTMNEMONIC-ARM-SELECTED-BY-A-FLAG — exportmnemonic picks its decrypt
+// arm by a FLAG and cannot fall through to the arm that would work.
+//
+// THE DEFECT. `CWallet::DecryptMnemonic` branches on
+// `m_migrationDeferredPassphrase && vchMnemonicMAC.empty()`, derives the
+// OBFUSCATION key, and returns false if that decrypt fails OR if the result is
+// not syntactically BIP39 — with no path to the master-key arm thirty lines
+// below. And the flag is NOT passphrase-specific: it is armed on
+// `mnMacLen == 0 && masterKey.IsValid()`, i.e. EVERY legacy v3–v6 encrypted HD
+// wallet, because legacy wallets never carried a mnemonic MAC.
+//
+// So for a wallet whose mnemonic sits under the MASTER key and which also uses a
+// BIP39 passphrase the operator has not supplied: migration correctly defers, the
+// flag stays armed, the MAC stays empty, the file stays v6 — and exportmnemonic
+// is PERMANENTLY false although the phrase is recoverable one arm down.
+//
+// It returns an ERROR, never a wrong phrase. The user cannot READ their backup
+// phrase; they are never handed garbage to write down. That is the line between an
+// availability defect on a backup path and a fund-loss defect.
+// ---------------------------------------------------------------------------
+static const char* kExportPP = "TREZOR";
+
+static void Test_ExportMnemonic_MasterKeyArmIsUnreachable() {
+    std::cout << COLOR_BLUE "\n[Test 2e-6] exportmnemonic: the master-key arm must be reachable\n" COLOR_RESET;
+
+    const std::string path = "export_masterkey_arm.dat";
+    const std::string pass = "ExportArm!2026";
+    std::remove(path.c_str());
+
+    LegacyV6Result legacy;
+    const bool built = BuildLegacyV6Wallet(path, pass, legacy,
+                                           /*mnemonicPlaintextOverride=*/"",
+                                           /*encryptMnemonicUnderMasterKey=*/true,
+                                           /*forceArm1SpuriousAcceptance=*/false,
+                                           /*bip39Passphrase=*/kExportPP);
+    CHECK(built, "Built a legacy v6 wallet: mnemonic under the MASTER key, seed derived "
+                 "WITH a BIP39 passphrase");
+    if (!built) { std::remove(path.c_str()); return; }
+
+    CWallet w;
+    w.SetWalletFile(path);  // autosave on
+    CHECK(w.Load(path), "Loaded the legacy wallet");
+    CHECK(w.Unlock(pass), "Unlock succeeds (migration defers — no BIP39 passphrase supplied)");
+
+    // PRECONDITIONS, asserted rather than assumed. If any of these is false the
+    // export assertion below proves nothing about the branch under test.
+    CHECK(FileVersion(path) == WALLET_FILE_VERSION_6,
+          "PRECONDITION: file is still v6 (migration deferred, not committed)");
+    CHECK(w.MigrationDeferredForPassphrase(),
+          "PRECONDITION: m_migrationDeferredPassphrase is ARMED — the flag that selects "
+          "the obfuscation arm");
+
+    std::string exported;
+    const bool ok = w.ExportMnemonic(exported);
+
+    CHECK(ok, "LOAD-BEARING: exportmnemonic SUCCEEDS — the master-key arm is reached "
+              "after the obfuscation arm fails (pre-fix: permanently false)");
+    CHECK(exported == legacy.mnemonic,
+          "LOAD-BEARING: and it returns the CORRECT phrase, not a different one");
+
+    std::remove(path.c_str());
+}
+
+// ---------------------------------------------------------------------------
+// CRITERION 2 IS LOAD-BEARING — and this is the test that proves it.
+//
+// READ THIS BEFORE ASSUMING IT IS A RED-ON-MAIN ARM: IT IS NOT. It passes on main
+// (the obfuscation decrypt fails, export returns false) and it passes after the
+// complete fix (the master arm's Validate gate refuses the garbage). It fails on
+// exactly ONE tree: the one where criterion 1 was applied and criterion 2 was
+// forgotten — which is the tree a careless version of this fix would produce.
+//
+// WHY THAT TREE IS DANGEROUS. `VerifyRecordMAC` returns `!isV7` when the MAC is
+// empty, so on a v6 wallet an empty mnemonic MAC PASSES it — and the master-key
+// arm then assigns straight to the caller's output with no syntactic check at all.
+// Falling through without adding a gate therefore hands back garbage whenever the
+// master-key decrypt happens to unpad cleanly (0.3825%, measured), reopening the
+// shipped HIGH-1 guarantee that export refuses a tampered phrase.
+//
+// The fixture CONSTRUCTS that 0.3825% event rather than waiting for it, and fails
+// to build if it cannot — so this test can never pass vacuously.
+// ---------------------------------------------------------------------------
+static void Test_ExportMnemonic_FallThroughMustStillValidate() {
+    std::cout << COLOR_BLUE "\n[Test 2e-7] exportmnemonic: the fall-through must NOT hand back garbage\n" COLOR_RESET;
+
+    const std::string path = "export_fallthrough_garbage.dat";
+    const std::string pass = "ExportGarbage!2026";
+    std::remove(path.c_str());
+
+    LegacyV6Result legacy;
+    const bool built = BuildLegacyV6Wallet(path, pass, legacy,
+                                           /*mnemonicPlaintextOverride=*/"",
+                                           /*encryptMnemonicUnderMasterKey=*/true,
+                                           /*forceArm1SpuriousAcceptance=*/false,
+                                           /*bip39Passphrase=*/kExportPP,
+                                           /*forceArm2SpuriousAcceptance=*/false,
+                                           /*forceMasterKeySpuriousAcceptance=*/true);
+    CHECK(built,
+          "PRECONDITION: constructed a mnemonic slot where the OBFUSCATION decrypt FAILS "
+          "and the MASTER-key decrypt SPURIOUSLY ACCEPTS non-BIP39 garbage");
+    if (!built) { std::remove(path.c_str()); return; }
+
+    CWallet w;
+    w.SetWalletFile(path);
+    CHECK(w.Load(path), "Loaded the constructed wallet");
+    CHECK(w.Unlock(pass), "Unlock succeeds (migration defers — recovered bytes do not verify)");
+    CHECK(FileVersion(path) == WALLET_FILE_VERSION_6,
+          "PRECONDITION: file is still v6 — which is what makes the empty MAC PASS "
+          "VerifyRecordMAC and puts the unguarded assignment in reach");
+    CHECK(w.MigrationDeferredForPassphrase(),
+          "PRECONDITION: the arm-selecting flag is ARMED");
+
+    // SENTINEL. The previous version of this assertion was VACUOUS: it handed in a
+    // buffer that started empty and then checked the buffer was empty, which is true
+    // whether or not the refusal touches it. A refusal that leaves a caller's
+    // pre-existing value in place is indistinguishable from success to any caller
+    // that reuses its string, so the only version of this check that can FAIL is one
+    // that pre-fills something the refusal must remove.
+    const std::string kSentinel = "SENTINEL-if-you-can-read-me-the-refusal-did-not-clear-the-buffer";
+    std::string exported = kSentinel;
+    const bool ok = w.ExportMnemonic(exported);
+
+    CHECK(!ok,
+          "LOAD-BEARING (criterion 2): export REFUSES — the fall-through reached the "
+          "master-key arm, which accepted garbage, and the Validate gate rejected it");
+    CHECK(exported != kSentinel,
+          "LOAD-BEARING: the refusal CLEARED the caller's buffer — the sentinel is gone "
+          "(the previous assertion could not have caught this: it checked an empty "
+          "buffer was empty)");
+    CHECK(exported.empty(),
+          "LOAD-BEARING: and no garbage was written into the caller's output buffer");
+    CHECK(exported != legacy.mnemonic,
+          "Sanity: the real phrase was never recoverable from this constructed slot anyway");
+
+    std::remove(path.c_str());
+}
+
 static void Test_F1_MasterKeyFallbackArm() {
     std::cout << COLOR_BLUE "\n[Test 2e-3] F1 FOLD (LOW-3): master-key fallback decrypt arm reaches the identity guard\n" COLOR_RESET;
 
@@ -3792,6 +3995,46 @@ static void Test_V7PerAddressKeyMACRoundTrip() {
     }
 }
 
+
+// ---------------------------------------------------------------------------
+// DecryptMnemonic's own up-front cleanse. ExportMnemonic cleanses the caller's
+// buffer before it calls DecryptMnemonic, so no test that goes through
+// ExportMnemonic can tell whether DecryptMnemonic's cleanse is still there. This
+// calls DecryptMnemonic directly on an in-memory encrypted HD wallet (nothing is
+// read from or written to disk), once refused and once accepted, with a stale
+// value in the caller's buffer each time.
+// ---------------------------------------------------------------------------
+static void Test_DecryptMnemonic_CleansesCallerBuffer() {
+    std::cout << COLOR_BLUE "\n[Test 2f] DecryptMnemonic cleanses the caller's buffer before any exit\n" COLOR_RESET;
+
+    CWallet w;
+    std::string phrase;
+    CHECK(w.GenerateHDWallet(phrase), "PRECONDITION: HD wallet with a mnemonic");
+    CHECK(w.EncryptWallet("DecryptMnemonicCleanse!26"), "PRECONDITION: wallet encrypted");
+
+    // Accepted path, unlocked: the stale value is replaced by the real phrase.
+    {
+        std::string buf(200, 'S');
+        CHECK(LP7FailClosedTester::DecryptMnemonicDirect(w, buf),
+              "unlocked: DecryptMnemonic succeeds");
+        CHECK(buf == phrase, "unlocked: buffer holds exactly the wallet's phrase, nothing stale");
+    }
+
+    // Refused path, locked: the stale value must be cleansed and cleared.
+    w.Lock();
+    std::string buf(200, 'S');          // longer than SSO, so it lives on the heap
+    buf.reserve(256);
+    const char* p = buf.data();
+    const size_t n = buf.size();
+    CHECK(!LP7FailClosedTester::DecryptMnemonicDirect(w, buf),
+          "locked: DecryptMnemonic refuses");
+    CHECK(buf.empty(), "LOAD-BEARING: refusal cleared the caller's buffer");
+    CHECK(buf.data() == p && buf.capacity() >= n,
+          "PRECONDITION: the allocation did not move, so the byte check below is meaningful");
+    bool allZero = true;
+    for (size_t i = 0; i < n; i++) if (p[i] != 0) allZero = false;
+    CHECK(allZero, "LOAD-BEARING: the cleared bytes were overwritten, not just dropped");
+}
 int main() {
     std::cout << COLOR_BLUE "==== LP-7 wallet encryption-at-rest tests ====" COLOR_RESET "\n";
 
@@ -3799,6 +4042,9 @@ int main() {
     Test_Migration();
     Test_F1_AbortOnInvalidMnemonic();
     Test_F1_AbortOnValidButWrongMnemonic();          // MED-1: valid-but-wrong, migration path
+    Test_ExportMnemonic_MasterKeyArmIsUnreachable();   // arm selected by a flag, no fall-through
+    Test_ExportMnemonic_FallThroughMustStillValidate();  // the fall-through must still Validate
+    Test_DecryptMnemonic_CleansesCallerBuffer();         // DecryptMnemonic's own cleanse
     Test_F1_MasterKeyFallbackArm();                  // LOW-3: master-key fallback decrypt arm
     Test_LP7_WrongKeyAcceptanceKAT();                     // frozen premise: a wrong-key PKCS#7 decrypt IS accepted
     Test_LP7_Arm1SpuriousAcceptanceDoesNotPreemptArm2();

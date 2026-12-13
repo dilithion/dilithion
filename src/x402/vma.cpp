@@ -3,6 +3,7 @@
 
 #include <x402/vma.h>
 #include <primitives/transaction.h>
+#include <net/net.h>   // AnnounceTransactionToPeers
 #include <node/utxo_set.h>
 #include <node/mempool.h>
 #include <consensus/chain.h>
@@ -168,6 +169,9 @@ bool CVerifiedMempoolAcceptance::SettlePayment(const std::string& rawTxHex,
         return true;
     }
 
+    // Announce to peers now, as the wallet send does (the rebroadcast loop is only the backstop).
+    AnnounceLocalTransaction(txRef->GetHash());
+
     result.success = true;
     result.confirmations = 0;
     return true;
@@ -253,6 +257,12 @@ bool CVerifiedMempoolAcceptance::CheckMempoolConflicts(const CTransaction& tx,
                                                         std::string& error) {
     if (!m_mempool) {
         return true;  // No mempool = no conflicts
+    }
+
+    // A transaction already in the pool is not in conflict with itself: its own inputs are the pool's spent
+    // outpoints, and a retried settle of it is answered by SettlePayment's "already in the pool" branch.
+    if (m_mempool->Exists(tx.GetHash())) {
+        return true;
     }
 
     // Check each input against mempool's spent outpoints

@@ -5,15 +5,24 @@
 #include <string>
 #include <vector>
 #include <uint256.h>
+#include <consensus/params.h>
 
 namespace Dilithion {
 
-enum Network {
+// Fixed underlying type (panel LF-13, 2026-10-08): without one an unscoped
+// enum's valid values are only 0..3, so the fail-closed "network identity
+// matches none" control (ValidateActivationHeights, exactly one) could only be
+// reached through undefined behaviour (UBSan: load of value 7). With `: int`
+// every int is a valid Network and an identity outside the four is a value the
+// checks see. Network is never serialised or persisted (only compared), and
+// its size is unchanged (pinned below).
+enum Network : int {
     MAINNET,
     TESTNET,
     DILV,       // DilV: VDF distribution payment chain
     REGTEST     // Phase 5: regression-test mode for byte-equivalence integration tests
 };
+static_assert(sizeof(Network) == sizeof(int), "Network's size must not change (LF-13)");
 
 /**
  * MAINNET SECURITY: Blockchain Checkpoint
@@ -98,6 +107,103 @@ public:
     // Updated with each release as chain grows.
     // 0 = validate everything (no optimization)
     int dfmpAssumeValidHeight;
+
+    // ------------------------------------------------------------------------
+    // nBits CONNECT-INVARIANT ACTIVATION HEIGHT
+    // ------------------------------------------------------------------------
+    // At and above this height, CChainState::ConnectTip enforces, for EVERY
+    // connect (first arrival, reorg, fork activation, rollback-reconnect):
+    //
+    //     block.nBits == GetNextWorkRequired(pindex->pprev, block.nTime)
+    //
+    // This is the only check that bounds nBits from the HARD side. nChainWork
+    // is derived from nBits, so without it an over-hard nBits inflates a fork's
+    // chainwork and can win fork choice — and before this fold a VDF block two
+    // or more deep on a fork received NO nBits validation at all (the arrival
+    // seams gate their equality check on parentOnActiveChain, and ConnectTip's
+    // CheckProofOfWorkDFMP call sits inside `if (!skipValidation)`).
+    //
+    // <= 0 disables the invariant. It MUST stay disabled — or be set above the
+    // last divergence — on any network where the shipped difficulty algorithm
+    // does NOT reproduce every canonical block's nBits, because enforcing it
+    // over such history is a chain split. Each network's value below is backed
+    // by a full read-only re-walk of the live chain (see the round-2c fold
+    // record for exact ranges and mismatch counts); do NOT lower one without
+    // repeating that walk.
+    int nBitsConnectInvariantHeight = 0;
+
+    // ------------------------------------------------------------------------
+    // v4.6.0 ACTIVATION HEIGHT: one height per chain for the v4.6.0
+    // tightenings (D-DIL-2026-09-24-7; predicate in consensus/activation.h).
+    // ------------------------------------------------------------------------
+    // At and above this height the v4.6.0 connect-time tightenings are
+    // consensus on every connect path: transaction version range, both BIP-68
+    // arms, height-type nLockTime finality and the full coinbase check (dev
+    // outputs) at connect; on DIL also the C-3 heat math and the connect-time
+    // nBits equality (the coupled heights below). Below it each of those
+    // seams judges exactly as v4.5.2 did, so a block the not-yet-upgraded
+    // network accepts is accepted here too. Mempool, relay, RPC submission
+    // and block templates apply the full rules at EVERY height and never read
+    // this field. One exception: coinbase maturity (coinbaseMaturityV460) is
+    // read by every seam, policy included, through CoinbaseMaturityForCoin(). NOT gated (active from release): coinbase form
+    // (D-DIL-2026-09-26-4 item 2) and the proof-of-work-validity rules,
+    // including the powLimit bound (IsValidPoWTarget; v4.5.3 parity).
+    //
+    // Coupled heights, refused at startup when they disagree
+    // (ValidateActivationHeights below): on DIL, dfmpOverflowFixActivationHeight
+    // and nBitsConnectInvariantHeight equal this value, so a re-pin moves one
+    // number.
+    //
+    // A released height can move only by shipping another release before it.
+    // scripts/check_activation_runway.py fails the tag when a height leaves
+    // fewer than 28 days of runway at the measured block rate.
+    int v460ActivationHeight = 0;
+
+    // Script Assume-Valid Height (ML-DSA spend-signature skip during IBD)
+    // DELIBERATELY SEPARATE from dfmpAssumeValidHeight (decoupling).
+    // Gates ONLY the expensive ML-DSA signature step on the connect path (see
+    // ConnectPathVerifyScripts / ConnectPathMaySkipScriptVerify in
+    // consensus/connect_checks.h). dfmpAssumeValidHeight, by contrast, gates the
+    // DFMP/MIK/cooldown/DNA skip and can only be raised (never zeroed) on the live
+    // chains — so reusing it for the signature gate would make "verify signatures
+    // from block 1" and "skip MIK for bypassed history" unsatisfiable from one knob.
+    // Default 0 on EVERY network and EVERY relaunch => every block verifies ML-DSA
+    // signatures from height 1 (closes the relaunch-IBD theft window AND the
+    // synced-vs-IBD consensus partition). May ONLY ever be set > 0 together with a
+    // hash-anchored checkpoint at that exact height (Bitcoin-Core assumevalid
+    // semantics); raising dfmpAssumeValidHeight must NEVER disable signatures.
+    int scriptAssumeValidHeight = 0;
+
+    // VDF Assume-Valid Height (Wesolowski VDF-proof verification skip during IBD)
+    // DEDICATED knob, INDEPENDENT of both dfmpAssumeValidHeight and
+    // scriptAssumeValidHeight. Gates ONLY the ~44 ms/block CheckVDFProof call on
+    // the connect path (see ConnectPathVerifyVDF / ConnectPathMaySkipVDFVerify in
+    // consensus/connect_checks.h). Default 0 on EVERY network and EVERY relaunch
+    // => every v4 block's VDF proof (Wesolowski proof + coinbase commitment) is
+    // verified from height 1, so the proof is required on every connect path. The skip fires only when this is > 0 AND the
+    // block is at/below it AND the node is still in IBD — a tip/reorg block is
+    // NEVER skipped. May ONLY be set > 0 alongside a hash-anchored checkpoint at
+    // that exact height (Bitcoin-Core assumevalid semantics).
+    int vdfAssumeValidHeight = 0;
+
+    // VDF coinbase MIK-signature enforcement height (LP-10, ported into the
+    // tri-state connect seam 2026-09-13 under D-DIL-2026-09-13:
+    // the capability is kept rather than dropped with LP-10's proof gate).
+    //
+    // ⛔ DEFAULT 999999999 = OFF ON EVERY NETWORK, DELIBERATELY. Turning this on
+    // is a CONNECT-TIME RULE APPLIED OVER EXISTING HISTORY, and this project has
+    // already been bitten by exactly that: LP-10's own replay measured MIK
+    // fail-open on 5.39%-9.16% of stored DilV blocks (106 identities never
+    // verified), and the "verify from height 1" plan was struck on 2026-09-10
+    // after a replay showed it would halt a fresh sync.
+    //
+    // So: DO NOT raise this without replaying 100% of stored blocks for BOTH
+    // chains at the candidate height first, and anchoring it the way
+    // vdfAssumeValidHeight is anchored. Until then the code is present,
+    // reviewable and testable, and enforces nothing — which is exactly the
+    // state main shipped it in, now expressed in the tri-state seam instead of
+    // a bool that stamped nStatus at the call site.
+    int vdfMIKSigEnforcementHeight = 999999999;
 
     // DFMP v3.0 Activation Height
     // Before this height: DFMP v2.0 rules (20-block free tier, 3.0x maturity, no payout heat)
@@ -204,20 +310,6 @@ public:
     int vdfExclusiveHeight;
     uint64_t vdfIterations;
 
-    // LP-10 (CRITICAL/incident): VDF Wesolowski proof + coinbase MIK signature
-    // enforcement on the production connect path (ConnectTip). Before this
-    // height: blocks are grandfathered (the existing chain is NOT retroactively
-    // re-verified). At/above this height: every VDF block must carry a valid
-    // Wesolowski proof (CheckVDFProof) AND a valid coinbase MIK Dilithium
-    // signature, or it is rejected (BLOCK_FAILED_VALID).
-    //
-    // HARD FORK — all nodes must upgrade before this height or they will fork
-    // off. Will picks the real activation height at deploy; it MUST be strictly
-    // above the current live tip so activation cannot reject the existing chain.
-    //
-    // 999999999 = PLACEHOLDER sentinel / disabled (ships OFF — build is safe).
-    int vdfProofEnforcementHeight;
-
     // VDF Distribution parameters
     // vdfLotteryActivationHeight: Height at which "lowest output wins" activates
     // vdfLotteryGracePeriod: Seconds after first block at a height during which
@@ -315,7 +407,7 @@ public:
     // 60 = mainnet default (1 block of cooldown drains per 60 seconds wall-clock).
     // Smaller = faster recovery but more attack-permissive for slow chains.
     // Larger = slower recovery but more conservative attack rate cap.
-    // See c:\tmp\v4_2_cooldown_sensitivity.py for the sensitivity table.
+    // See the v4.2 cooldown sensitivity analysis (internal) for the sensitivity table.
     int cooldownTimeDecaySeconds{60};
 
     // v4.1 deterministic snapshot: number of distinct MIK identities that
@@ -343,11 +435,37 @@ public:
     // 999999999 = disabled
     int stabilizationForkHeight;
 
-    // Per-MIK window cap: max blocks a single MIK can mine in a rolling window.
-    // Prevents one miner (or Sybil identity) from taking >5% of blocks.
-    // 0 = disabled
-    int mikWindowCapWindow;           // Rolling window size in blocks (480 = ~6h at 45s)
-    int mikWindowCapFloor;            // Max blocks per MIK per window (24 = 5% of 480)
+    // Per-MIK window cap.
+    //
+    // mikWindowCapFloor is the cap: a non-escape block is rejected when its
+    // MIK already holds this many blocks in the counted window. 0 = disabled.
+    //
+    // mikWindowCapWindow is read ONLY by the legacy tracker path (networks
+    // with vdfWindowCapLookback == 0, i.e. Testnet). It never counted the
+    // window it names: the tracker keeps vdfCooldownActiveWindow heights, so
+    // the query covered at most that many. Networks on the chain-derived rule
+    // set it to 0.
+    //
+    // The cap keys on the CLAIMED coinbase MIK, which the connect path does
+    // not authenticate (vdfMIKSigEnforcementHeight; CON-17, CON-24): it bounds
+    // how often one claimed identity appears and is not a Sybil defence.
+    int mikWindowCapWindow;
+    int mikWindowCapFloor;
+
+    // Chain-derived window-cap / cooldown / consecutive rules
+    // (consensus/vdf_window_rules.h, D-DIL-2026-09-24-4). 0 = the network does
+    // not run them: DIL mainnet has no VDF blocks, and Testnet keeps its
+    // tracker-based legacy path unchanged.
+    //
+    // vdfWindowCapLookback: CONSENSUS lookback for both the cap count and the
+    //   active-miner count (DilV and regtest: 140 = 200 - MAX_REORG_DEPTH).
+    // vdfProductionCapLookback / vdfProductionActiveLookback: the local
+    //   miner's PRODUCTION POLICY (not consensus) — today's direct-extension
+    //   view, cap over 200 ancestors and active count over 199, so an upgraded
+    //   miner only produces blocks not-yet-upgraded nodes accept.
+    int vdfWindowCapLookback{0};
+    int vdfProductionCapLookback{0};
+    int vdfProductionActiveLookback{0};
 
     // Liveness escape: if no block for this many seconds, cap is suspended.
     // Prevents deadlock when all eligible miners are capped.
@@ -362,10 +480,19 @@ public:
     int minBlockTimestampGap;
     int minBlockTimestampGapHeight;    // Activation height for the gap rule (0 = from genesis)
 
-    // Coinbase maturity (blocks before mining rewards are spendable)
-    // DIL mainnet/testnet: 100 (PoW reorg safety)
-    // DilV: 6 (VDF is deterministic/sequential — reorgs are virtually impossible)
+    // Coinbase maturity (blocks before mining rewards are spendable).
+    // The value depends on the height at which the coin was created:
+    //   coinbaseMaturity     - coins created BELOW v460ActivationHeight (legacy).
+    //                          DIL mainnet/testnet/regtest: 100. DilV: 6, kept
+    //                          for pre-activation coins only.
+    //   coinbaseMaturityV460 - coins created AT OR ABOVE v460ActivationHeight.
+    //                          100 on every chain, so a reward cannot be spent
+    //                          before it is deeper than the automatic reorg cap
+    //                          (Consensus::MAX_REORG_DEPTH). Checked at startup
+    //                          by ValidateActivationHeights.
+    // Read both through CoinbaseMaturityForCoin() (consensus/activation.h).
     int coinbaseMaturity{100};
+    int coinbaseMaturityV460{100};
 
     // Script V2 activation height
     // Before this height: Only standard P2PKH scripts are accepted
@@ -610,6 +737,274 @@ public:
             }
         }
         return highest;
+    }
+
+    /**
+     * True iff a hash-anchored checkpoint exists at EXACTLY this height.
+     *
+     * Distinct from GetLastCheckpoint (at-or-before) and CheckpointCheck
+     * (hash match at height) — this asks only "is this exact height pinned?".
+     */
+    bool HasCheckpointAtHeight(int height) const {
+        for (const auto& cp : checkpoints) {
+            if (cp.nHeight == height) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * LOW-1 (VDF connect-path re-review) — config-hazard guard.
+     *
+     * An assume-valid height > 0 that is NOT pinned by a hash-anchored
+     * checkpoint at that EXACT height is a theft window: at/below the boundary,
+     * a node still in IBD skips the corresponding verify (ML-DSA signatures for
+     * scriptAssumeValidHeight, the Wesolowski VDF proof for vdfAssumeValidHeight),
+     * so a forged historical block below an unpinned boundary would be accepted.
+     * Bitcoin-Core assume-valid semantics require the boundary to sit under a
+     * checkpoint the attacker cannot rewrite. Both knobs default to 0 on every
+     * network and relaunch (skip unreachable), so this guard is inert today; it
+     * fails loud the moment someone raises a boundary without pairing a
+     * checkpoint.
+     *
+     * ADDS a third, weaker rule for
+     * dfmpAssumeValidHeight. It is deliberately NOT the exact-height rule above
+     * — the DFMP knob gates a penalty/identity-check skip, not a
+     * signature/proof skip, and its anchoring predicate
+     * (CChainState::IsCheckpointAnchored) asks for the LOWEST checkpoint at
+     * height >= the block's height. So the requirement is COVERAGE: the highest
+     * shipped checkpoint must be at or above the assume-valid boundary.
+     * Otherwise blocks in the band (highest checkpoint, AVH] can never be
+     * proven anchored, and a synced node re-connecting that canonical history
+     * runs identity-DB/tracker-dependent checks the network never enforced on
+     * it — the exact false-reject class F2 reported (testnet shipped AVH 86,850
+     * against a highest checkpoint of 86,000: an 850-block dead zone).
+     *
+     * @param error set to a human-readable reason when the config is unsafe
+     * @return true if the assume-valid configuration is safe
+     */
+    bool ValidateAssumeValidCheckpoints(std::string& error) const {
+        if (scriptAssumeValidHeight > 0 &&
+            !HasCheckpointAtHeight(scriptAssumeValidHeight)) {
+            error = "scriptAssumeValidHeight=" +
+                    std::to_string(scriptAssumeValidHeight) +
+                    " has no hash-anchored checkpoint at that exact height "
+                    "(unpinned assume-valid boundary is a signature-skip theft window)";
+            return false;
+        }
+        if (vdfAssumeValidHeight > 0 &&
+            !HasCheckpointAtHeight(vdfAssumeValidHeight)) {
+            error = "vdfAssumeValidHeight=" +
+                    std::to_string(vdfAssumeValidHeight) +
+                    " has no hash-anchored checkpoint at that exact height "
+                    "(unpinned assume-valid boundary is a VDF-proof-skip theft window)";
+            return false;
+        }
+        // DFMP assume-valid COVERAGE rule.
+        if (dfmpAssumeValidHeight > 0 &&
+            GetHighestCheckpointHeight() < dfmpAssumeValidHeight) {
+            error = "dfmpAssumeValidHeight=" +
+                    std::to_string(dfmpAssumeValidHeight) +
+                    " exceeds the highest shipped checkpoint (" +
+                    std::to_string(GetHighestCheckpointHeight()) +
+                    ") — blocks in that band can never be proven "
+                    "checkpoint-anchored, so a synced node runs identity-dependent "
+                    "DFMP checks on canonical history the network never enforced "
+                    "them on (false-reject window)";
+            return false;
+        }
+        return true;
+    }
+
+    /**
+     * The "never activates" sentinel for every height-style activation member
+     * (the 999999999 written throughout chainparams.cpp). Named once so a test
+     * can assert "deliberately disabled" without duplicating the literal.
+     */
+    static constexpr int kActivationDisabledHeight = 999999999;
+
+    /**
+     * Design-time tips: each chain's tip when the v4.6.0 rules were decided
+     * (D-DIL-2026-09-24-7), measured 2026-09-23 22:40Z (activation proposal
+     * section 3.1, re-pin rule, from REPIN section 2 [M]). Every block at or
+     * below it was mined before those rules existed, so
+     * ValidateActivationHeights refuses an activation height at or below it:
+     * a bad cut must never activate tier G over history.
+     */
+    static constexpr int kDilMainnetV460DesignTipHeight = 99746;
+    static constexpr int kDilVV460DesignTipHeight = 265361;
+    // On DIL the connect-time nBits equality is coupled to the activation
+    // height and must never apply below the ASERT-v2 re-anchor (24,500); the
+    // DIL design-tip floor implies that bound.
+    static_assert(kDilMainnetV460DesignTipHeight >= 24500,
+                  "the DIL activation floor must stay above the ASERT-v2 re-anchor (24,500)");
+
+    /**
+     * Startup self-check for the v4.6.0 activation height and the heights
+     * coupled to it (see v460ActivationHeight). One height per chain: a re-pin
+     * that moves one member of a coupled set without the others is refused
+     * here, before any block is judged.
+     *
+     *  - Every network: v460ActivationHeight >= 0.
+     *  - DIL mainnet: v460ActivationHeight > 99,746, the DIL design-time tip
+     *    (kDilMainnetV460DesignTipHeight); dfmpOverflowFixActivationHeight ==
+     *    v460ActivationHeight and nBitsConnectInvariantHeight ==
+     *    v460ActivationHeight (the C-3 heat math and the connect-time nBits
+     *    equality are tier-G rules on DIL). The floor also keeps the equality
+     *    above the ASERT-v2 re-anchor (24,500: canonical history below 24,476
+     *    carries 25 nBits the retarget rule does not reproduce).
+     *  - DilV: nBitsConnectInvariantHeight == 1 (the fixed-nBits rule is a
+     *    proof-of-work-validity rule, active from release, not gated),
+     *    v460ActivationHeight > 265,361, the DilV design-time tip
+     *    (kDilVV460DesignTipHeight), and dfmpOverflowFixActivationHeight ==
+     *    v460ActivationHeight (panel LF-12: deployed v4.5.x has C-3 OFF on
+     *    DilV, so it must not activate behind the tip).
+     *  - Testnet (a DIL-family chain): dfmpOverflowFixActivationHeight ==
+     *    v460ActivationHeight, as on DIL mainnet, and
+     *    nBitsConnectInvariantHeight == 0: fPowAllowMinDifficultyBlocks makes
+     *    the retarget equality not the testnet rule.
+     *  - Regtest (a VDF chain, like DilV): nBitsConnectInvariantHeight == 1.
+     *  - Exactly one network: IsMainnet / IsTestnet / IsDilV / IsRegtest each
+     *    compare the ONE `network` field with a distinct enumerator, so at
+     *    most one holds; a value outside the enum (none holds) is refused.
+     *
+     * Fold round 3 (P4) added the last four bullets: before it Testnet and
+     * Regtest got only the >= 0 floor, so a one-sided re-pin there started.
+     * Fold round 4 replaced DIL's >= 24,500 floor with the design-tip floor:
+     * before it a coupled DIL re-pin into 24,500..99,746 started and applied
+     * tier G to history.
+     *
+     * DESIGN FLOORS ARE NOT RUNWAY CHECKS (panel R2). The floors above are the
+     * design-time tips, fixed when the rules were decided; they prove only that
+     * no shipped height activates over blocks mined before the rules existed.
+     * They do NOT prove the height is still ahead of the LIVE tip: the DilV
+     * floor is 265,361 while the DilV tip was 269,509 on 2026-10-07, so a DilV
+     * height in 265,362..269,509 passes here and would still activate behind
+     * the chain. A startup check cannot know the live tip of a network it has
+     * not synced, so the runway check (height minus live tip, per chain) is a
+     * release-cut gate (activation proposal section 10), done by hand against
+     * live RPC at the cut, not here. Heights remain PROPOSED until the release cut.
+     *
+     * @param error set to a human-readable reason on failure
+     * @return true iff the coupled set is consistent
+     */
+    bool ValidateActivationHeights(std::string& error) const {
+        if (v460ActivationHeight < 0) {
+            error = "v460ActivationHeight=" + std::to_string(v460ActivationHeight) +
+                    " is negative";
+            return false;
+        }
+        // F-08 at runtime: the post-activation coinbase maturity must be at
+        // least the automatic reorg cap, must never loosen the legacy value,
+        // and both values must be positive. The legacy DilV value (6, below
+        // the cap) is not refused: it applies only to coins created below
+        // v460ActivationHeight.
+        if (coinbaseMaturityV460 < static_cast<int>(Consensus::MAX_REORG_DEPTH)) {
+            error = "F-08: coinbaseMaturityV460=" + std::to_string(coinbaseMaturityV460) +
+                    " is below MAX_REORG_DEPTH=" +
+                    std::to_string(static_cast<int>(Consensus::MAX_REORG_DEPTH)) +
+                    " (a reorg could un-spend a matured coinbase)";
+            return false;
+        }
+        if (coinbaseMaturityV460 < coinbaseMaturity) {
+            error = "coinbaseMaturityV460=" + std::to_string(coinbaseMaturityV460) +
+                    " is below coinbaseMaturity=" + std::to_string(coinbaseMaturity) +
+                    " (the change never loosens a chain)";
+            return false;
+        }
+        if (coinbaseMaturity < 1 || coinbaseMaturityV460 < 1) {
+            error = "coinbase maturity must be positive (coinbaseMaturity=" +
+                    std::to_string(coinbaseMaturity) + ", coinbaseMaturityV460=" +
+                    std::to_string(coinbaseMaturityV460) + ")";
+            return false;
+        }
+        const int networksMatched = static_cast<int>(IsMainnet()) + static_cast<int>(IsTestnet()) +
+                                    static_cast<int>(IsDilV()) + static_cast<int>(IsRegtest());
+        if (networksMatched != 1) {
+            error = "network identity " + std::to_string(static_cast<int>(network)) +
+                    " matches " + std::to_string(networksMatched) +
+                    " of mainnet/testnet/dilv/regtest (must be exactly one)";
+            return false;
+        }
+        if (IsMainnet()) {
+            if (v460ActivationHeight <= kDilMainnetV460DesignTipHeight) {
+                error = "DIL v460ActivationHeight=" + std::to_string(v460ActivationHeight) +
+                        " is at or below 99,746, the DIL tip when the v4.6.0 rules were "
+                        "decided (it would judge history mined before them)";
+                return false;
+            }
+            if (dfmpOverflowFixActivationHeight != v460ActivationHeight) {
+                error = "DIL dfmpOverflowFixActivationHeight=" +
+                        std::to_string(dfmpOverflowFixActivationHeight) +
+                        " != v460ActivationHeight=" + std::to_string(v460ActivationHeight) +
+                        " (coupled: one activation height per chain)";
+                return false;
+            }
+            if (nBitsConnectInvariantHeight != v460ActivationHeight) {
+                error = "DIL nBitsConnectInvariantHeight=" +
+                        std::to_string(nBitsConnectInvariantHeight) +
+                        " != v460ActivationHeight=" + std::to_string(v460ActivationHeight) +
+                        " (coupled: one activation height per chain)";
+                return false;
+            }
+        }
+        if (IsDilV()) {
+            if (nBitsConnectInvariantHeight != 1) {
+                error = "DilV nBitsConnectInvariantHeight=" +
+                        std::to_string(nBitsConnectInvariantHeight) +
+                        " != 1 (the fixed-nBits rule is active from release, not gated)";
+                return false;
+            }
+            if (v460ActivationHeight <= kDilVV460DesignTipHeight) {
+                error = "DilV v460ActivationHeight=" + std::to_string(v460ActivationHeight) +
+                        " is at or below 265,361, the DilV tip when the v4.6.0 rules were "
+                        "decided (it would judge history mined before them)";
+                return false;
+            }
+            if (dfmpOverflowFixActivationHeight != v460ActivationHeight) {
+                error = "DilV dfmpOverflowFixActivationHeight=" +
+                        std::to_string(dfmpOverflowFixActivationHeight) +
+                        " != v460ActivationHeight=" + std::to_string(v460ActivationHeight) +
+                        " (coupled: one activation height per chain)";
+                return false;
+            }
+        }
+        if (IsTestnet()) {
+            if (dfmpOverflowFixActivationHeight != v460ActivationHeight) {
+                error = "Testnet dfmpOverflowFixActivationHeight=" +
+                        std::to_string(dfmpOverflowFixActivationHeight) +
+                        " != v460ActivationHeight=" + std::to_string(v460ActivationHeight) +
+                        " (coupled: one activation height per chain)";
+                return false;
+            }
+            if (nBitsConnectInvariantHeight != 0) {
+                error = "Testnet nBitsConnectInvariantHeight=" +
+                        std::to_string(nBitsConnectInvariantHeight) +
+                        " != 0 (min-difficulty blocks: the retarget equality is not the testnet rule)";
+                return false;
+            }
+        }
+        if (IsRegtest() && nBitsConnectInvariantHeight != 1) {
+            error = "Regtest nBitsConnectInvariantHeight=" +
+                    std::to_string(nBitsConnectInvariantHeight) +
+                    " != 1 (a VDF chain: the fixed-nBits rule applies from block 1)";
+            return false;
+        }
+        return true;
+    }
+
+    /**
+     * Whether the connect-time nBits equality (block.nBits ==
+     * GetNextWorkRequired(prev, nTime); tier G7 on DIL, the fixed-nBits rule on
+     * DilV and regtest) is judged at nHeight. The ONE predicate for every seam
+     * that judges it: ConnectTip's work belt (consensus/chain.cpp) and the
+     * fork-recovery backing-block verifier (node/ibd_coordinator.cpp), which
+     * STAMPS BLOCK_FAILED_VALID and so must never judge a block that connect
+     * accepts (fold round 3, P2). <= 0 = never (testnet).
+     */
+    bool NBitsConnectEqualityInForce(int nHeight) const {
+        return nBitsConnectInvariantHeight > 0 && nHeight >= nBitsConnectInvariantHeight;
     }
 };
 

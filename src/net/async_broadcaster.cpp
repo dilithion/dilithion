@@ -7,6 +7,7 @@
 #include <net/connman.h>  // Phase 5: CConnman
 #include <net/protocol.h>
 #include <util/logging.h>  // For g_verbose flag
+#include <util/live_thread_count.h>
 #include <iostream>
 #include <chrono>
 
@@ -62,17 +63,40 @@ void CAsyncBroadcaster::Stop() {
         return;
     }
 
+    // v4.6.0 lane E: whether the worker was still running when this stop
+    // began (read BEFORE the flag is cleared), for the marker below.
+    const int running_at_stop = m_live_threads.load();
 
-    // Signal worker to stop
-    m_running.store(false);
+    // Signal worker to stop. v4.6.0 lane E (lost wakeup): the flag is written
+    // under m_queue_mutex, which the worker holds while it checks its wait
+    // predicate before an UNTIMED wait; the notify follows the release. An
+    // unlocked store + notify could land between the check and the wait and
+    // be lost, and the join below never returned.
+    {
+        std::lock_guard<std::mutex> lock(m_queue_mutex);
+        m_running.store(false);
+    }
 
     // Wake up worker thread
     m_queue_cv.notify_all();
 
     // Wait for worker to finish
+    // VEU fold 1: J is COUNTED from the join that ran (it used to be the
+    // literal "1 joined"), and N is whether a worker had been spawned.
+    const int spawned = m_worker.joinable() ? 1 : 0;
+    int joined = 0;
     if (m_worker.joinable()) {
         m_worker.join();
+        ++joined;
     }
+    // v4.6.0 lane E: a COMPLETION marker -- the worker (a CNode* holder)
+    // has exited. The unwind-order arm (scripts/shutdown_unwind_order_test.sh)
+    // asserts it precedes the CNode free (a stage-entry line would not),
+    // that the worker was running when the stop began, and J == N.
+    try {
+        LogPrintf(ALL, INFO, "[Shutdown] joined: async broadcaster worker (%d joined, %d spawned, %d running when the stop began)",
+                  joined, spawned, running_at_stop);
+    } catch (...) {}
 
     // Clear any remaining tasks
     {
@@ -135,6 +159,7 @@ bool CAsyncBroadcaster::QueueBroadcast(const CNetMessage& message,
 
 // Queue a block broadcast (convenience wrapper for high-priority INV)
 bool CAsyncBroadcaster::BroadcastBlock(const uint256& hash, const std::vector<int>& peer_ids) {
+    if (s_mute_block_announce.load(std::memory_order_relaxed)) return true;  // regtest mute: announced to nobody
     // Create CInv for block
     NetProtocol::CInv block_inv(NetProtocol::MSG_BLOCK_INV, hash);
 
@@ -150,6 +175,7 @@ bool CAsyncBroadcaster::BroadcastBlock(const uint256& hash, const std::vector<in
 
 // BIP 130: Queue a block broadcast with HEADERS vs INV routing by peer preference
 bool CAsyncBroadcaster::BroadcastBlock(const uint256& hash, const CBlockHeader& header, const std::vector<int>& peer_ids) {
+    if (s_mute_block_announce.load(std::memory_order_relaxed)) return true;  // regtest mute: announced to nobody
     if (!m_connman) {
         std::cerr << "[AsyncBroadcaster] No connection manager for BIP 130 routing" << std::endl;
         return false;
@@ -166,7 +192,7 @@ bool CAsyncBroadcaster::BroadcastBlock(const uint256& hash, const CBlockHeader& 
     std::vector<int> inv_peers;      // Peers who want INV (fPreferHeaders = false)
 
     for (int peer_id : peer_ids) {
-        CNode* pnode = m_connman->GetNode(peer_id);
+        CNodeRef pnode = m_connman->GetNode(peer_id);
         if (pnode && !pnode->fDisconnect.load()) {
             if (pnode->fPreferHeaders.load()) {
                 headers_peers.push_back(peer_id);
@@ -210,6 +236,7 @@ bool CAsyncBroadcaster::BroadcastBlock(const uint256& hash, const CBlockHeader& 
 
 // BIP 152: Queue a block broadcast with compact blocks to high-bandwidth peers
 bool CAsyncBroadcaster::BroadcastBlock(const uint256& hash, const CBlock& block, const std::vector<int>& peer_ids) {
+    if (s_mute_block_announce.load(std::memory_order_relaxed)) return true;  // regtest mute: announced to nobody
     if (!m_connman) {
         std::cerr << "[AsyncBroadcaster] No connection manager for BIP 152 routing" << std::endl;
         return false;
@@ -229,25 +256,51 @@ bool CAsyncBroadcaster::BroadcastBlock(const uint256& hash, const CBlock& block,
     std::vector<int> headers_peers;      // Peers who want HEADERS (BIP 130)
     std::vector<int> inv_peers;          // Peers who want INV
 
+    // This overload runs on a BlocksWorkerThread (ProcessNewBlock,
+    // block_processing.cpp:2536/2601), after ThreadMessageHandler has released
+    // its batch pins, so a raw GetNode() pointer could be freed by DisconnectNodes
+    // between the lookup and the loads below. Read the flags with the node pinned.
     for (int peer_id : peer_ids) {
-        CNode* pnode = m_connman->GetNode(peer_id);
-        if (pnode && !pnode->fDisconnect.load()) {
-            if (pnode->fSupportsCompactBlocks.load() && pnode->fHighBandwidth.load()) {
+        m_connman->WithPinnedNode(peer_id, [&](CNode& node) {
+            if (node.fDisconnect.load()) return;
+            if (node.fSupportsCompactBlocks.load() && node.fHighBandwidth.load()) {
                 cmpctblock_peers.push_back(peer_id);
-            } else if (pnode->fPreferHeaders.load() || pnode->fSupportsCompactBlocks.load()) {
+            } else if (node.fPreferHeaders.load() || node.fSupportsCompactBlocks.load()) {
                 headers_peers.push_back(peer_id);
             } else {
                 inv_peers.push_back(peer_id);
             }
-        }
+        });
     }
 
     bool success = true;
 
     // Send CMPCTBLOCK to high-bandwidth compact block peers (BIP 152)
+    CBlockHeaderAndShortTxIDs cmpctblock;
     if (!cmpctblock_peers.empty()) {
         // Create compact block from full block
-        CBlockHeaderAndShortTxIDs cmpctblock(block);
+        cmpctblock = CBlockHeaderAndShortTxIDs(block);
+
+        // DECLARED DIVERGENCE FROM CORE (NETH-1 R2c). A compact block addresses its
+        // transactions by uint16 index (prefilled + short ids <= BIP152_INDEX_DOMAIN).
+        // Core's WEIGHT limit keeps every valid block under that domain; Dilithion
+        // bounds a block by BYTES (4 MiB), so a valid block of small txs (60 B:
+        // about 69,904) can hold more. Such a block is never announced as a
+        // cmpctblock (a receiver cannot index it and an honest announcer must not
+        // look malformed): these peers get HEADERS (BIP 130) and fetch the block
+        // the ordinary way. This also guarantees every getblocktxn request built
+        // from our cmpctblocks stays inside the domain.
+        const size_t cmpct_index_count = cmpctblock.prefilledtxn.size() + cmpctblock.shorttxids.size();
+        if (cmpct_index_count > NetProtocol::BIP152_INDEX_DOMAIN) {
+            std::cout << "[BIP152] Block has " << cmpct_index_count << " txs (> "
+                      << NetProtocol::BIP152_INDEX_DOMAIN << " index domain) - sending HEADERS instead of CMPCTBLOCK"
+                      << std::endl;
+            headers_peers.insert(headers_peers.end(), cmpctblock_peers.begin(), cmpctblock_peers.end());
+            cmpctblock_peers.clear();
+        }
+    }
+
+    if (!cmpctblock_peers.empty()) {
         CNetMessage cmpctblockMsg = msg_processor->CreateCmpctBlockMessage(cmpctblock);
 
         if (!QueueBroadcast(cmpctblockMsg, cmpctblock_peers, PRIORITY_HIGH)) {
@@ -310,6 +363,7 @@ CAsyncBroadcaster::Stats CAsyncBroadcaster::GetStats() const {
 
 // Worker thread main loop
 void CAsyncBroadcaster::WorkerThread() {
+    LiveThreadScope live_scope(m_live_threads);  // v4.6.0 lane E: see Stop()
 
     while (m_running.load()) {
         BroadcastTask task;
@@ -404,15 +458,16 @@ bool CAsyncBroadcaster::ProcessTask(const BroadcastTask& task) {
 
     for (int peer_id : task.peer_ids) {
         // Phase 5: Use CConnman::PushMessage instead of SendMessage
-        // PushMessage doesn't return a bool, so we check if node exists
-        CNode* pnode = m_connman->GetNode(peer_id);
-        if (pnode && !pnode->fDisconnect.load()) {
-            m_connman->PushMessage(peer_id, task.message);
+        // PushMessage returns false when it did not queue the message (the node is gone, or its
+        // send queue passed the hard cap and it is being disconnected): that is a failed send, so
+        // it must not count as a success and the retry logic must see it.
+        CNodeRef pnode = m_connman->GetNode(peer_id);
+        if (pnode && !pnode->fDisconnect.load() && m_connman->PushMessage(peer_id, task.message)) {
             success_count++;
         } else {
             fail_count++;
             std::cerr << "[AsyncBroadcaster] Failed to send to peer " << peer_id 
-                      << " (node not found or disconnected)" << std::endl;
+                      << " (node not found, disconnected, or send queue full)" << std::endl;
         }
     }
 

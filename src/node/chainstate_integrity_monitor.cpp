@@ -177,7 +177,7 @@ bool ChainstateIntegrityMonitor::ExecuteSingleCycle() {
         // because of a flaky disk, and an auto-rebuild can't fix a dying disk.
         // We NEVER write the marker or shut down for a transient/IsIOError fault.
         //
-        // extreview PR #120 B1 (Will's decision): keep tolerating, but escalate
+        // Keep tolerating, but escalate
         // a PERSISTENT fault from a per-cycle warning to a sustained, louder
         // signal so it can't scroll past an operator unnoticed. Count consecutive
         // cycles that end here; at kEscalateAfterCycles, promote to a sustained
@@ -253,14 +253,21 @@ bool ChainstateIntegrityMonitor::ExecuteSingleCycle() {
             // node shuts down — startup-integrity-check is the defense-in-depth
             // path that re-detects + re-attempts the marker on next launch.
             // Failure here adds one extra restart cycle, not a stuck loop.
-            const bool wrote = Dilithion::WriteAutoRebuildMarker(m_datadir, reason);
-            if (!wrote) {
-                std::cerr << "[CRITICAL] ChainstateIntegrityMonitor: auto_rebuild marker "
-                          << "write FAILED (datadir='" << m_datadir << "'). Forcing "
-                          << "shutdown anyway — startup-integrity-check on next launch "
-                          << "will re-detect and re-attempt the marker write."
-                          << std::endl;
-            }
+            // ⚠️ CON-11 (2026-09-09): this used to write the wipe marker DIRECTLY,
+            // consulting neither rebuild flag and bypassing the once-latch — so
+            // gating FlagChainRebuild did not cover it. It is the site most
+            // likely to be missed by a fix aimed at the helper, which is why the
+            // J/L table called it out by name.
+            //
+            // Monitor-detected corruption (LevelDB IsCorruption, a missing undo
+            // key) is a LOCAL fault: it says this node's stored data is damaged,
+            // never that any block is invalid. So it fail-stops like the rest.
+            // The operator still has -reindex and the forcerebuild RPC; what is
+            // gone is the node deciding to wipe itself.
+            m_chainstate.HaltActivation(reason.c_str(), -1);
+            // No marker is written any more, so there is no write to report on.
+            // The node still shuts down below — halting and stopping are the
+            // same answer here — but it shuts down with its chain intact.
         });
 
     if (!genuine) {

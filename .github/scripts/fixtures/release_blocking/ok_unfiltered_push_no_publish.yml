@@ -1,0 +1,11 @@
+# expect: 
+name: ci
+on:
+  push:
+permissions:
+  contents: read
+jobs:
+  t:
+    runs-on: ubuntu-22.04
+    steps:
+    - run: make test
