@@ -193,6 +193,8 @@ They use different ports and data directories — no conflicts. DilV only uses o
 
 **Tip:** By default each chain creates its own wallet. If you want to use the same wallet for both, you can either copy your `wallet.dat` into the other chain's data directory, or import your 24-word recovery phrase when setting up the second chain.
 
+**Before you copy a wallet:** do it before you start that chain's node for the first time. If you've already started it, stop it and move its own `wallet.dat` somewhere safe first. Never copy a wallet in while the node is running or showing its set-up questions.
+
 **Tip:** Use `screen` or `tmux` to keep them running in the background:
 ```
 screen -S dil ./start-mining.sh
