@@ -1037,6 +1037,63 @@ struct StagedForkRef {
     bool blockIntrinsic{false};
 };
 
+// Whether the block's reward shape is refused at `height` (CBlockValidator::CheckRewardShape). A body that cannot be
+// read is not judged here, so it is not refused. Pure: reads the block, the height and the chain parameters only.
+static bool RewardShapeRefused(const CBlock& block, uint32_t height)
+{
+    CBlockValidator v;
+    std::vector<CTransactionRef> txs;
+    std::string err;
+    if (!v.DeserializeBlockTransactions(block, txs, err) || txs.empty()) return false;
+    return !CBlockValidator::CheckRewardShape(*txs[0], height, err);
+}
+
+// Remember a block refused for its reward shape at a CERTAIN height (its parent is in the block index) as "refused, not
+// scored", with its stored descendants: it is not asked for again, and nobody who sends the header or a block on it later
+// is scored for it. One exception: a block that is already part of the active chain (a node that connected it before it
+// updated). That chain is what the node stands on, so nothing about it is changed here: its header and the ones above it
+// stay, and the answer is false, which tells the caller not to mark it failed either. A refused block is never connected,
+// so a block that is not in the active chain here cannot join it before the caller acts.
+// Locks: cs_main alone, released, then cs_headers alone (the declared order is cs_headers, then cs_main).
+static bool RememberShapeRefusal(NodeContext& ctx, const uint256& hash)
+{
+    bool inActiveChain = false;
+    {
+        CChainState::MainLockGuard mainLock(g_chainstate);
+        CBlockIndex* pindex = g_chainstate.GetBlockIndex(hash);
+        CBlockIndex* tip = g_chainstate.GetTip();
+        inActiveChain = pindex != nullptr && tip != nullptr && tip->GetAncestor(pindex->nHeight) == pindex;
+    }
+    if (inActiveChain) {
+        std::cerr << "[ProcessNewBlock] WARNING: block " << hash.GetHex().substr(0, 16)
+                  << "... breaks the reward rule but is already part of the active chain (connected before this node was "
+                  << "updated); the chain and its headers are left as they are" << std::endl;
+        return false;
+    }
+    if (ctx.headers_manager) ctx.headers_manager->InvalidateHeaderUnscored(hash);
+    return true;
+}
+
+bool RememberStoredShapeRefusal(NodeContext& ctx, CBlockchainDB& db, const uint256& hash)
+{
+    uint256 rootHash;
+    int rootHeight = -1;
+    {
+        CChainState::MainLockGuard mainLock(g_chainstate);
+        const CBlockIndex* root = g_chainstate.GetBlockIndex(hash);
+        while (root != nullptr && root->pprev != nullptr && root->pprev->IsInvalid()) root = root->pprev;
+        if (root == nullptr || !root->IsInvalid() || root->pprev == nullptr) return false;
+        rootHash = root->GetBlockHash();
+        rootHeight = root->nHeight;
+    }
+    if (!CBlockValidator::RewardShapeInForce(static_cast<uint32_t>(rootHeight))) return false;
+    CBlock block;
+    std::string err;
+    // Only the block's own bytes are judged: damaged ones say nothing about it.
+    if (!db.ReadBlock(rootHash, block) || block.GetHash() != rootHash || !BlockBodyCommitsToItsHeader(block, err)) return false;
+    return RewardShapeRefused(block, static_cast<uint32_t>(rootHeight)) && RememberShapeRefusal(ctx, rootHash);
+}
+
 static BlockProcessResult ProcessNewBlockImpl(
     NodeContext& ctx,
     CBlockchainDB& db,
@@ -1283,6 +1340,17 @@ static BlockProcessResult ProcessNewBlockImpl(
     };
     BlockTrackerGuard tracker_guard{ctx, peer_id, blockHash};
 
+    // A block whose parent is "refused, not scored" (a wrong reward shape, or a block on one) is refused with it: not kept,
+    // not scored, and nothing is asked of the peer. A node that has not updated follows that chain honestly. On the
+    // unknown-parent path below, every block of it would ask the peer for headers and count towards the fork-block score.
+    if (ctx.headers_manager && ctx.headers_manager->RefuseChildOfUnscored(block.hashPrevBlock, blockHash)) {
+        if (g_verbose.load(std::memory_order_relaxed))
+            std::cout << "[ProcessNewBlock] Block " << blockHash.GetHex().substr(0, 16)
+                      << "... stands on a refused block; refused with it (not scored)" << std::endl;
+        staged.blockIntrinsic = true;   // fold R6: block-intrinsic rejection (may cancel a staged fork)
+        return BlockProcessResult::VALIDATION_ERROR;
+    }
+
     if (g_verbose.load(std::memory_order_relaxed))
         std::cout << "[ProcessNewBlock] Processing block: " << blockHash.GetHex().substr(0, 16) << "..."
                   << " (chainHeight=" << currentChainHeight << ", checkpoint=" << checkpointHeight
@@ -1404,9 +1472,12 @@ static BlockProcessResult ProcessNewBlockImpl(
             // height lies in the fork snapshot's range), so the expensive
             // verification never serialises fork staging. PassesWorkGate computes
             // it itself if this snapshot did not (a replaced fork); same verdict.
+            // The reward shape is judged first, as staging does (it is a cheap check from the block alone): a block that
+            // breaks it gets no own-work verdict here, so the proof is not paid for.
             std::optional<bool> ownWorkVerdict;
             if (auto preFork = forkMgr.GetActiveFork()) {
-                if (blockHeight > preFork->GetForkPointHeight() && blockHeight <= preFork->GetExpectedTipHeight()) {
+                if (blockHeight > preFork->GetForkPointHeight() && blockHeight <= preFork->GetExpectedTipHeight() &&
+                    !RewardShapeRefused(block, static_cast<uint32_t>(blockHeight))) {
                     ownWorkVerdict = ForkManager::OwnWorkVerdict(block, blockHash, blockHeight);
                 }
             }
@@ -1502,8 +1573,17 @@ static BlockProcessResult ProcessNewBlockImpl(
                                           << "block dropped, fork kept" << std::endl;
                             staged.fork.reset();   // already judged here
 
-                            // Invalidate the header
-                            if (ctx.headers_manager) {
+                            // Invalidate the header. A refusal for the reward shape alone is remembered as "refused, not
+                            // scored" (the descendants too): a node that has not updated passes such a block on honestly,
+                            // so nobody who sends it afterwards is scored; and a block that is part of the active chain
+                            // is left alone (RememberShapeRefusal). Any other refusal is scored as before.
+                            // The shape depends on the height, so it is remembered only when the height is certain: the
+                            // staged block is the one that arrived, and its parent is in the block index. A height from
+                            // the header store can still be corrected, and one counted from our tip is a guess; then the
+                            // block is dropped and, at worst, asked for again.
+                            if (CBlockValidator::IsRewardShapeError(stagedReason)) {
+                                if (parentKnown && stagedHash == blockHash) (void)RememberShapeRefusal(ctx, stagedHash);
+                            } else if (ctx.headers_manager) {
                                 ctx.headers_manager->InvalidateHeader(stagedHash);
                             }
 
@@ -1682,6 +1762,54 @@ static BlockProcessResult ProcessNewBlockImpl(
                 }
             }
             // Skip DFMP check - will run when block is reprocessed after parent is on active chain
+        }
+
+        // =====================================================================
+        // Reward shape, the cheap check first (CBlockValidator::CheckRewardShape).
+        // =====================================================================
+        // Judged from the block and its height alone, so it runs before the delay proof check below, which costs far
+        // more. It runs only when the parent is in the block index: then the height is the parent's plus one and
+        // certain. With no parent the height is a guess, and a guess is never remembered: such a block is not judged
+        // here. The second check further down (after the fee sums) judges it at once, at a guessed height; that
+        // refusal is not remembered and scores nothing, so the worst it costs is a re-request. A refusal here is
+        // remembered (the header is invalidated, so the block is not asked for again) and scores nothing: a node that
+        // has not updated passes such a block on honestly.
+        // A body that cannot be read is not judged here; the checks after this one refuse it.
+        if (pParent != nullptr) {
+            CBlockValidator shapeValidator;
+            std::vector<CTransactionRef> shapeTxs;
+            std::string shapeErr;
+            if (shapeValidator.DeserializeBlockTransactions(block, shapeTxs, shapeErr) && !shapeTxs.empty() &&
+                !CBlockValidator::CheckRewardShape(*shapeTxs[0], static_cast<uint32_t>(pParent->nHeight + 1), shapeErr)) {
+                std::cerr << "[ProcessNewBlock] ERROR: Coinbase validation failed: " << shapeErr << std::endl;
+                SendRejectMessage(peer_id, "block", "Invalid coinbase: " + shapeErr);
+                g_metrics.RecordInvalidBlock();
+                // "Refused, not scored" (headers route and compact route). No lock is held here; the function takes
+                // cs_main and cs_headers one at a time. False: the block is part of the active chain, left alone.
+                if (RememberShapeRefusal(ctx, blockHash)) {
+                    // A block that is already indexed (stored before this node updated, or sent again) is marked failed
+                    // and saved, as the delay proof refusal below does, so it is never judged again and a block built on
+                    // it is refused at once; the start-up re-judge then reads a verdict instead of stopping early. An
+                    // index change, so it is made under cs_main (the stored-bytes protocol above). cs_headers was
+                    // released above; nothing else is held.
+                    CChainState::MainLockGuard mainLock(g_chainstate);
+                    CBlockIndex* pindexShape = g_chainstate.GetBlockIndex(blockHash);
+                    // Marked and saved once: the save waits for the disk, and the block can be sent again for nothing.
+                    if (pindexShape && !(pindexShape->nStatus & CBlockIndex::BLOCK_FAILED_VALID)) {
+                        pindexShape->nStatus |= CBlockIndex::BLOCK_FAILED_VALID;
+                        g_chainstate.InvalidateChainTipsCache();
+                        if (ctx.blockchain_db) {
+                            ctx.blockchain_db->WriteBlockIndex(blockHash, *pindexShape);
+                        }
+                    }
+                }
+                tracker_guard.released = true;
+                if (ctx.block_fetcher) {
+                    ctx.block_fetcher->MarkBlockReceived(peer_id, blockHash);
+                }
+                staged.blockIntrinsic = true;   // fold R6: block-intrinsic rejection (may cancel a staged fork)
+                return BlockProcessResult::VALIDATION_ERROR;
+            }
         }
 
         // Get DFMP activation height
@@ -2106,7 +2234,7 @@ static BlockProcessResult ProcessNewBlockImpl(
             if (!validator.CheckCoinbase(*transactions[0], static_cast<uint32_t>(blockHeight), totalFees, validationError)) {
                 std::cerr << "[ProcessNewBlock] ERROR: Coinbase validation failed: " << validationError << std::endl;
                 SendRejectMessage(peer_id, "block", "Invalid coinbase: " + validationError);
-                if (ctx.peer_manager) {
+                if (ctx.peer_manager && !CBlockValidator::IsRewardShapeError(validationError)) {
                     ctx.peer_manager->Misbehaving(peer_id, 100, MisbehaviorType::INVALID_COINBASE);  // Ban peer for invalid coinbase
                 }
                 g_metrics.RecordInvalidBlock();
@@ -2123,7 +2251,7 @@ static BlockProcessResult ProcessNewBlockImpl(
                 if (structError.find("exceeds subsidy") == std::string::npos) {
                     std::cerr << "[ProcessNewBlock] ERROR: Coinbase structure invalid: " << structError << std::endl;
                     SendRejectMessage(peer_id, "block", "Invalid coinbase: " + structError);
-                    if (ctx.peer_manager) {
+                    if (ctx.peer_manager && !CBlockValidator::IsRewardShapeError(structError)) {
                         ctx.peer_manager->Misbehaving(peer_id, 100, MisbehaviorType::INVALID_COINBASE);
                     }
                     g_metrics.RecordInvalidBlock();
@@ -3208,6 +3336,15 @@ void HandleCmpctBlock(NodeContext& ctx, CBlockchainDB& db, int peer_id,
     if (!ctx.headers_manager) return;  // production always has one; fail closed
     const uint256 prev = cmpctblock.header.hashPrevBlock;
 
+    // 0. PARENT "REFUSED, NOT SCORED" (a wrong reward shape, or a block on one): so is this block. Remembered, no score, no
+    //    getheaders, whether or not the parent is in the block index. Charged like any header, before the hash (a fast one:
+    //    a block of the older kind is not hashed here).
+    if (ctx.headers_manager->IsHashRejectedUnscored(prev)) {
+        if (cmpctblock.header.IsVDFBlock() && ctx.headers_manager->ChargeHeaderBudget(peer_id, 1))
+            (void)ctx.headers_manager->RefuseChildOfUnscored(prev, cmpctblock.header.GetHash());
+        return;
+    }
+
     // 1. PARENT KNOWN (chainstate index or headers manager). Unknown parent:
     //    getheaders (Core 4747-4753), no hash, no decode.
     CBlockHeader parentHeader;
@@ -3271,13 +3408,16 @@ void HandleCmpctBlock(NodeContext& ctx, CBlockchainDB& db, int peer_id,
     //     FullValidateHeader (async worker, ValidationWorkerThread) + these two +
     //     AdmitHeader's fixed-nBits rule (3b). The MTP check lives only in
     //     ValidateHeader, which the queue path does not call.
-    if (ctx.headers_manager->IsHashRejected(blockHash) ||
+    //     A hash refused only as "refused, not scored" (a wrong reward shape) is dropped with no score: a node that
+    //     has not updated relays such a block honestly. Any other refused hash, and the checkpoint, score 20.
+    if (ctx.headers_manager->IsHashRejectedScored(blockHash) ||
         !ctx.headers_manager->HeaderMeetsCheckpoint(height, blockHash)) {
         if (ctx.peer_manager) {
             ctx.peer_manager->Misbehaving(peer_id, 20, MisbehaviorType::INVALID_BLOCK_HEADER);
         }
         return;
     }
+    if (ctx.headers_manager->IsHashRejectedUnscored(blockHash)) return;
 
     // 6. PROOF (a compare; hash memoised). Same scores as the HEADERS worker.
     if (!ctx.headers_manager->FullValidateHeader(cmpctblock.header, height)) {

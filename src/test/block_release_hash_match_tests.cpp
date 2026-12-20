@@ -58,6 +58,7 @@
 #include <uint256.h>
 #include <amount.h>
 #include <util/logging.h>
+#include <test/reward_shape_fixture.h>
 #include <test/scoped_chain_params.h>
 #include <test/slot_clock_violation_fixture.h>
 
@@ -414,7 +415,7 @@ CTransactionRef MakeCoinbaseLikeTx(uint8_t fill) {
     std::vector<uint8_t> sig{0xCB, fill};
     tx.vin.push_back(CTxIn(nullPrev, 0xFFFFFFFFu, sig, CTxIn::SEQUENCE_FINAL));
     std::vector<uint8_t> scriptPubKey(20, fill);
-    tx.vout.push_back(CTxOut(50 * COIN, scriptPubKey));
+    AddRewardOutputs(tx, 1, scriptPubKey);
     return MakeTransactionRef(std::move(tx));
 }
 

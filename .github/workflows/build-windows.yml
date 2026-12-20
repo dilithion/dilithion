@@ -85,9 +85,14 @@ jobs:
           mingw-w64-x86_64-openssl
           mingw-w64-x86_64-cmake
           mingw-w64-x86_64-miniupnpc
-          mingw-w64-x86_64-boost
           git
           make
+
+    - name: Install Boost 1.92.0 headers from the pinned release
+      # MSYS2 removed mingw-w64-x86_64-boost from the mingw64 repo in Dec 2026. Only the unit tests use Boost, as headers; nothing
+      # shipped includes or links it. Same Boost version as the v4.6.0 build, checked by sha256, installed into /mingw64.
+      shell: msys2 {0}
+      run: bash scripts/install-boost-headers-windows.sh /mingw64 "$(cygpath -u "$RUNNER_TEMP")/boost-1.92.0"
 
     - name: Build LevelDB 1.23 from pinned source
       # MSYS2 removed mingw-w64-x86_64-leveldb from the mingw64 repo in Oct 2026.

@@ -16,6 +16,7 @@
 #include <memory>
 #include <mutex>
 #include <queue>
+#include <deque>
 #include <set>
 #include <thread>
 #include <optional>
@@ -935,6 +936,28 @@ public:
     size_t InvalidateHeader(const uint256& hash);
 
     /**
+     * @brief Invalidate `hash` and its descendants as "refused, not scored".
+     *
+     * For a refusal that is no fault of the sender: a block whose reward shape is wrong (CheckRewardShape), which a
+     * node that has not updated passes on honestly. Same as InvalidateHeader (the header and its stored descendants
+     * are removed and remembered as refused), except that the two places that score a sender for a refused header
+     * (the headers route and the compact block route) drop it with no score. A hash that is already refused for a
+     * scoring reason stays scored.
+     */
+    size_t InvalidateHeaderUnscored(const uint256& hash);
+
+    /**
+     * @brief If `parent` is "refused, not scored", `hash` (a header or block that names it as its parent) is too: it is
+     * remembered the same way and the answer is true. Otherwise nothing changes and the answer is false.
+     *
+     * The stored descendants of a refused block are refused with it (InvalidateHeaderUnscored); this is the same for one
+     * that arrives later. A node that has not updated follows such a chain honestly and passes on every block of it. Its
+     * parent can never be stored here, so without this each one would look like a block with an unknown parent: the peer
+     * would be asked for headers again each time, and counted as relaying fork blocks, which scores.
+     */
+    bool RefuseChildOfUnscored(const uint256& parent, const uint256& hash);
+
+    /**
      * @brief Invalidate `hash` (as InvalidateHeader) ONLY if the premise holds,
      * with cs_headers held across BOTH the premise and the invalidation, so the
      * action is atomic with its premise (v4.6.0 panel R2-1 / LF-1).
@@ -964,6 +987,15 @@ public:
      * @return true if hash is in the rejected set
      */
     bool IsHashRejected(const uint256& hash) const;
+
+    /**
+     * @brief Refused for a scoring reason: the sender of such a header is scored 20. False for a hash refused only
+     * as "refused, not scored" (InvalidateHeaderUnscored), and for a hash that is not refused at all.
+     */
+    bool IsHashRejectedScored(const uint256& hash) const;
+
+    /** @brief Refused only as "refused, not scored": dropped with no score. */
+    bool IsHashRejectedUnscored(const uint256& hash) const;
 
     /**
      * @brief Get count of rejected hashes
@@ -1015,7 +1047,12 @@ public:
 
 private:
     /** InvalidateHeader's body. Caller MUST hold cs_headers. */
-    size_t InvalidateHeaderLocked(const uint256& hash);
+    size_t InvalidateHeaderLocked(const uint256& hash, bool scored = true);
+
+    /** Insert into the refused list (and, when not scored, into the unscored subset), then trim. Caller holds cs_headers. */
+    void AddRejectedLocked(const uint256& hash, bool scored);
+    /** Evict the oldest half of the refused list when it is over its bound; the unscored subset follows. Caller holds cs_headers. */
+    void TrimRejectedLocked();
 
     /**
      * @brief Build block locator - caller MUST hold cs_headers
@@ -1352,6 +1389,19 @@ private:
     // Rejected hash tracking (blocks that failed validation)
     std::set<uint256> m_rejectedHashes;     ///< Hashes of blocks that failed validation
     static constexpr size_t MAX_REJECTED_HASHES = 10000;  ///< BUG #275: Limit to prevent unbounded growth
+    /// The refused hashes that are "refused, not scored" (a wrong reward shape). Always a subset of m_rejectedHashes:
+    /// whatever clears, erases or trims that list does the same here, so this one is bounded by it. Under cs_headers.
+    std::set<uint256> m_unscoredRefusedHashes;
+    /// The hashes refused only because their parent is (RefuseChildOfUnscoredLocked), oldest first. Such a header costs its
+    /// sender nothing, so they have their own bound: over it the oldest is forgotten, and they never push out the others.
+    /// A forgotten one is refused again when it comes back with its branch. Two full headers messages: a peer's full reply
+    /// (2000 headers from the refused block up) must not push out the newest ones, or the next block announced on the branch
+    /// would be asked about again. Under cs_headers.
+    std::deque<uint256> m_refusedChildren;
+    static constexpr size_t MAX_REFUSED_CHILDREN = 4000;
+    bool RefuseChildOfUnscoredLocked(const uint256& parent, const uint256& hash);
+    /// The same for headers[from] onwards, as far as each one names the one before it as its parent.
+    void RefuseLinkedFromLocked(const std::vector<CBlockHeader>& headers, const std::vector<uint256>& hashes, size_t from);
 
     // Thread safety
     mutable std::mutex cs_headers;          ///< Protects all data members

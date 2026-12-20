@@ -289,6 +289,7 @@ ChainParams ChainParams::Mainnet() {
     // VDF Distribution: "lowest output wins" (disabled until fork is scheduled)
     params.vdfLotteryActivationHeight = 999999999;
     params.vdfLotteryGracePeriod = 60;  // 60 seconds
+    params.rewardShapeHeight = 999999999;     // off on DIL
     params.vdfMinBlockTime = 180;       // 3 minutes: ensures all miners finish VDF
     params.vdfCooldownActiveWindow = 360; // 360 × 240s ≈ 24 hours
     params.dfmpCooldownConsensusHeight = 999999999; // Disabled (VDF not active on mainnet)
@@ -556,6 +557,7 @@ ChainParams ChainParams::Testnet() {
     // VDF Distribution: "lowest output wins" — reset MVP testing
     params.vdfLotteryActivationHeight = 0;     // Active from genesis for MVP testing
     params.vdfLotteryGracePeriod = 45;         // 45s grace period (MVP)
+    params.rewardShapeHeight = 999999999;      // off on this network
     params.vdfMinBlockTime = 0;                // Disabled — grace period controls pacing
     params.vdfCooldownActiveWindow = 200;      // 200 × 45s ≈ 2.5h (reduced from 1920 — count actual producers, not all historical MIKs)
     params.dfmpCooldownConsensusHeight = 0;    // Consensus-enforced cooldown from genesis
@@ -896,6 +898,7 @@ ChainParams ChainParams::DilV() {
     // VDF Distribution: active from genesis
     params.vdfLotteryActivationHeight = 0;
     params.vdfLotteryGracePeriod = 45;         // 45 seconds — collection window for all miners' VDF outputs
+    params.rewardShapeHeight = 312000;         // reward transaction shape rule (CheckRewardShape)
     params.vdfMinBlockTime = 0;                // Disabled — grace period controls pacing now
     params.vdfCooldownActiveWindow = 200;      // 200 × 45s ≈ 2.5h (reduced from 1920 — count actual producers, not all historical MIKs)
     params.dfmpCooldownConsensusHeight = 0;    // Consensus-enforced cooldown from genesis
@@ -1225,6 +1228,7 @@ ChainParams ChainParams::Regtest() {
     // (~0.4-0.8s per block at 50K iterations vs production's 500K).
     params.vdfIterations = 50000;
     params.vdfLotteryGracePeriod = 3;  // 3s grace
+    params.rewardShapeHeight = 0;      // on from genesis
     params.blockTime = 3;              // 3s target
 
     // Phase 6 PR6.1: mapBlockIndex cap — regtest uses a SMALL cap (1000)

@@ -441,6 +441,8 @@ CHeadersManager::~CHeadersManager()
         mapPeerStates.clear();
         mapPeerStartHeight.clear();
         m_rejectedHashes.clear();
+        m_unscoredRefusedHashes.clear();   // a subset of the list above: cleared with it
+        m_refusedChildren.clear();
         m_bestChainCache.clear();
     }
 
@@ -2375,6 +2377,7 @@ CHeadersManager::GapRecoveryResult CHeadersManager::RecoverHeaderGap(NodeId peer
         if (m_chainBreakHeight >= 0) {
             missing = m_chainBreakMissing;
             memo_erased = m_rejectedHashes.erase(missing) > 0;
+            m_unscoredRefusedHashes.erase(missing);   // a subset of the list above: erased with it
         }
         m_gapRecoveryPeer = peer;
         m_gapAwaitingReply = true;
@@ -2603,6 +2606,8 @@ void CHeadersManager::Clear()
 
     // Clear rejected hashes on full reset
     m_rejectedHashes.clear();
+    m_unscoredRefusedHashes.clear();   // a subset of the list above: cleared with it
+    m_refusedChildren.clear();
 
     // Reset request tracking state (critical for resync after fork)
     m_headers_requested_height.store(0);
@@ -3010,12 +3015,72 @@ bool CHeadersManager::InvalidateHeaderIf(
     return committed;
 }
 
-size_t CHeadersManager::InvalidateHeaderLocked(const uint256& hash)
+size_t CHeadersManager::InvalidateHeaderUnscored(const uint256& hash)
+{
+    std::lock_guard<std::mutex> lock(cs_headers);
+    return InvalidateHeaderLocked(hash, /*scored=*/false);
+}
+
+void CHeadersManager::TrimRejectedLocked()
+{
+    // Caller holds cs_headers.
+    // BUG #275: Evict oldest half when limit exceeded
+    if (m_rejectedHashes.size() <= MAX_REJECTED_HASHES) return;
+    auto it = m_rejectedHashes.begin();
+    std::advance(it, m_rejectedHashes.size() / 2);
+    // The unscored subset follows, so it stays a subset (and stays bounded by the list it is part of).
+    for (auto e = m_rejectedHashes.begin(); e != it; ++e) m_unscoredRefusedHashes.erase(*e);
+    m_rejectedHashes.erase(m_rejectedHashes.begin(), it);
+}
+
+void CHeadersManager::AddRejectedLocked(const uint256& hash, bool scored)
+{
+    // Caller holds cs_headers. A hash already on the list keeps the kind it has, except that a scoring reason makes it
+    // scored (InvalidateHeaderLocked does that before it gets here).
+    const bool added = m_rejectedHashes.insert(hash).second;
+    if (added && !scored) m_unscoredRefusedHashes.insert(hash);
+    TrimRejectedLocked();
+}
+
+bool CHeadersManager::RefuseChildOfUnscored(const uint256& parent, const uint256& hash)
+{
+    std::lock_guard<std::mutex> lock(cs_headers);
+    return RefuseChildOfUnscoredLocked(parent, hash);
+}
+
+bool CHeadersManager::RefuseChildOfUnscoredLocked(const uint256& parent, const uint256& hash)
+{
+    // Caller holds cs_headers. On DIL, and on DilV below the reward rule's height, the unscored list is always empty.
+    if (m_unscoredRefusedHashes.count(parent) == 0) return false;
+    if (m_rejectedHashes.count(hash)) return true;   // known already, with the kind it has
+    InvalidateHeaderLocked(hash, /*scored=*/false);
+    m_refusedChildren.push_back(hash);
+    while (m_refusedChildren.size() > MAX_REFUSED_CHILDREN) {
+        // One that was refused for a scoring reason since then stays.
+        if (m_unscoredRefusedHashes.erase(m_refusedChildren.front()) > 0) m_rejectedHashes.erase(m_refusedChildren.front());
+        m_refusedChildren.pop_front();
+    }
+    return true;
+}
+
+void CHeadersManager::RefuseLinkedFromLocked(const std::vector<CBlockHeader>& headers, const std::vector<uint256>& hashes,
+                                             size_t from)
+{
+    // Caller holds cs_headers.
+    for (size_t i = from; i < headers.size() && i < hashes.size(); ++i) {
+        if (i > from && !(headers[i].hashPrevBlock == hashes[i - 1])) return;
+        if (!RefuseChildOfUnscoredLocked(headers[i].hashPrevBlock, hashes[i])) return;
+    }
+}
+
+size_t CHeadersManager::InvalidateHeaderLocked(const uint256& hash, bool scored)
 {
     // Caller holds cs_headers.
 
-    // Already rejected?
+    // Already rejected? A scoring reason makes it scored from now on, even if it was first refused only for its shape;
+    // an unscored refusal never makes a scored hash unscored.
     if (m_rejectedHashes.count(hash)) {
+        if (scored) m_unscoredRefusedHashes.erase(hash);
         return 0;
     }
 
@@ -3036,7 +3101,19 @@ size_t CHeadersManager::InvalidateHeaderLocked(const uint256& hash)
         std::set<uint256> removeSet;
         removeSet.insert(hash);
 
-        bool foundMore = true;
+        // The walk reads the whole table under cs_headers. A scored refusal always runs it, as v4.6.0 does. An unscored one
+        // (a wrong reward shape) costs its sender nothing, so it skips the walk when nothing is stored at the next height:
+        // a child is stored one above its parent, except when the parent's height was corrected after the child was stored
+        // (SetEntryHeight moves one header only). Such a child then stays, as a header with no stored parent, unless the best
+        // header stands on it: then the walk runs, so the best header is chosen again. That is read by following the best
+        // header down while it has more work than this one (a child always has more than the parent it was counted from), so
+        // it costs the few headers above this one and not the table.
+        bool foundMore = scored || mapHeightIndex.find(invalidHeight + 1) != mapHeightIndex.end();
+        for (auto at = foundMore ? mapHeaders.end() : mapHeaders.find(hashBestHeader);
+             at != mapHeaders.end() && ChainWorkGreaterThan(at->second.chainWork, it->second.chainWork);
+             at = mapHeaders.find(at->second.hashPrevBlock)) {
+            if (at->second.hashPrevBlock == hash) { foundMore = true; break; }
+        }
         while (foundMore) {
             foundMore = false;
             for (const auto& pair : mapHeaders) {
@@ -3075,14 +3152,8 @@ size_t CHeadersManager::InvalidateHeaderLocked(const uint256& hash)
                 removedCount++;
             }
 
-            // Track as rejected
-            m_rejectedHashes.insert(h);
-            // BUG #275: Evict oldest half when limit exceeded
-            if (m_rejectedHashes.size() > MAX_REJECTED_HASHES) {
-                auto it = m_rejectedHashes.begin();
-                std::advance(it, m_rejectedHashes.size() / 2);
-                m_rejectedHashes.erase(m_rejectedHashes.begin(), it);
-            }
+            // Track as rejected (the descendants are refused the same way as the header itself)
+            AddRejectedLocked(h, scored);
         }
 
         // Update best header if needed
@@ -3135,13 +3206,7 @@ size_t CHeadersManager::InvalidateHeaderLocked(const uint256& hash)
         // (No-op intentional.)
     } else {
         // Header not in map, just track hash as rejected
-        m_rejectedHashes.insert(hash);
-        // BUG #275: Evict oldest half when limit exceeded
-        if (m_rejectedHashes.size() > MAX_REJECTED_HASHES) {
-            auto it = m_rejectedHashes.begin();
-            std::advance(it, m_rejectedHashes.size() / 2);
-            m_rejectedHashes.erase(m_rejectedHashes.begin(), it);
-        }
+        AddRejectedLocked(hash, scored);
     }
 
     if (g_verbose.load(std::memory_order_relaxed))
@@ -3157,6 +3222,18 @@ bool CHeadersManager::IsHashRejected(const uint256& hash) const
     return m_rejectedHashes.count(hash) > 0;
 }
 
+bool CHeadersManager::IsHashRejectedScored(const uint256& hash) const
+{
+    std::lock_guard<std::mutex> lock(cs_headers);
+    return m_rejectedHashes.count(hash) > 0 && m_unscoredRefusedHashes.count(hash) == 0;
+}
+
+bool CHeadersManager::IsHashRejectedUnscored(const uint256& hash) const
+{
+    std::lock_guard<std::mutex> lock(cs_headers);
+    return m_rejectedHashes.count(hash) > 0 && m_unscoredRefusedHashes.count(hash) > 0;
+}
+
 size_t CHeadersManager::GetRejectedHashCount() const
 {
     std::lock_guard<std::mutex> lock(cs_headers);
@@ -3167,6 +3244,8 @@ void CHeadersManager::ClearRejectedHashes()
 {
     std::lock_guard<std::mutex> lock(cs_headers);
     m_rejectedHashes.clear();
+    m_unscoredRefusedHashes.clear();   // a subset of the list above: cleared with it
+    m_refusedChildren.clear();
 }
 
 // ============================================================================
@@ -3940,6 +4019,7 @@ bool CHeadersManager::QueueHeadersForValidation(NodeId peer, const std::vector<C
     uint256 prevHash;
     int startHeight = 1;
     bool orphan_exit = false;
+    bool refused_parent = false;   // the parent is "refused, not scored": so is this batch
     std::optional<uint64_t> orphan_token;
     {
         std::lock_guard<std::mutex> lock(cs_headers);
@@ -4010,6 +4090,10 @@ bool CHeadersManager::QueueHeadersForValidation(NodeId peer, const std::vector<C
                                   << startHeight << " (below checkpoint " << lastCheckpointHeight << ")" << std::endl;
                     return true;  // Not an error, just nothing useful to process
                 }
+            } else if (m_unscoredRefusedHashes.count(headers[0].hashPrevBlock)) {
+                // The peer has answered (or announced); there is nothing to ask it for.
+                if (from_headers_message) ClearGetHeadersOutstandingLocked(peer);
+                refused_parent = true;
             } else {
                 std::cerr << "[HeadersManager] ORPHAN: Parent " << headers[0].hashPrevBlock.GetHex().substr(0, 16)
                           << " not found (best=" << nBestHeight << ")" << std::endl;
@@ -4022,6 +4106,19 @@ bool CHeadersManager::QueueHeadersForValidation(NodeId peer, const std::vector<C
                 orphan_token = ReserveGetHeadersIfIdleLocked(peer);
             }
         }
+    }
+    if (refused_parent) {
+        // Remembered, no score, no request (RefuseChildOfUnscored). Hashed with no lock held, and only as far as the headers
+        // are delay-proof ones: the hash of an older kind is slow, and the rule's chain has none of them.
+        std::vector<uint256> hashes;
+        hashes.reserve(headers.size());
+        for (const CBlockHeader& h : headers) {
+            if (!h.IsVDFBlock()) break;
+            hashes.push_back(h.GetHash());
+        }
+        std::lock_guard<std::mutex> lock(cs_headers);
+        RefuseLinkedFromLocked(headers, hashes, 0);
+        return false;
     }
     if (orphan_exit) {
         const char* refused = nullptr;
@@ -4261,6 +4358,13 @@ bool CHeadersManager::QueueHeadersForValidation(NodeId peer, const std::vector<C
                 }
             }
 
+            // The parent was stored when this message (or the batch before) was looked at, and was refused, not scored,
+            // since then. Stored now, these headers would stand on nothing, at height 1.
+            if (pprev == nullptr && m_unscoredRefusedHashes.count(headers[batchStart].hashPrevBlock)) {
+                RefuseLinkedFromLocked(headers, allHashes, batchStart);
+                return false;
+            }
+
             for (size_t i = 0; i < batchSize; ++i) {
                 const CBlockHeader& header = headers[batchStart + i];
                 int expectedHeight = startHeight + batchStart + i;
@@ -4378,13 +4482,18 @@ bool CHeadersManager::QueueHeadersForValidation(NodeId peer, const std::vector<C
                 // path, so "cannot be re-admitted" was untrue for every header that
                 // actually arrives from the network. Same hash => same verdict.
                 if (m_rejectedHashes.count(storageHash)) {
+                    // "Refused, not scored" (a wrong reward shape, remembered by InvalidateHeaderUnscored): the header is
+                    // dropped with no score. A node that has not updated passes such a block on honestly, and an updated
+                    // node must not ban it for that. Every other refused hash is scored 20, as before.
+                    const bool scoreIt = m_unscoredRefusedHashes.count(storageHash) == 0;
                     if (g_verbose.load(std::memory_order_relaxed))
                         std::cout << "[HeadersManager] Refusing previously-rejected header at height "
                                   << height << " hash=" << storageHash.GetHex().substr(0, 16)
-                                  << "... from peer " << peer << std::endl;
-                    if (g_node_context.peer_manager) {
+                                  << "... from peer " << peer << (scoreIt ? "" : " (not scored)") << std::endl;
+                    if (scoreIt && g_node_context.peer_manager) {
                         g_node_context.peer_manager->Misbehaving(peer, 20, MisbehaviorType::INVALID_BLOCK_HEADER);
                     }
+                    if (!scoreIt) RefuseLinkedFromLocked(headers, allHashes, batchStart + i + 1);   // and what stands on it
                     return false;
                 }
 

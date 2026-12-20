@@ -1,6 +1,7 @@
 #ifndef DILITHION_CHAINPARAMS_H
 #define DILITHION_CHAINPARAMS_H
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -316,6 +317,12 @@ public:
     //                        a lower-output VDF block can replace the tip
     int vdfLotteryActivationHeight;
     int vdfLotteryGracePeriod;   // seconds
+
+    // rewardShapeHeight: from this height the reward transaction must have exactly three
+    // outputs (miner, Dev Fund, Dev Reward), the two development outputs exact, and the first
+    // output at least the subsidy less those two (CBlockValidator::CheckRewardShape).
+    // DilV 312000; DIL and DilV-testnet 999999999 (off); regtest 0.
+    int rewardShapeHeight{999999999};
 
     // VDF Minimum Block Time (seconds)
     // After the chain advances to a new height, miners wait this long before
@@ -893,6 +900,16 @@ public:
         if (v460ActivationHeight < 0) {
             error = "v460ActivationHeight=" + std::to_string(v460ActivationHeight) +
                     " is negative";
+            return false;
+        }
+        // The reward shape rule never starts before the v4.6.0 rules do. ConnectBlockChecks judges the shape in its
+        // v4.6.0 arm through CheckCoinbase, and in its other arm by a separate call that only runs while those rules are
+        // off; with this check no chain has the shape rule on while they are off, so the second call is a backstop that
+        // cannot be reached. Height 0 (the genesis block) is never judged, so a start at 0 counts as 1 (regtest).
+        if (std::max(rewardShapeHeight, 1) < v460ActivationHeight) {
+            error = "rewardShapeHeight=" + std::to_string(rewardShapeHeight) +
+                    " is below v460ActivationHeight=" + std::to_string(v460ActivationHeight) +
+                    " (the reward shape rule never starts before the v4.6.0 rules)";
             return false;
         }
         // F-08 at runtime: the post-activation coinbase maturity must be at

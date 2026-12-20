@@ -191,6 +191,7 @@ enum class Cov { Active, Disabled, Ref, Other };
     X(vdfIterations, Other, "VDF/cooldown timing scalar, not an activation height") SEP \
     X(vdfLotteryActivationHeight, Active, "") SEP \
     X(vdfLotteryGracePeriod, Other, "VDF/cooldown timing scalar, not an activation height") SEP \
+    X(rewardShapeHeight, Active, "") SEP \
     X(vdfMinBlockTime, Other, "VDF/cooldown timing scalar, not an activation height") SEP \
     X(vdfCooldownActiveWindow, Other, "VDF/cooldown timing scalar, not an activation height") SEP \
     X(dfmpCooldownConsensusHeight, Active, "") SEP \

@@ -629,6 +629,13 @@ bool ConnectBlockChecks(const CBlock& block,
         if (!CheckCoinbaseValueCap(*txs[0], nHeight, totalFees, error)) {
             return false;
         }
+        {
+            std::string shapeErr;
+            if (!CBlockValidator::CheckRewardShape(*txs[0], static_cast<uint32_t>(nHeight), shapeErr)) {
+                error = "ConnectBlockChecks: coinbase check failed: " + shapeErr;
+                return false;
+            }
+        }
         if (v460 == V460RuleState::UNKNOWN) {
             std::string cbErr;
             if (!blockValidator.CheckCoinbase(*txs[0], static_cast<uint32_t>(nHeight),

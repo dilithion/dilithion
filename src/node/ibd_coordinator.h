@@ -524,6 +524,10 @@ private:
     
     // IBD HANG FIX #6: Hang cause tracking
     mutable HangCause m_last_hang_cause{HangCause::NONE};
+    /// The failed block FetchBlocks last looked into (RememberStoredShapeRefusal reads it from disk: once, not every tick).
+    uint256 m_last_failed_looked_into;
+    /// True when `hash` stands on a block refused for its reward shape: its headers are dropped, so this pass is over.
+    bool DropRefusedHeaders(const uint256& hash);
     // HOSTLOOP C1: the facts behind the last classification (main loop only), and the stall age.
     SyncStallReport m_last_stall_report;
     bool m_has_stall_since{false};

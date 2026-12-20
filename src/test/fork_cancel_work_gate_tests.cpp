@@ -24,6 +24,7 @@
 // the NETH-4 implementation record (Fold R1).
 
 #include <boost/test/unit_test.hpp>
+#include <test/reward_shape_fixture.h>
 
 #include <consensus/chain.h>
 #include <consensus/pow.h>
@@ -191,7 +192,7 @@ CTransactionRef MakeCoinbaseLikeTx(uint8_t fill) {
     std::vector<uint8_t> sig{0xCB, fill};
     tx.vin.push_back(CTxIn(nullPrev, 0xFFFFFFFFu, sig, CTxIn::SEQUENCE_FINAL));
     std::vector<uint8_t> scriptPubKey(20, fill);
-    tx.vout.push_back(CTxOut(50 * COIN, scriptPubKey));
+    AddRewardOutputs(tx, 1, scriptPubKey);
     return MakeTransactionRef(std::move(tx));
 }
 
@@ -3368,11 +3369,18 @@ BOOST_AUTO_TEST_CASE(R6_one_classifier_for_every_rejection_path) {
     (void)fm.ApplyStagedRejection(h.ctx, B, 1, expectId, RejectionClass::NoOp, "r6p8 noop");
     BOOST_CHECK_MESSAGE(fm.GetActiveFork() == B && B->HasBlockAtHeight(1), "R6p8: a no-op changes nothing");
 
-    // Source pins: the nine block-intrinsic sites plus the split timestamp site; the adapter and the hook share the classifier.
+    // Source pins: the eleven block-intrinsic sites plus the split timestamp site; the adapter and the hook share the classifier.
+    // The tenth is the reward shape, first check on arrival (CBlockValidator::CheckRewardShape with the parent indexed): the
+    // height is certain and the shape is read from the block alone, so a block refused there can never be valid.
+    // The eleventh is a block whose parent was refused that way (RefuseChildOfUnscored): it can never be valid either.
     const std::string bp = r4::StripComments(r4::ReadSrc("src/node/block_processing.cpp"));
     size_t sites = 0;
     for (size_t p = bp.find("staged.blockIntrinsic = true"); p != std::string::npos; p = bp.find("staged.blockIntrinsic = true", p + 1)) ++sites;
-    BOOST_CHECK_MESSAGE(sites == 9, "R6p9: nine block-intrinsic rejection sites (found " << sites << ")");
+    BOOST_CHECK_MESSAGE(sites == 11, "R6p9: eleven block-intrinsic rejection sites (nine + the reward shape, first check on arrival + a block on one refused for it) (found " << sites << ")");
+    const std::string shapeSite = r6::Slice(bp, "CheckRewardShape(*shapeTxs[0], static_cast<uint32_t>(pParent->nHeight + 1), shapeErr)", "int dfmpActivationHeight =");
+    const size_t shapeMark = shapeSite.find("staged.blockIntrinsic = true"), shapeReturn = shapeSite.find("return BlockProcessResult::");
+    BOOST_CHECK_MESSAGE(shapeMark != std::string::npos && shapeReturn != std::string::npos && shapeMark < shapeReturn,
+                        "R6p9: the reward shape site says blockIntrinsic before it returns");
     BOOST_CHECK_MESSAGE(bp.find("staged.blockIntrinsic = !(static_cast<int64_t>(block.nTime) >") != std::string::npos,
                         "R6p9: the timestamp site splits future (transient) from too-early (definitive)");
     BOOST_CHECK_MESSAGE(bp.find("staged.blockIntrinsic);") != std::string::npos, "R6p9: the later-phase hook passes the site's classification");
@@ -3524,7 +3532,7 @@ CBlock MakeMikRefBlock(ForkHarness& h, uint8_t salt, uint32_t nonce) {
     sig.insert(sig.end(), 20, static_cast<uint8_t>(0xAB));
     sig.insert(sig.end(), 3309, static_cast<uint8_t>(0x5A));
     tx.vin.push_back(CTxIn(uint256(), 0xFFFFFFFFu, sig, CTxIn::SEQUENCE_FINAL));
-    tx.vout.push_back(CTxOut(50 * COIN, std::vector<uint8_t>(20, salt)));
+    AddRewardOutputs(tx, 1, std::vector<uint8_t>(20, salt));
     return MakeChildBlock(h.pGenesis, {MakeTransactionRef(std::move(tx)), MakeInputlessTx(static_cast<uint8_t>(salt + 1))}, nonce);
 }
 
@@ -3734,8 +3742,8 @@ BOOST_AUTO_TEST_CASE(R7_missing_difficulty_anchor_is_not_a_verdict) {
                         "R7a2b: Step 2b takes cs_main before reading the parent from the index and passes the anchorMissing out-param");
     // Every rejection site of the kernel sets its class.
     const std::string kernel = r6::Slice(t, "bool ForkManager::PreValidateBlock(", "\nStagedVerdict ForkManager::PreValidateStagedBlock(");
-    BOOST_CHECK_MESSAGE(r7::Count(kernel, "forkBlock.invalidReason =") == 8 && r7::Count(kernel, "forkBlock.rejectKind =") == 8,
-                        "R7a2: all eight kernel rejection sites (seven + the R7e body binding) set invalidReason AND rejectKind ("
+    BOOST_CHECK_MESSAGE(r7::Count(kernel, "forkBlock.invalidReason =") == 9 && r7::Count(kernel, "forkBlock.rejectKind =") == 9,
+                        "R7a2: all nine kernel rejection sites (seven + the R7e body binding + the reward shape) set invalidReason AND rejectKind ("
                             << r7::Count(kernel, "forkBlock.invalidReason =") << "/" << r7::Count(kernel, "forkBlock.rejectKind =") << ")");
 }
 

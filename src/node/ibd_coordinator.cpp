@@ -2036,6 +2036,7 @@ bool CIbdCoordinator::FetchBlocks() {
                     RecordStall(on_tip ? SyncStallReason::BLOCK_REJECTED : SyncStallReason::BLOCK_REJECTED_ON_FORK,
                                 chain_height, header_height, hash);
                 }
+                if (getdata.empty() && DropRefusedHeaders(hash)) return false;
                 failed_skip_count++;
                 continue;
             }
@@ -2047,6 +2048,7 @@ bool CIbdCoordinator::FetchBlocks() {
                 // Perf fix 2026-07-12: nudge GetChainTips()'s cache — this
                 // mutates an already-indexed entry outside AddBlockIndex.
                 m_chainstate.InvalidateChainTipsCache();
+                if (getdata.empty() && DropRefusedHeaders(hash)) return false;
                 failed_skip_count++;
                 continue;
             }
@@ -3675,6 +3677,16 @@ bool CIbdCoordinator::GapRecoveryOwnsSlot(int peer_id) const {
     // The contract's rule: the recovery owns the slot while the classification says there is a header gap. Asked last,
     // and only for the recovery peer, so the header walk runs at most once per stale-tip pass.
     return ClassifyStall().reason == SyncStallReason::HEADER_GAP;
+}
+
+bool CIbdCoordinator::DropRefusedHeaders(const uint256& hash) {
+    if (!m_node_context.blockchain_db || hash == m_last_failed_looked_into) return false;
+    m_last_failed_looked_into = hash;
+    if (!RememberStoredShapeRefusal(m_node_context, *m_node_context.blockchain_db, hash)) return false;
+    std::cout << "[IBD] The best headers stood on a block this node refuses (" << hash.GetHex().substr(0, 16)
+              << "... or one under it); they are dropped and the next best chain is followed" << std::endl;
+    m_last_hang_cause = HangCause::NONE;
+    return true;
 }
 
 void CIbdCoordinator::EndGapRecovery() {

@@ -124,6 +124,33 @@ public:
                                             std::string& error);
 
     /**
+     * CheckRewardShape - the reward transaction's shape, from
+     * ChainParams::rewardShapeHeight on (off below it, and with no chain
+     * params loaded):
+     *   1. exactly three outputs: the miner's first, then the Dev Fund and the
+     *      Dev Reward outputs in either order (byte-equal pinned scripts);
+     *   2. each development output holds exactly its required amount;
+     *   1a. the first output is a plain address payment (IsPayToPublicKeyHash);
+     *   3. the first output holds at least the block subsidy less those two.
+     * Pure: reads the transaction, the height and chain params only. The one
+     * owner of this rule. Callers: CheckCoinbase (arrival, and connect when
+     * the v4.6.0 rules are active), ConnectBlockChecks (connect, rules not
+     * active), VDFReplacementProofGate (swap gate), ForkManager::PreValidateBlock
+     * (fork staging), ProcessNewBlock (first check on arrival), the miner's own
+     * check in dilv-node, and tools/check_tx_rules_history.
+     * On failure `error` starts with kRewardShapeErrorPrefix. A caller may put its own words in front of it
+     * (ConnectBlockChecks does), so IsRewardShapeError looks for it anywhere in the text.
+     */
+    static bool CheckRewardShape(const CTransaction& coinbase, uint32_t nHeight,
+                                 std::string& error);
+    /** Whether CheckRewardShape judges a block at this height (false with no chain params loaded, and for genesis). */
+    static bool RewardShapeInForce(uint32_t nHeight);
+    static constexpr const char* kRewardShapeErrorPrefix = "Reward shape: ";
+    static bool IsRewardShapeError(const std::string& error) {
+        return error.find(kRewardShapeErrorPrefix) != std::string::npos;
+    }
+
+    /**
      * CheckNoDuplicateTransactions - Verify no duplicate TXs in block
      *
      * @param transactions Vector of all transactions in block
