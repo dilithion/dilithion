@@ -353,7 +353,7 @@ jobs:
       # Only a real tag push on the public repository writes a Release; a dispatch, a re-run of a dispatch and the private
       # rehearsal never do. The Release gets the asset only: the per-job sums stay in the workflow artifact (review R1 H1, M4).
       if: github.event_name == 'push' && github.repository == 'dilithion/dilithion' && startsWith(github.ref, 'refs/tags/v') && !startsWith(github.ref_name, 'v0-rehearsal-')
-      uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
+      uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
       with:
         draft: true
         fail_on_unmatched_files: true
