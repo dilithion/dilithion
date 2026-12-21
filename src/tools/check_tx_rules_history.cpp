@@ -121,6 +121,8 @@ int main(int argc, char* argv[]) {
     } else {
         std::cerr << "network must be mainnet|dilv" << std::endl; return 2;
     }
+    // The reward-shape rule is replayed over the whole DilV chain (the live switch height is above the tip).
+    if (net == "dilv") Dilithion::g_chainParams->rewardShapeHeight = 1;
     const Dilithion::ChainParams& P = *Dilithion::g_chainParams;
     const uint32_t maturity = static_cast<uint32_t>(P.coinbaseMaturity);   // legacy (coins below v460ActivationHeight)
     const uint32_t maturityV460 = static_cast<uint32_t>(P.coinbaseMaturityV460);
@@ -170,7 +172,7 @@ int main(int argc, char* argv[]) {
     txmap.reserve(chainHashes.size() * 2);
 
     // Predicate counters (each is a count of VIOLATING units at height h).
-    Counter cR4, cX13, cX11, cR2mat, cR2bip68, cX6, cCB;
+    Counter cR4, cX13, cX11, cR2mat, cR2bip68, cX6, cCB, cRS;
     // Corroboration / map soundness.
     long long unresolvedInputs = 0, readFail = 0, deserFail = 0, heightMismatch = 0;
     // Informational.
@@ -340,6 +342,12 @@ int main(int argc, char* argv[]) {
             if (!validator.CheckCoinbase(judged[0], static_cast<uint32_t>(h), static_cast<CAmount>(totalFees), ecb)) cCB.hit(h);
         }
 
+        // RS — CBlockValidator::CheckRewardShape (DilV only: the tool switches it on from height 1).
+        if (net == "dilv" && h >= 1) {
+            std::string ers;
+            if (!CBlockValidator::CheckRewardShape(judged[0], static_cast<uint32_t>(h), ers)) cRS.hit(h);
+        }
+
         if ((h % 25000) == 0 && h > 0) {
             std::cout << "  progress h=" << h << " R4=" << cR4.n << " X13=" << cX13.n << " X11=" << cX11.n
                       << " R2a=" << cR2mat.n << " R2b=" << cR2bip68.n << " X6=" << cX6.n << " CB=" << cCB.n
@@ -365,6 +373,7 @@ int main(int argc, char* argv[]) {
     line("R2b_BIP68_BLOCKLOCK_SIGNED", cR2bip68);
     line("X6_PINNED_DEV_OUTPUTS", cX6);
     line("CB_SHIPPED_CHECKCOINBASE", cCB);
+    line("RS_REWARD_SHAPE", cRS);
     std::cout << "SOUNDNESS: unresolved_inputs=" << unresolvedInputs << " read_fail=" << readFail
               << " deser_fail=" << deserFail << " index_height_mismatch=" << heightMismatch << std::endl;
     std::cout << "INFO: version_min=" << minVersion << " version_max=" << maxVersion

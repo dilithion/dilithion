@@ -2468,9 +2468,10 @@ bool CChainState::ShouldReplaceVDFTip(CBlockIndex* pindexNew, const CBlock* pblo
         // A STATE_UNAVAILABLE decline records the candidate for re-activation
         // (B4), as the Case 3b site does, and is not a verdict: nothing is
         // stamped. A REJECT stamps the candidate here, as ConnectTip would.
-        // (Defence in depth: the gate's only unavailable source today is null
-        // chain parameters, which the check at the top of this function has
-        // already returned on.)
+        // (Defence in depth: the gate answers unavailable for null chain
+        // parameters, which the check at the top of this function has already
+        // returned on, and, from the reward shape height on, for bytes that are
+        // not the candidate's block; the arriving block has passed the body gate.)
         std::string gateErr;
         bool gateUnavailable = false;
         if (!VDFReplacementProofGate(pindexNew, *pblockNew, gateErr, &gateUnavailable)) {
@@ -3554,6 +3555,41 @@ bool CChainState::VDFReplacementProofGate(CBlockIndex* pindexNew, const CBlock& 
     if ((pindexNew->nStatus & CBlockIndex::BLOCK_FAILED_VALID) != 0) {
         why = "candidate is already judged invalid";
         return false;
+    }
+    if (CBlockValidator::RewardShapeInForce(static_cast<uint32_t>(pindexNew->nHeight))) {
+        // From the reward shape height on, the gate judges only bytes that ARE the block
+        // behind the candidate's hash. The optional selector reads them from disk, and bytes
+        // that cannot be read, or that belong to another header (the hash, the transaction
+        // root, or a repeated transaction that leaves the root unchanged), say something
+        // about this node's storage, not about the block: nothing is stamped, for the shape
+        // or for the proof check below. Below that height the gate is the v4.6.0 one.
+        CBlockValidator shapeValidator;
+        std::vector<CTransactionRef> shapeTxs;
+        std::string shapeErr;
+        bool bytesAreTheBlock = false;
+        if (block.ComputeHash() != pindexNew->GetBlockHash()) {
+            shapeErr = "another block's header";
+        } else {
+            bytesAreTheBlock = shapeValidator.DeserializeBlockTransactions(block, shapeTxs, shapeErr) && !shapeTxs.empty() &&
+                               shapeValidator.VerifyMerkleRoot(block, shapeTxs, shapeErr) &&
+                               shapeValidator.CheckNoDuplicateTransactions(shapeTxs, shapeErr);
+        }
+        if (!bytesAreTheBlock) {
+            why = "VDFReplacementProofGate: STATE_UNAVAILABLE -- the bytes are not the block behind the candidate (" +
+                  shapeErr + ")";
+            if (unavailable) *unavailable = true;
+            return false;
+        }
+        // The reward transaction's shape is judged from the block alone, before the
+        // tip comes off (CBlockValidator::CheckRewardShape).
+        if (!CBlockValidator::CheckRewardShape(*shapeTxs[0], static_cast<uint32_t>(pindexNew->nHeight), shapeErr)) {
+            why = "VDFReplacementProofGate: REJECT -- " + shapeErr;
+            pindexNew->nStatus |= CBlockIndex::BLOCK_FAILED_VALID;
+            if (pdb != nullptr) {
+                pdb->WriteBlockIndex(pindexNew->GetBlockHash(), *pindexNew);
+            }
+            return false;
+        }
     }
     // The same IBD input ConnectTip passes, so this gate never refuses a
     // candidate ConnectTip would accept (and the assume-valid skip agrees).

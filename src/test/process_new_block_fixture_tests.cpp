@@ -116,6 +116,7 @@
 
 #include <cstdio>
 #include <boost/test/unit_test.hpp>
+#include <test/reward_shape_fixture.h>
 #include <test/slot_clock_violation_fixture.h>
 
 #include <consensus/chain.h>
@@ -215,7 +216,7 @@ CTransactionRef MakeCoinbaseLikeTx(uint8_t fill) {
     std::vector<uint8_t> sig{0xCB, fill};
     tx.vin.push_back(CTxIn(nullPrev, 0xFFFFFFFFu, sig, CTxIn::SEQUENCE_FINAL));
     std::vector<uint8_t> scriptPubKey(20, fill);
-    tx.vout.push_back(CTxOut(50 * COIN, scriptPubKey));
+    AddRewardOutputs(tx, 1, scriptPubKey);
     return MakeTransactionRef(std::move(tx));
 }
 
@@ -739,7 +740,7 @@ CTransactionRef MakeTwoInputCoinbaseLikeTx(uint8_t fill, uint8_t secondPrevFill)
         std::memset(prev.data, secondPrevFill, 32);
         tx.vin.push_back(CTxIn(prev, 0, std::vector<uint8_t>(64, fill), CTxIn::SEQUENCE_FINAL));
     }
-    tx.vout.push_back(CTxOut(50 * COIN, std::vector<uint8_t>(20, fill)));
+    AddRewardOutputs(tx, 1, std::vector<uint8_t>(20, fill));
     return MakeTransactionRef(std::move(tx));
 }
 
@@ -1865,7 +1866,7 @@ CTransactionRef MakeMIKCoinbase(const DFMP::CMiningIdentityKey& mik, const uint2
     tx.nLockTime = 0;
     uint256 nullPrev;
     tx.vin.push_back(CTxIn(nullPrev, 0xFFFFFFFFu, ss, CTxIn::SEQUENCE_FINAL));
-    tx.vout.push_back(CTxOut(50 * COIN, std::vector<uint8_t>(20, fill)));
+    AddRewardOutputs(tx, 1, std::vector<uint8_t>(20, fill));
     return MakeTransactionRef(std::move(tx));
 }
 

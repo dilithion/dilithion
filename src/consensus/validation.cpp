@@ -9,6 +9,7 @@
 #include <consensus/params.h>
 #include <core/chainparams.h>
 #include <crypto/sha3.h>
+#include <script/script.h>
 #include <amount.h>
 #include <util/assert.h>
 #include <set>
@@ -120,6 +121,65 @@ bool CBlockValidator::CoinbaseHasPinnedDevOutputs(const CTransaction& coinbase, 
     }
     if (!foundDevReward) {
         error = "Missing Dev Reward output in coinbase (address: DRne9ygVbQJFKma1pyEMPpyRbjmVKNcbWe)";
+        return false;
+    }
+    return true;
+}
+
+bool CBlockValidator::RewardShapeInForce(uint32_t nHeight) {
+    if (!Dilithion::g_chainParams) return false;
+    if (nHeight == 0) return false;
+    return static_cast<int64_t>(nHeight) >= static_cast<int64_t>(Dilithion::g_chainParams->rewardShapeHeight);
+}
+
+bool CBlockValidator::CheckRewardShape(const CTransaction& coinbase, uint32_t nHeight,
+                                       std::string& error) {
+    if (!RewardShapeInForce(nHeight)) return true;
+
+    uint64_t requiredDevFund = 0, requiredDevReward = 0;
+    RequiredDevTax(nHeight, requiredDevFund, requiredDevReward);
+    const uint64_t nSubsidy = CalculateBlockSubsidy(nHeight);
+    const uint64_t minerShare = nSubsidy - requiredDevFund - requiredDevReward;
+
+    if (coinbase.vout.size() != 3) {
+        error = std::string(kRewardShapeErrorPrefix) + "reward transaction must have exactly 3 outputs, has " +
+                std::to_string(coinbase.vout.size());
+        return false;
+    }
+    // Rule 1a: the first output is a plain address payment.
+    {
+        const std::vector<uint8_t>& firstSpk = coinbase.vout[0].scriptPubKey;
+        const CScript first(firstSpk.begin(), firstSpk.end());
+        if (!first.IsPayToPublicKeyHash()) {
+            error = std::string(kRewardShapeErrorPrefix) + "first output must be a plain address payment";
+            return false;
+        }
+    }
+    const std::vector<uint8_t>& fundSpk   = PinnedDevFundScript();
+    const std::vector<uint8_t>& rewardSpk = PinnedDevRewardScript();
+    const CTxOut& a = coinbase.vout[1];
+    const CTxOut& b = coinbase.vout[2];
+    const bool fundThenReward = a.scriptPubKey == fundSpk && b.scriptPubKey == rewardSpk;
+    const bool rewardThenFund = a.scriptPubKey == rewardSpk && b.scriptPubKey == fundSpk;
+    if (!fundThenReward && !rewardThenFund) {
+        error = std::string(kRewardShapeErrorPrefix) + "outputs 2 and 3 must be the Dev Fund and Dev Reward outputs";
+        return false;
+    }
+    const uint64_t fundValue   = fundThenReward ? a.nValue : b.nValue;
+    const uint64_t rewardValue = fundThenReward ? b.nValue : a.nValue;
+    if (fundValue != requiredDevFund) {
+        error = std::string(kRewardShapeErrorPrefix) + "Dev Fund output must be exactly " +
+                std::to_string(requiredDevFund) + ", got " + std::to_string(fundValue);
+        return false;
+    }
+    if (rewardValue != requiredDevReward) {
+        error = std::string(kRewardShapeErrorPrefix) + "Dev Reward output must be exactly " +
+                std::to_string(requiredDevReward) + ", got " + std::to_string(rewardValue);
+        return false;
+    }
+    if (coinbase.vout[0].nValue < minerShare) {
+        error = std::string(kRewardShapeErrorPrefix) + "first output must hold at least " +
+                std::to_string(minerShare) + ", got " + std::to_string(coinbase.vout[0].nValue);
         return false;
     }
     return true;
@@ -383,6 +443,8 @@ bool CBlockValidator::CheckCoinbase(
     // Every block must include outputs to Dev Fund and Dev Reward addresses
     // NOTE: Only enforced on MAINNET - testnet blocks don't require tax outputs
     // =========================================================================
+
+    if (!CheckRewardShape(coinbase, nHeight, error)) return false;
 
     // Skip mining tax validation on testnet (allows existing testnet chain to continue)
     bool isTestnet = Dilithion::g_chainParams && Dilithion::g_chainParams->IsTestnet();

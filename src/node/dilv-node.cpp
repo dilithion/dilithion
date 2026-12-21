@@ -6926,6 +6926,19 @@ load_genesis_block:  // Bug #29: Label for automatic retry after blockchain wipe
             uint256 blockHash = block.GetHash();
             std::cout << "[VDF] Processing mined VDF block: " << blockHash.GetHex().substr(0, 16) << "..." << std::endl;
 
+            // The same reward-shape function the node applies on arrival and connect, before anything is saved. With no
+            // parent there is no height to judge at; the parent check below then refuses the block, as before.
+            if (const CBlockIndex* pparentShape = g_chainstate.GetBlockIndex(block.hashPrevBlock)) {
+                CBlockValidator shapeValidator;
+                std::vector<CTransactionRef> shapeTxs;
+                std::string shapeErr;
+                if (shapeValidator.DeserializeBlockTransactions(block, shapeTxs, shapeErr) && !shapeTxs.empty() &&
+                    !CBlockValidator::CheckRewardShape(*shapeTxs[0], static_cast<uint32_t>(pparentShape->nHeight + 1), shapeErr)) {
+                    std::cerr << "[VDF] Block NOT saved or sent: " << shapeErr << std::endl;
+                    return;
+                }
+            }
+
             // Save block
             if (!blockchain.WriteBlock(blockHash, block)) {
                 std::cerr << "[VDF] ERROR: Failed to save block" << std::endl;

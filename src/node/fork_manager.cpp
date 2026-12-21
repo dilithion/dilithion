@@ -1038,6 +1038,23 @@ bool ForkManager::PreValidateBlock(ForkBlock& forkBlock, CBlockchainDB& db, Fork
         }
     }
 
+    // The reward transaction's shape (CBlockValidator::CheckRewardShape), judged from the block alone, so a block
+    // that breaks it is refused here, before any fork is activated and before the tip comes off. A body that cannot
+    // be read is not a verdict: Step 1 below refuses it.
+    {
+        CBlockValidator shapeValidator;
+        std::vector<CTransactionRef> shapeTxs;
+        std::string shapeErr;
+        if (shapeValidator.DeserializeBlockTransactions(forkBlock.block, shapeTxs, shapeErr) && !shapeTxs.empty() &&
+            !CBlockValidator::CheckRewardShape(*shapeTxs[0], static_cast<uint32_t>(forkBlock.height), shapeErr)) {
+            forkBlock.status = ForkBlockStatus::INVALID;
+            forkBlock.invalidReason = shapeErr;
+            forkBlock.rejectKind = ForkRejectKind::Definitive;
+            std::cerr << "[ForkManager] Block " << forkBlock.height << " failed the reward shape check: " << shapeErr << std::endl;
+            return false;
+        }
+    }
+
     // Step 1: Validate block structure
     bool structureTransient = false;
     if (!ValidateBlockStructure(forkBlock.block, &structureTransient)) {

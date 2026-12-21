@@ -2028,6 +2028,9 @@ public:
      *  - STATE_UNAVAILABLE: this node cannot evaluate the rule. Not a verdict:
      *    nothing is stamped and `unavailable` is set true so the caller can
      *    record the candidate for re-activation.
+     * From ChainParams::rewardShapeHeight on it also judges the reward shape
+     * (CBlockValidator::CheckRewardShape; a wrong shape is a REJECT), and bytes
+     * that are not the block behind the candidate's hash are STATE_UNAVAILABLE.
      * A candidate already stamped BLOCK_FAILED_VALID is declined without
      * re-verifying. A null candidate is declined too (nothing to judge).
      */

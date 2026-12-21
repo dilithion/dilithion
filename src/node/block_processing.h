@@ -344,6 +344,17 @@ void SetTestIdentityVerdictPause(std::function<void()> pause);
 void SetTestIdentityActionPause(std::function<void()> pause);
 
 /**
+ * @brief `hash` is a block marked failed, or a block on one. If the lowest failed block under it was refused for its reward
+ * shape, remember that one as "refused, not scored" with everything stored on it, so its headers are no longer the ones the
+ * node follows. The answer is whether that was done.
+ *
+ * Arrival does this itself. This is for a block that was stored before the node updated and then refused at connect, which
+ * only marks the block. It reads the stored block; false, before any read, on DIL and on DilV below the rule's height.
+ * Takes cs_main and cs_headers one at a time; call it with neither held.
+ */
+bool RememberStoredShapeRefusal(NodeContext& ctx, CBlockchainDB& db, const uint256& hash);
+
+/**
  * @brief v4.6.0 D-15 arrival identity verdict (panel LF-1 / LF-2 / R2-1): true
  * when the block's DFMP identity verdict is FAIL, computed under the SAME
  * cs_main hold that confirms its parent is on the active chain (ancestry from

@@ -43,6 +43,8 @@ jobs:
   build-and-test:
     name: Build and Test (${{ matrix.compiler }}, ${{ matrix.build_type }})
     runs-on: ubuntu-24.04
+    # 60 -> 75 (2026-12-19): the gcc/Release leg now takes 57-59 min with every
+    # suite PASSING, and was cut at 60 once in its last step. No test changed.
     # 45 -> 60 (2026-10-02): the fast tier grew from 31 to ~97 suites and this
     # leg measured 39-43 min on every run since 2026-09-27, then crossed 45 on
     # run 36973165023 with every suite PASSING (no hang: one PASS per second up
@@ -66,7 +68,7 @@ jobs:
     #
     # So the literal stays, and the agreement is ENFORCED instead of assumed:
     # test_run_with_hang_capture.sh greps both and fails if they differ.
-    timeout-minutes: 60
+    timeout-minutes: 75
 
     strategy:
       fail-fast: false
@@ -1157,12 +1159,14 @@ jobs:
   coverage:
     name: Code Coverage (LCOV)
     runs-on: ubuntu-24.04
+    # 70 -> 90 (2026-12-19): same cause as below. A slow runner was cut at 70 with
+    # no suite failing; the same tests take 43 min on a normal one.
     # 45 -> 70. The cap is a hang guard (kept), but a normal run is ~20-22 min of
     # tests plus ~6 min build, i.e. no headroom for a slow runner. Runs 37788177734
     # and 37789961760 were CANCELLED at the cap with every suite uniformly 1.6-2x
     # slower (vdf_connect_tests 644 s vs ~310 s); runner variance, not code.
     # Coverage is not reduced. (Previously: "Reduced after skipping slow wallet_hd_tests (BUG-77)".)
-    timeout-minutes: 70
+    timeout-minutes: 90
 
     steps:
     - name: Checkout code

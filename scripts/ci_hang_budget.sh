@@ -24,7 +24,7 @@
 # ============================================================================
 set -uo pipefail
 
-CEILING_MIN="${JOB_CEILING_MIN:-60}"
+CEILING_MIN="${JOB_CEILING_MIN:-75}"
 CEILING_SEC=$(( CEILING_MIN * 60 ))
 CAPTURE_MARGIN=240        # gdb attach + dump + artifact upload
 MIN_BUDGET=300            # never watchdog a run into uselessness
