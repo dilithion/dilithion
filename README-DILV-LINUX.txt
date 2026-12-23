@@ -20,7 +20,9 @@ With DilV you can:
   - Mine DilV using any CPU (fair VDF distribution)
   - Send fast quantum-resistant payments (~45s blocks)
   - Use DilV for x402 micropayments and AI agent payments
-  - Atomically swap DilV for DIL (trustless, no exchange)
+
+Swapping DilV for DIL directly is not available yet.
+Please don't use the swap or HTLC commands in this version.
 
 Exchange rate: ~10 DilV = 1 DIL (natural emission ratio)
 
@@ -125,8 +127,8 @@ A: NYC:       138.197.68.128:9444   (Primary)
    Sydney:    134.199.159.83:9444   (Oceania)
 
 Q: How do I swap DilV for DIL?
-A: Use the built-in atomic swap RPC commands (trustless, no
-   exchange needed). See: dilv-node --help
+A: Swapping DilV for DIL directly is not available yet.
+   Please don't use the swap or HTLC commands in this version.
 
 ================================================================
   SYSTEM REQUIREMENTS
