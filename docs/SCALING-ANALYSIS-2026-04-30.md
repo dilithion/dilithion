@@ -64,7 +64,7 @@ Verified directly against the codebase (initial Explore agents made errors I had
 ### Already-implemented infrastructure (good news)
 - **Compact Blocks (BIP 152): fully implemented** in [src/net/blockencodings.h/cpp](../src/net/blockencodings.h). Foundation for safely raising block size if ever needed.
 - **HTLCs: fully implemented** in [src/script/htlc.cpp](../src/script/htlc.cpp) — supports SHA3-256 hashing, Dilithium-3 sig/pubkey, both claim and refund paths
-- **Atomic swaps: implemented** with cross-chain orchestration ([src/script/atomic_swap.h/cpp](../src/script/atomic_swap.h))
+- **Atomic swaps: implemented** with cross-chain orchestration ([src/script/atomic_swap.h/cpp](../src/script/atomic_swap.h)). Swapping DilV for DIL directly is not available yet. Please don't use the swap or HTLC commands in this version.
 - **OP_CHECKLOCKTIMEVERIFY (CLTV)** and **OP_CHECKSEQUENCEVERIFY (CSV)**: both supported ([src/script/interpreter.cpp:481, 509](../src/script/interpreter.cpp))
 - **Parallel signature verification: implemented** ([src/consensus/signature_batch_verifier.h/cpp](../src/consensus/signature_batch_verifier.h)) — 4–16 worker threads doing parallel single-verifies (NOT true Dilithium batch verification, which is a separate optimization)
 

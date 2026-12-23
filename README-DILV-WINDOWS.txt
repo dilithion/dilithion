@@ -20,7 +20,9 @@ With DilV you can:
   - Mine DilV using any CPU (fair VDF distribution)
   - Send fast quantum-resistant payments (~45s blocks)
   - Use DilV for x402 micropayments and AI agent payments
-  - Atomically swap DilV for DIL (trustless, no exchange)
+
+Swapping DilV for DIL directly is not available yet.
+Please don't use the swap or HTLC commands in this version.
 
 Exchange rate: ~10 DilV = 1 DIL (natural emission ratio)
 
@@ -106,8 +108,8 @@ A: This is a false positive common with cryptocurrency miners.
    Security settings.
 
 Q: How do I swap DilV for DIL?
-A: Use the built-in atomic swap RPC from the command prompt.
-   See the website for a step-by-step guide.
+A: Swapping DilV for DIL directly is not available yet.
+   Please don't use the swap or HTLC commands in this version.
 
 ================================================================
   SYSTEM REQUIREMENTS

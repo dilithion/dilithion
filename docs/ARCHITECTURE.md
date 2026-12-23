@@ -598,7 +598,7 @@ Binary format (see Wallet File Format section above)
 ## Future Enhancements
 
 1. **Lightning Network**: Layer-2 scaling solution
-2. **Atomic Swaps**: Cross-chain transactions
+2. **Atomic Swaps**: Cross-chain transactions. Swapping DilV for DIL directly is not available yet. Please don't use the swap or HTLC commands in this version.
 3. **HD Wallets**: BIP32-style hierarchical deterministic wallets
 4. **Multi-Signature**: M-of-N transaction signatures
 5. **Pruning**: Remove old block data to save space
