@@ -478,6 +478,7 @@ private:
     uint32_t nHDAccountIndex;                  // Current account (default: 0)
     uint32_t nHDExternalChainIndex;            // Next receive address index
     uint32_t nHDInternalChainIndex;            // Next change address index
+    CDilithiumAddress m_rotatingMiningAddress; // Current --rotate-mining-address address (not saved)
 
     // HD address mappings
     std::map<CDilithiumAddress, CHDKeyPath> mapAddressToPath;  // Address -> derivation path
@@ -1090,6 +1091,18 @@ public:
      * @return New receiving address, or empty if not HD wallet or locked
      */
     CDilithiumAddress GetNewHDAddress();
+
+    /**
+     * Get the reward address for --rotate-mining-address
+     *
+     * Block templates are rebuilt far more often than blocks are won. Returns
+     * the same address until the wallet has seen an output paid to it, and only
+     * then derives (and saves) the next one, so an address is used up per block
+     * won and not per template built.
+     *
+     * @return Reward address, or empty if not HD wallet or locked
+     */
+    CDilithiumAddress GetRotatingMiningAddress();
 
     /**
      * Get change address for HD wallet

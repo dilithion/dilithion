@@ -1425,4 +1425,50 @@ BOOST_AUTO_TEST_CASE(wal1_sync_function_orders_discovery_before_rescan) {
     BOOST_CHECK(discover < incr);
 }
 
+// ============================================================================
+// --rotate-mining-address: one address per block won, not per template built
+// ============================================================================
+
+BOOST_AUTO_TEST_CASE(rotating_mining_address_changes_only_after_a_reward) {
+    CWallet wallet;
+    std::string mnemonic;
+    BOOST_REQUIRE(wallet.GenerateHDWallet(mnemonic));
+
+    uint32_t account, before, after, internal_idx;
+    BOOST_REQUIRE(wallet.GetHDWalletInfo(account, before, internal_idx));
+
+    const CDilithiumAddress first = wallet.GetRotatingMiningAddress();
+    BOOST_REQUIRE(first.IsValid());
+
+    // Rebuilding the template must not use up addresses
+    for (int i = 0; i < 50; ++i) {
+        BOOST_CHECK(wallet.GetRotatingMiningAddress() == first);
+    }
+    BOOST_REQUIRE(wallet.GetHDWalletInfo(account, after, internal_idx));
+    BOOST_CHECK_EQUAL(after, before + 1);
+
+    // An output to another address of the wallet changes nothing
+    uint256 other_txid;
+    other_txid.data[0] = 1;
+    BOOST_REQUIRE(wallet.AddTxOut(other_txid, 0, 1000, wallet.GetAddresses().front(), 10));
+    BOOST_CHECK(wallet.GetRotatingMiningAddress() == first);
+
+    // A reward to it moves on to the next address, once
+    uint256 reward_txid;
+    reward_txid.data[0] = 2;
+    BOOST_REQUIRE(wallet.AddTxOut(reward_txid, 0, 1000, first, 11));
+    const CDilithiumAddress second = wallet.GetRotatingMiningAddress();
+    BOOST_REQUIRE(second.IsValid());
+    BOOST_CHECK(!(second == first));
+    BOOST_CHECK(wallet.GetRotatingMiningAddress() == second);
+    BOOST_REQUIRE(wallet.GetHDWalletInfo(account, after, internal_idx));
+    BOOST_CHECK_EQUAL(after, before + 2);
+}
+
+BOOST_AUTO_TEST_CASE(rotating_mining_address_needs_an_hd_wallet) {
+    CWallet wallet;
+    BOOST_REQUIRE(wallet.GenerateNewKey());
+    BOOST_CHECK(!wallet.GetRotatingMiningAddress().IsValid());
+}
+
 BOOST_AUTO_TEST_SUITE_END()

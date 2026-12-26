@@ -1374,8 +1374,8 @@ static std::optional<CBlockTemplate> BuildMiningTemplateUnchecked(CBlockchainDB&
             minerPubKeyHash.assign(addrData.begin() + 1, addrData.begin() + 21);
         }
     } else if (g_node_state.rotate_mining_address && wallet.IsHDWallet()) {
-        // Rotating address mode: derive a new HD address for each block
-        minerAddress = wallet.GetNewHDAddress();
+        // Rotating address mode: a new HD address after each block won (not per template)
+        minerAddress = wallet.GetRotatingMiningAddress();
         if (!minerAddress.IsValid()) {
             // Fallback to default if HD derivation fails (e.g. wallet locked)
             minerAddress = wallet.GetNewAddress();
