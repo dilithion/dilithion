@@ -5469,6 +5469,29 @@ CDilithiumAddress CWallet::GetNewHDAddress() {
     return CDilithiumAddress();
 }
 
+CDilithiumAddress CWallet::GetRotatingMiningAddress() {
+    {
+        std::lock_guard<std::mutex> lock(cs_wallet);
+
+        // The current address must still belong to this wallet (a restore replaces
+        // the HD chain) and must not have been paid yet.
+        if (fIsHDWallet && mapAddressToPath.count(m_rotatingMiningAddress) != 0) {
+            const bool paid = std::any_of(mapWalletTx.begin(), mapWalletTx.end(),
+                [this](const auto& entry) { return entry.second.address == m_rotatingMiningAddress; });
+            if (!paid) {
+                return m_rotatingMiningAddress;
+            }
+        }
+    }
+
+    // GetNewHDAddress() takes cs_wallet itself
+    CDilithiumAddress next = GetNewHDAddress();
+
+    std::lock_guard<std::mutex> lock(cs_wallet);
+    m_rotatingMiningAddress = next;
+    return next;
+}
+
 CDilithiumAddress CWallet::GetChangeAddress() {
     std::lock_guard<std::mutex> lock(cs_wallet);
 
