@@ -32,6 +32,58 @@ function _v0Labels(): array {
 }
 
 /**
+ * Compute Dilithion difficulty from compact nBits (hex string or integer),
+ * matching RPC getblockchaininfo (max target = 0x1f060000).
+ * Returns null if bits is missing, negative (sign bit set), or has zero mantissa.
+ */
+function computeDifficultyFromBits($bitsRaw): ?float {
+    if ($bitsRaw === null || $bitsRaw === '') {
+        return null;
+    }
+    if (is_string($bitsRaw)) {
+        $trimmed = trim($bitsRaw);
+        if (!preg_match('/^(?:0x)?([0-9a-fA-F]{1,8})$/i', $trimmed, $m)) {
+            return null;
+        }
+        $cur = (int)hexdec($m[1]);
+    } elseif (is_int($bitsRaw) || is_float($bitsRaw)) {
+        $cur = (int)$bitsRaw;
+    } else {
+        return null;
+    }
+    if ($cur <= 0 || ($cur & 0x00800000) !== 0) {
+        return null;
+    }
+    $maxBits = 0x1f060000;
+    $maxExp = $maxBits >> 24;
+    $maxMantissa = $maxBits & 0x7fffff;
+    $curExp = $cur >> 24;
+    $curMantissa = $cur & 0x7fffff;
+    if ($curMantissa <= 0) {
+        return null;
+    }
+    $difficulty = ($maxMantissa / $curMantissa) * pow(256.0, $maxExp - $curExp);
+    return is_finite($difficulty) ? $difficulty : null;
+}
+
+/**
+ * Populate raw getblock payload with a computed numeric `difficulty` when
+ * the node's getblock RPC does not include one (fixes explorer block-detail N/A).
+ */
+function ensureBlockDifficulty(?array $block): ?array {
+    if (!is_array($block)) {
+        return $block;
+    }
+    if (!isset($block['difficulty']) && isset($block['bits'])) {
+        $computed = computeDifficultyFromBits($block['bits']);
+        if ($computed !== null) {
+            $block['difficulty'] = round($computed, 8);
+        }
+    }
+    return $block;
+}
+
+/**
  * Transform a raw getblock response into v0's camelCase shape.
  * Computes reward/fees from coinbase vout sum + Bitcoin-style halving subsidy.
  */
@@ -90,17 +142,9 @@ function transformBlockV0(?array $block): ?array {
     if (isset($block['difficulty'])) {
         $difficulty = (float)$block['difficulty'];
     } elseif (isset($block['bits'])) {
-        $bitsRaw = $block['bits'];
-        $cur = is_string($bitsRaw) ? hexdec($bitsRaw) : (int)$bitsRaw;
-        if ($cur > 0) {
-            $maxBits = 0x1f060000;
-            $maxExp = $maxBits >> 24;
-            $maxMantissa = $maxBits & 0x7fffff;
-            $curExp = $cur >> 24;
-            $curMantissa = $cur & 0x7fffff;
-            if ($curMantissa > 0) {
-                $difficulty = ($maxMantissa / $curMantissa) * pow(256.0, $maxExp - $curExp);
-            }
+        $computed = computeDifficultyFromBits($block['bits']);
+        if ($computed !== null) {
+            $difficulty = $computed;
         }
     }
 
