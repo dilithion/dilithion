@@ -28,9 +28,10 @@ source on Linux, macOS, and Windows.
 - **GCC 11+** or **Clang 14+** with C++17 support
 - **GNU Make** 4.0+
 - **CMake** 3.16+ (for RandomX)
-- **LevelDB** 1.22+
+- **LevelDB** 1.22+ (with Snappy on Linux/macOS)
 - **OpenSSL** 3.0+
 - **GMP** (for chiavdf) — `libgmp-dev` / `gmp` / `libgmpxx`
+- **MiniUPnPc** — `libminiupnpc-dev` / `miniupnpc`
 - **pkg-config**
 
 ### Linux (Ubuntu/Debian)
@@ -39,8 +40,8 @@ source on Linux, macOS, and Windows.
 sudo apt-get update
 sudo apt-get install -y \
     build-essential git cmake pkg-config \
-    libleveldb-dev libssl-dev \
-    libgmp-dev libgmpxx4ldbl \
+    libleveldb-dev libsnappy-dev libssl-dev \
+    libminiupnpc-dev libgmp-dev libgmpxx4ldbl \
     libboost-all-dev \
     python3 python3-pip
 ```
@@ -49,7 +50,7 @@ sudo apt-get install -y \
 
 ```bash
 # With Homebrew
-brew install cmake leveldb openssl@3 gmp boost pkg-config
+brew install cmake leveldb openssl@3 gmp miniupnpc boost pkg-config
 ```
 
 If linking fails, `OpenSSL` may need explicit paths:
@@ -72,6 +73,7 @@ pacman -S --needed \
     mingw-w64-x86_64-pkg-config \
     mingw-w64-x86_64-leveldb \
     mingw-w64-x86_64-openssl \
+    mingw-w64-x86_64-miniupnpc \
     mingw-w64-x86_64-gmp \
     mingw-w64-x86_64-boost
 ```
