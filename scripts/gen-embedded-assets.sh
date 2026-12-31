@@ -60,7 +60,7 @@ emit_text() {
 emit_binary() {
     local idx="$1" src="$2"
     local n
-    n=$(wc -c < "$src")
+    n=$(wc -c < "$src" | tr -d '[:space:]')
     printf 'static const unsigned char %s_Bytes[] = {\n' "$(sym "$idx")"
     # od -> "0xNN," stream, 12 per line. Portable (no xxd in MSYS2).
     od -An -v -tx1 "$src" | awk '{ for (i = 1; i <= NF; i++) { printf "0x%s,", $i; if (++c % 12 == 0) printf "\n" } } END { printf "\n" }'
@@ -96,7 +96,7 @@ HEADER
     for entry in "${ASSETS[@]}"; do
         IFS='|' read -r path src mime kind <<< "$entry"
         [[ -f "$src" ]] || { echo "error: $src missing" >&2; exit 1; }
-        printf '// %s  (from %s, %s bytes)\n' "$path" "$src" "$(wc -c < "$src")"
+        printf '// %s  (from %s, %s bytes)\n' "$path" "$src" "$(wc -c < "$src" | tr -d '[:space:]')"
         if [[ "$kind" == "text" ]]; then
             emit_text "$i" "$src"
         else
