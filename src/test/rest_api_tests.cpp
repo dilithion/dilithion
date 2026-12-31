@@ -1392,4 +1392,45 @@ BOOST_AUTO_TEST_CASE(info_reports_the_network_name_of_the_chain_the_node_runs_on
     BOOST_CHECK(std::string(mainnet.GetNetworkName()) != std::string(dilv.GetNetworkName()));
 }
 
+BOOST_AUTO_TEST_CASE(info_computes_difficulty_from_dilithion_max_target_and_guards_zero_mantissa) {
+    DiskChain chain("info_diff", 2);
+    const uint256 tipHash = chain.hashes.back();
+    BOOST_REQUIRE(chain.db.WriteBestBlock(tipHash));
+
+    CRestAPI rest;
+    rest.RegisterBlockchain(&chain.db);
+    rest.RegisterChainState(&g_chainstate);
+
+    CBlock tipBlock;
+    BOOST_REQUIRE(chain.db.ReadBlock(tipHash, tipBlock));
+
+    // Max target (0x1f060000) -> difficulty 1.00000000
+    tipBlock.nBits = 0x1f060000;
+    BOOST_REQUIRE(chain.db.WriteBlock(tipHash, tipBlock));
+    {
+        const std::string r = rest.HandleRequest("GET", "/api/v1/info", "", "127.0.0.1");
+        BOOST_REQUIRE_EQUAL(StatusOf(r), "200");
+        BOOST_CHECK_MESSAGE(Contains(r, "\"difficulty\":1.00000000"), r);
+    }
+
+    // One byte tighter exponent (0x1e060000) -> difficulty 256.00000000
+    tipBlock.nBits = 0x1e060000;
+    BOOST_REQUIRE(chain.db.WriteBlock(tipHash, tipBlock));
+    {
+        const std::string r = rest.HandleRequest("GET", "/api/v1/info", "", "127.0.0.2");
+        BOOST_REQUIRE_EQUAL(StatusOf(r), "200");
+        BOOST_CHECK_MESSAGE(Contains(r, "\"difficulty\":256.00000000"), r);
+    }
+
+    // Zero mantissa / negative compact target -> 0.00000000 (never inf or nan)
+    for (uint32_t badBits : {0x1f000000u, 0x1f800001u, 0x00000000u}) {
+        tipBlock.nBits = badBits;
+        BOOST_REQUIRE(chain.db.WriteBlock(tipHash, tipBlock));
+        const std::string r = rest.HandleRequest("GET", "/api/v1/info", "", "127.0.0.3");
+        BOOST_REQUIRE_EQUAL(StatusOf(r), "200");
+        BOOST_CHECK_MESSAGE(Contains(r, "\"difficulty\":0.00000000"), r);
+        BOOST_CHECK_MESSAGE(!Contains(r, "inf") && !Contains(r, "nan"), r);
+    }
+}
+
 BOOST_AUTO_TEST_SUITE_END()

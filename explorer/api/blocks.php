@@ -43,7 +43,7 @@ if ($hash !== null) {
     if ($shape === 'v0') {
         sendJSON(['block' => transformBlockV0($block)]);
     }
-    sendJSON(['block' => $block]);
+    sendJSON(['block' => ensureBlockDifficulty($block)]);
 }
 
 // Single block by height
@@ -69,7 +69,7 @@ if ($height !== null) {
     if ($shape === 'v0') {
         sendJSON(['block' => transformBlockV0($block)]);
     }
-    sendJSON(['block' => $block]);
+    sendJSON(['block' => ensureBlockDifficulty($block)]);
 }
 
 // Latest blocks list with pagination
@@ -86,7 +86,7 @@ if ($shape !== 'v0' && !$noCache && $page === 1 && file_exists($cacheFile)) {
         $cached = json_decode(file_get_contents($cacheFile), true);
         if ($cached !== null && isset($cached['blocks'])) {
             // Slice the cached blocks to match the requested limit
-            $cachedBlocks = array_slice($cached['blocks'], 0, $limit);
+            $cachedBlocks = array_map('ensureBlockDifficulty', array_slice($cached['blocks'], 0, $limit));
             sendJSON([
                 'blocks' => $cachedBlocks,
                 'page' => 1,
@@ -124,7 +124,7 @@ for ($i = 0; $i < $limit && $currentHash !== null; $i++) {
         break;
     }
 
-    $blocks[] = $block;
+    $blocks[] = ensureBlockDifficulty($block);
     $currentHash = $block['previousblockhash'] ?? null;
 }
 

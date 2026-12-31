@@ -20,6 +20,7 @@
 #include <iomanip>
 #include <iostream>
 #include <algorithm>
+#include <cmath>
 
 // Rate limit endpoint names (matched in ratelimiter.cpp)
 static const std::string ENDPOINT_BALANCE = "api_balance";
@@ -41,6 +42,27 @@ bool IsImmatureCoinbase(bool coinbase, unsigned int viewHeight, unsigned int coi
 {
     return coinbase &&
            viewHeight < coinHeight + CoinbaseMaturityForCoin(Dilithion::g_chainParams, coinHeight);
+}
+
+// Compute Dilithion difficulty from compact nBits relative to max target (0x1f060000),
+// matching RPC_GetBlockchainInfo / RPC_GetBlock.
+double ComputeDifficultyFromBits(uint32_t nBits)
+{
+    const uint32_t maxBits = 0x1f060000;  // Dilithion max target
+    const int maxExp = static_cast<int>(maxBits >> 24);
+    const uint32_t maxMantissa = maxBits & 0x007fffff;
+
+    const int curExp = static_cast<int>(nBits >> 24);
+    const uint32_t curMantissa = nBits & 0x007fffff;
+
+    if (curMantissa == 0 || (nBits & 0x00800000) != 0) {
+        return 0.0;
+    }
+
+    const double difficulty =
+        (static_cast<double>(maxMantissa) / static_cast<double>(curMantissa)) *
+        std::pow(256.0, maxExp - curExp);
+    return std::isfinite(difficulty) ? difficulty : 0.0;
 }
 }  // namespace
 
@@ -667,26 +689,11 @@ std::string CRestAPI::HandleInfo(const std::string& clientIP) {
     // Get chain name from configuration
     std::string chain = m_testnet ? "test" : "main";
 
-    // Calculate difficulty
-    double difficulty = 1.0;
+    // Calculate difficulty (consistent with RPC getblockchaininfo / getblock)
+    double difficulty = 0.0;
     CBlock bestBlock;
     if (m_blockchain->ReadBlock(bestBlockHash, bestBlock)) {
-        if (bestBlock.nBits != 0) {
-            // Simplified difficulty calculation
-            // difficulty = max_target / current_target
-            uint32_t nBits = bestBlock.nBits;
-            int nShift = (nBits >> 24) & 0xff;
-            double dDiff = (double)0x0000ffff / (double)(nBits & 0x00ffffff);
-            while (nShift < 29) {
-                dDiff *= 256.0;
-                nShift++;
-            }
-            while (nShift > 29) {
-                dDiff /= 256.0;
-                nShift--;
-            }
-            difficulty = dDiff;
-        }
+        difficulty = ComputeDifficultyFromBits(bestBlock.nBits);
     }
 
     std::ostringstream oss;
