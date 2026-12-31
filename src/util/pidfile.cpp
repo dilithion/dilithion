@@ -135,6 +135,14 @@ bool CPidFile::IsStale(const std::string& pidfile_path) {
         return true;  // Invalid PID, assume stale
     }
 
+    // A PID file containing our own PID cannot belong to another running
+    // instance. This commonly happens in Docker/containers when a node running
+    // as PID 1 is restarted after an unclean shutdown or power loss and sees
+    // the stale PID 1 written by the previous container.
+    if (pid == GetCurrentPid()) {
+        return true;
+    }
+
     // Check if process is running
     return !IsProcessRunning(pid);
 }
