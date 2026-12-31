@@ -918,7 +918,7 @@ inline const std::string& GetWalletHTML() {
                 <div class="status-dot" id="statusDot"></div>
                 <span id="statusText">Connecting...</span>
             </div>
-            <button id="reconnectBtn" class="btn btn-secondary" style="margin-top: 8px; padding: 6px 12px; font-size: 0.75rem; display: none;" onclick="event.stopPropagation(); connect();">Reconnect</button>
+            <button id="reconnectBtn" class="btn btn-secondary" style="margin-top: 8px; padding: 6px 12px; font-size: 0.75rem; display: none;" onclick="event.stopPropagation(); reconnectWallet();">Reconnect</button>
         </div>
     </nav>
 
@@ -2390,6 +2390,16 @@ inline const std::string& GetWalletHTML() {
             chainPorts[servedOrigin.chain] = servedOrigin.port;
         }
 
+        // Resolve the effective connection mode. Hosted HTTPS origins cannot
+        // reach http://127.0.0.1 (blocked by CSP / mixed content), so default
+        // them to light mode unless the user explicitly saved a mode or passed
+        // ?mode=full (Issue #104).
+        function getEffectiveWalletMode() {
+            const saved = localStorage.getItem('dilithionWalletMode');
+            if (saved === 'light' || saved === 'full') return saved;
+            return (!servedOrigin && window.location.protocol === 'https:') ? 'light' : 'full';
+        }
+
         // A payment is in progress when a deposit or send is running, or a Full Node send has been estimated
         // and is waiting for Confirm or Cancel (its Confirm would be sent to whichever node is selected then).
         function paymentInProgress() {
@@ -2776,6 +2786,14 @@ inline const std::string& GetWalletHTML() {
             }
         }
 
+        function reconnectWallet() {
+            if (getEffectiveWalletMode() === 'light') {
+                handleModeChange();
+            } else {
+                connect();
+            }
+        }
+
         // Show toast notification
         function showNotification(message, type = 'info') {
             // Remove any existing notification
@@ -3149,6 +3167,7 @@ inline const std::string& GetWalletHTML() {
                     const addresses = await localWallet.getAddresses();
                     if (chainSwitchGen !== balanceGen) return;  // Stale
                     let confirmedBalance = 0;
+                    let immatureBalance = 0;
                     let unconfirmedBalance = 0;
 
                     for (const addr of addresses) {
@@ -3156,16 +3175,17 @@ inline const std::string& GetWalletHTML() {
                             const balanceInfo = await connectionManager.getBalance(addr.address);
                             if (chainSwitchGen !== balanceGen) return;  // Stale
                             confirmedBalance += (balanceInfo.confirmed || 0) / 100000000;
+                            immatureBalance += (balanceInfo.immature || 0) / 100000000;
                             unconfirmedBalance += (balanceInfo.unconfirmed || 0) / 100000000;
                         } catch (e) {
                             console.warn('[Balance] Failed to get balance for', addr.address, e.message);
                         }
                     }
 
-                    const total = confirmedBalance + unconfirmedBalance;
+                    const total = confirmedBalance + immatureBalance + unconfirmedBalance;
                     document.getElementById('totalBalance').textContent = total.toFixed(8);
                     document.getElementById('matureBalance').textContent = confirmedBalance.toFixed(8);
-                    document.getElementById('immatureBalance').textContent = '0.00000000';
+                    document.getElementById('immatureBalance').textContent = immatureBalance.toFixed(8);
                     document.getElementById('availableForSend').textContent = confirmedBalance.toFixed(8);
                     fitBalanceText();
                 } else {
@@ -5884,9 +5904,9 @@ inline const std::string& GetWalletHTML() {
                     connectionManager = new window.ConnectionManager();
                     connectionManager.init();
 
-                    // Set UI to match saved mode, but don't connect
-                    const savedMode = localStorage.getItem('dilithionWalletMode');
-                    if (savedMode === 'light') {
+                    // Set UI to match effective mode, but don't connect
+                    const effectiveMode = getEffectiveWalletMode();
+                    if (effectiveMode === 'light') {
                         document.getElementById('connectionMode').value = 'light';
                         const fullModeDesc = document.getElementById('fullModeDesc');
                         const lightModeDesc = document.getElementById('lightModeDesc');
@@ -5931,7 +5951,7 @@ inline const std::string& GetWalletHTML() {
             // Put the select back to the mode in effect and change nothing else.
             if (paymentInProgress()) {
                 const inEffect = (connectionManager && connectionManager.getMode && connectionManager.getMode())
-                    || localStorage.getItem('dilithionWalletMode') || 'full';
+                    || getEffectiveWalletMode();
                 document.getElementById('connectionMode').value = inEffect;
                 showNotification('Finish or cancel the current payment before switching mode', 'error');
                 return;
@@ -6196,8 +6216,7 @@ inline const std::string& GetWalletHTML() {
                 navigateTo('dashboard');
 
                 // Establish connection if needed.
-                const savedMode = localStorage.getItem('dilithionWalletMode');
-                if (savedMode === 'light') {
+                if (getEffectiveWalletMode() === 'light') {
                     try { await handleModeChange(); } catch (e) { /* connection handled elsewhere */ }
                 }
             } catch (e) {
@@ -6773,8 +6792,7 @@ inline const std::string& GetWalletHTML() {
             navigateTo('dashboard');
 
             // Establish connection to seed nodes before loading data
-            const savedMode = localStorage.getItem('dilithionWalletMode');
-            if (savedMode === 'light') {
+            if (getEffectiveWalletMode() === 'light') {
                 await handleModeChange();
             } else {
                 connect();
@@ -6785,13 +6803,14 @@ inline const std::string& GetWalletHTML() {
         // Light mode: show if no browser wallet exists
         // Full mode: show if no node is reachable
         async function checkWelcomeScreen() {
-            const isLightMode = localStorage.getItem('dilithionWalletMode') === 'light';
+            const isLightMode = getEffectiveWalletMode() === 'light';
+            let hasBrowserWallet = false;
 
             if (isLightMode) {
                 // Light mode: check browser wallet
                 if (localWallet) {
                     try {
-                        const hasBrowserWallet = await localWallet.hasWallet();
+                        hasBrowserWallet = await localWallet.hasWallet();
                         if (hasBrowserWallet && localWallet.isWalletUnlocked()) return false;
                         if (hasBrowserWallet) {
                             // LP-9: a legacy UNENCRYPTED wallet must be migrated before
@@ -6799,6 +6818,9 @@ inline const std::string& GetWalletHTML() {
                             // of the welcome/unlock screen, and do not show welcome.
                             const isEncrypted = await localWallet.isWalletEncrypted();
                             if (isEncrypted === false) {
+                                setConnectionStatus(false, 'Migration Required');
+                                const reconnectBtn = document.getElementById('reconnectBtn');
+                                if (reconnectBtn) reconnectBtn.style.display = 'none';
                                 presentWalletMigration();
                                 return false;
                             }
@@ -6810,6 +6832,9 @@ inline const std::string& GetWalletHTML() {
                     }
                 }
                 // No wallet or wallet is locked → show welcome
+                setConnectionStatus(false, hasBrowserWallet ? 'Wallet Locked' : 'Light Mode — Setup');
+                const reconnectBtn = document.getElementById('reconnectBtn');
+                if (reconnectBtn) reconnectBtn.style.display = 'none';
             } else {
                 // Full mode: check if node is reachable
                 try {
@@ -6829,9 +6854,12 @@ inline const std::string& GetWalletHTML() {
             return true;
         }
 
-        // Check for ?mode=light URL parameter (from website "Web Wallet" link)
+        // Check for ?mode=light / ?mode=full URL parameter (from website "Web Wallet" link)
         const urlParams = new URLSearchParams(window.location.search);
-        if (urlParams.get('mode') === 'light') {
+        const requestedMode = urlParams.get('mode');
+        if (requestedMode === 'light' || requestedMode === 'full') {
+            localStorage.setItem('dilithionWalletMode', requestedMode);
+        } else if (!servedOrigin && window.location.protocol === 'https:' && !localStorage.getItem('dilithionWalletMode')) {
             localStorage.setItem('dilithionWalletMode', 'light');
         }
 
@@ -6845,8 +6873,7 @@ inline const std::string& GetWalletHTML() {
             if (showedWelcome) return;
 
             // Auto-connect based on mode
-            const savedMode = localStorage.getItem('dilithionWalletMode');
-            if (savedMode === 'light') {
+            if (getEffectiveWalletMode() === 'light') {
                 // Light mode: connect to seed nodes
                 handleModeChange();
             } else {
