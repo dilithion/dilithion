@@ -4651,6 +4651,28 @@ std::string CRPCServer::RPC_GetMempoolInfo(const std::string& params) {
 // Blockchain Query RPCs
 // ----------------------------------------------------------------------------
 
+// Compute Dilithion difficulty from compact nBits relative to max target (0x1f060000).
+// Compact format: [exponent byte][3 mantissa bytes], target = mantissa * 256^(exponent-3).
+static double ComputeDifficultyFromBits(uint32_t nBits) {
+    const uint32_t maxBits = 0x1f060000;  // Dilithion max target
+    const int maxExp = static_cast<int>(maxBits >> 24);            // 0x1f = 31
+    const uint32_t maxMantissa = maxBits & 0x007fffff;             // 0x060000 = 393216
+
+    const int curExp = static_cast<int>(nBits >> 24);
+    const uint32_t curMantissa = nBits & 0x007fffff;
+
+    if (curMantissa == 0 || (nBits & 0x00800000) != 0) {
+        return 0.0;
+    }
+
+    // difficulty = (maxMantissa * 256^(maxExp-3)) / (curMantissa * 256^(curExp-3))
+    //            = (maxMantissa / curMantissa) * 256^(maxExp - curExp)
+    const double difficulty =
+        (static_cast<double>(maxMantissa) / static_cast<double>(curMantissa)) *
+        std::pow(256.0, maxExp - curExp);
+    return std::isfinite(difficulty) ? difficulty : 0.0;
+}
+
 std::string CRPCServer::RPC_GetBlockchainInfo(const std::string& params) {
     if (!m_blockchain) {
         throw std::runtime_error("Blockchain not initialized");
@@ -4698,23 +4720,10 @@ std::string CRPCServer::RPC_GetBlockchainInfo(const std::string& params) {
     }
 
     // Calculate difficulty from best block's nBits
-    // difficulty = max_target / current_target, computed directly from compact format
-    // compact format: [exponent byte][3 mantissa bytes], target = mantissa * 256^(exponent-3)
     double difficulty = 0.0;
     CBlock bestBlock;
     if (m_blockchain->ReadBlock(bestBlockHash, bestBlock)) {
-        const uint32_t maxBits = 0x1f060000;  // Dilithion max target
-        int maxExp = maxBits >> 24;            // 0x1f = 31
-        uint32_t maxMantissa = maxBits & 0x007fffff;  // 0x060000 = 393216
-
-        int curExp = bestBlock.nBits >> 24;
-        uint32_t curMantissa = bestBlock.nBits & 0x007fffff;
-
-        if (curMantissa > 0) {
-            // difficulty = (maxMantissa * 256^(maxExp-3)) / (curMantissa * 256^(curExp-3))
-            //            = (maxMantissa / curMantissa) * 256^(maxExp - curExp)
-            difficulty = double(maxMantissa) / double(curMantissa) * pow(256.0, maxExp - curExp);
-        }
+        difficulty = ComputeDifficultyFromBits(bestBlock.nBits);
     }
 
     // Calculate median time of last 11 blocks (Bitcoin standard)
@@ -5041,6 +5050,11 @@ std::string CRPCServer::RPC_GetBlock(const std::string& params) {
     oss << "\"merkleroot\":\"" << block.hashMerkleRoot.GetHex() << "\",";
     oss << "\"time\":" << block.nTime << ",";
     oss << "\"bits\":\"0x" << std::hex << block.nBits << std::dec << "\",";
+    {
+        std::ostringstream diffOss;
+        diffOss << std::fixed << std::setprecision(8) << ComputeDifficultyFromBits(block.nBits);
+        oss << "\"difficulty\":" << diffOss.str() << ",";
+    }
     oss << "\"nonce\":" << block.nNonce << ",";
     oss << "\"size\":" << block.vtx.size() << ",";  // Raw block data size in bytes
     oss << "\"tx_count\":" << (hasTxs ? transactions.size() : 0) << ",";
