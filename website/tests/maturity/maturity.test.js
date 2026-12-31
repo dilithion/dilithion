@@ -226,6 +226,75 @@ testAsync('send(): a listing that is not truncated keeps the maturing wording on
         e => /maturing/.test(e.message) && !TRUNC_ADDR.test(e.message));
 });
 
+// Light-wallet dashboard balance must surface immature coinbase rewards and include
+// them in Total Balance while keeping Available-for-Send restricted to mature coins.
+const refreshBalanceSrc = extractFunction(page, 'async function refreshBalance(');
+function runLightRefreshBalance(balancesByAddr) {
+    const els = {};
+    const makeEl = () => ({ textContent: '', style: {} });
+    ['totalBalance', 'matureBalance', 'immatureBalance', 'availableForSend',
+        'dashboardUnlockPrompt', 'lockWalletBtn'].forEach(id => { els[id] = makeEl(); });
+    const doc = { getElementById: id => els[id] || null };
+    const addrs = Object.keys(balancesByAddr).map(address => ({ address }));
+    const localWallet = {
+        isWalletUnlocked: () => true,
+        getAddresses: async () => addrs,
+    };
+    const connectionManager = {
+        getMode: () => 'light',
+        getBalance: async addr => balancesByAddr[addr],
+    };
+    const fn = new Function(
+        'chainSwitchGen', 'connected', 'connectionManager', 'localWallet', 'document', 'fitBalanceText',
+        refreshBalanceSrc + '\nreturn refreshBalance();'
+    );
+    return fn(1, true, connectionManager, localWallet, doc, () => {}).then(() => els);
+}
+
+testAsync('refreshBalance() light mode: displays immature rewards and includes them in total only', async () => {
+    const els = await runLightRefreshBalance({
+        DAddr1: { confirmed: 10 * COIN, immature: 98 * COIN, unconfirmed: 2 * COIN },
+        DAddr2: { confirmed: 5 * COIN, immature: 98 * COIN, unconfirmed: 0 },
+    });
+    assert.strictEqual(els.matureBalance.textContent, '15.00000000');
+    assert.strictEqual(els.immatureBalance.textContent, '196.00000000');
+    assert.strictEqual(els.totalBalance.textContent, '213.00000000');
+    assert.strictEqual(els.availableForSend.textContent, '15.00000000');
+});
+
+testAsync('refreshBalance() light mode: older API omitting immature defaults to 0.00000000', async () => {
+    const els = await runLightRefreshBalance({
+        DAddr1: { confirmed: 7 * COIN, unconfirmed: 1 * COIN },
+    });
+    assert.strictEqual(els.matureBalance.textContent, '7.00000000');
+    assert.strictEqual(els.immatureBalance.textContent, '0.00000000');
+    assert.strictEqual(els.totalBalance.textContent, '8.00000000');
+    assert.strictEqual(els.availableForSend.textContent, '7.00000000');
+});
+
+// Hosted HTTPS origin mode resolution (Issue #104).
+const effectiveModeSrc = extractFunction(page, 'function getEffectiveWalletMode(');
+function runEffectiveMode(servedOrigin, protocol, saved) {
+    const storage = { getItem: k => (k === 'dilithionWalletMode' ? saved : null) };
+    const win = { location: { protocol } };
+    return new Function('servedOrigin', 'window', 'localStorage',
+        effectiveModeSrc + '\nreturn getEffectiveWalletMode();')(servedOrigin, win, storage);
+}
+
+test('getEffectiveWalletMode(): hosted HTTPS defaults to light mode when unset', () => {
+    assert.strictEqual(runEffectiveMode(null, 'https:', null), 'light');
+});
+
+test('getEffectiveWalletMode(): node-served loopback and file:// stay full mode by default', () => {
+    assert.strictEqual(runEffectiveMode({ host: '127.0.0.1', port: 8332, chain: 'dil' }, 'http:', null), 'full');
+    assert.strictEqual(runEffectiveMode(null, 'file:', null), 'full');
+});
+
+test('getEffectiveWalletMode(): explicit saved mode is respected', () => {
+    assert.strictEqual(runEffectiveMode(null, 'https:', 'full'), 'full');
+    assert.strictEqual(runEffectiveMode(null, 'file:', 'light'), 'light');
+});
+
 Promise.all(asyncChecks).then(() => {
     console.log('\n===== wallet maturity (JavaScript): ' + passed + ' passed, ' + failed + ' failed =====');
     process.exit(failed === 0 ? 0 : 1);

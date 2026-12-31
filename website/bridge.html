@@ -547,7 +547,7 @@
                 </div>
 
                 <div class="form-group">
-                    <label>Node RPC address (leave default unless you changed it)</label>
+                    <label>Node RPC address (local node operators only — leave default unless you changed it)</label>
                     <div style="display: flex; gap: 8px; align-items: center;">
                         <input type="text" id="nodeRpcUrl" value="http://127.0.0.1:8332" style="flex: 1;">
                         <button class="btn" onclick="testNodeConnection()" style="padding: 10px 16px; font-size: 13px; white-space: nowrap; background: var(--bg-tertiary); border: 1px solid var(--border-color);">Test Connection</button>
@@ -893,6 +893,18 @@
         async function testNodeConnection() {
             const result = document.getElementById('connTestResult');
             result.style.display = 'block';
+            const rpcUrl = (document.getElementById('nodeRpcUrl')?.value || '').trim();
+
+            // Issue #104: Hosted HTTPS pages cannot fetch http://127.0.0.1 due to
+            // CSP / mixed-content rules. Surface a clear explanation instead of
+            // firing a doomed localhost request that logs a CSP console error.
+            if (window.location.protocol === 'https:' && /^http:\/\//i.test(rpcUrl)) {
+                result.style.color = '#E8C860';
+                result.textContent = 'Blocked by browser security: an HTTPS page cannot connect to a local HTTP node. ' +
+                    'Use the Web Wallet in Light Mode (wallet.html?mode=light), or open http://127.0.0.1:8332/ directly from your running node.';
+                return;
+            }
+
             result.style.color = 'var(--text-secondary)';
             result.textContent = 'Testing connection...';
 

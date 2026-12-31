@@ -256,7 +256,9 @@ class LocalWallet {
                         const resp = await fetch(url);
                         if (resp.ok) {
                             const balanceInfo = await resp.json();
-                            if ((balanceInfo.confirmed || 0) > 0 || (balanceInfo.unconfirmed || 0) > 0) {
+                            if ((balanceInfo.confirmed || 0) > 0 ||
+                                (balanceInfo.immature || 0) > 0 ||
+                                (balanceInfo.unconfirmed || 0) > 0) {
                                 hasBalance = true;
                                 break;
                             }

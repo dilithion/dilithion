@@ -2010,7 +2010,7 @@ if (typeof module !== 'undefined' && module.exports) {
     return d;
 }
 
-// /js/local-wallet.js  (from website/js/local-wallet.js, 35511 bytes)
+// /js/local-wallet.js  (from website/js/local-wallet.js, 35610 bytes)
 static const std::string& kAsset05_Data() {
     static const std::string d = R"DILASSET(/**
  * Local Wallet Storage for Dilithion Light Wallet
@@ -2270,7 +2270,9 @@ class LocalWallet {
                         const resp = await fetch(url);
                         if (resp.ok) {
                             const balanceInfo = await resp.json();
-                            if ((balanceInfo.confirmed || 0) > 0 || (balanceInfo.unconfirmed || 0) > 0) {
+                            if ((balanceInfo.confirmed || 0) > 0 ||
+                                (balanceInfo.immature || 0) > 0 ||
+                                (balanceInfo.unconfirmed || 0) > 0) {
                                 hasBalance = true;
                                 break;
                             }
