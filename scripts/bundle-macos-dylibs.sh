@@ -148,6 +148,38 @@ echo ""
 echo "  Bundled dylibs ($(ls "${LIB_DIR}" 2>/dev/null | wc -l | tr -d ' ')):"
 ls -1 "${LIB_DIR}" 2>/dev/null | sed 's/^/    /'
 
+# Re-sign bundled dylibs and binaries with ad-hoc signatures.
+# install_name_tool modifies Mach-O load commands, which invalidates existing
+# code signatures. On Apple Silicon (arm64), macOS kills binaries at launch
+# with SIGKILL (exit 137) if any loaded dylib has an invalid signature.
+if command -v codesign >/dev/null 2>&1; then
+    echo ""
+    echo "  Re-signing bundled dylibs and binaries (ad-hoc)..."
+    for dylib in "${LIB_DIR}"/*.dylib; do
+        [ ! -f "${dylib}" ] && continue
+        codesign --force --sign - "${dylib}" || {
+            echo "  ! ERROR: codesign failed for ${dylib}" >&2
+            exit 1
+        }
+        codesign --verify --strict "${dylib}" || {
+            echo "  ! ERROR: codesign verification failed for ${dylib}" >&2
+            exit 1
+        }
+    done
+    for bin in "${BINARIES[@]}"; do
+        [ ! -f "$bin" ] && continue
+        codesign --force --sign - "$bin" || {
+            echo "  ! ERROR: codesign failed for $bin" >&2
+            exit 1
+        }
+        codesign --verify --strict "$bin" || {
+            echo "  ! ERROR: codesign verification failed for $bin" >&2
+            exit 1
+        }
+    done
+    echo "    All bundled dylibs and binaries re-signed and verified ✓"
+fi
+
 # Verify: re-check binaries — none should reference Homebrew paths anymore
 echo ""
 echo "  Verification — remaining non-bundled deps in binaries:"
